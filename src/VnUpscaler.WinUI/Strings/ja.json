@@ -103,7 +103,7 @@
   "fix.permission.q": "Windows で画面キャプチャが許可されていない",
   "fix.permission.a": "Windows の画面キャプチャに関するプライバシー設定で Illusory Body を許可してから、もう一度拡大を開始してください。",
   "fix.slow.q": "拡大すると動きが重くなる",
-  "fix.slow.a": "「画質」で RAVU Lite を選びます。ノート PC では「グラフィックスカード」を「高パフォーマンス」にするのも効果的です。",
+  "fix.slow.a": "「画質」で RAVU Lite を選びます。複数の GPU がある場合は、「グラフィックスカード」でより高速な GPU を名前で選べます。",
   "fix.text.q": "小さな文字が読みにくい",
   "fix.text.a": "「画質」で CuNNy を選ぶと、セリフやメニューの文字がくっきりします。",
   "fix.pixel.q": "ドット絵がぼやける",

@@ -172,6 +172,7 @@ Profile ReadProfile(const rapidjson::Value& object) {
 
 bool IsValidProfile(const Profile& profile) noexcept {
 	return profile.maxEffectRate <= 1000 && ValidDialogue(profile.dialogue) && ValidBounds(profile.captureBounds) &&
+		(!profile.gpuDevice || profile.gpuDevice->IsValid()) &&
 		(!profile.childViewport || (profile.childViewport->path.size() <= 32 &&
 			ValidChildViewportSelector(*profile.childViewport)));
 }

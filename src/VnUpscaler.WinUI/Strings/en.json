@@ -103,7 +103,7 @@
   "fix.permission.q": "Windows doesn't allow screen capture",
   "fix.permission.a": "Allow Illusory Body to capture windows in Windows screenshot privacy settings, then start upscaling again.",
   "fix.slow.q": "The game stutters after upscaling",
-  "fix.slow.a": "Choose RAVU Lite under Quality. On a laptop, also set Graphics card to High performance.",
+  "fix.slow.a": "Choose RAVU Lite under Quality. If your computer has multiple GPUs, choose a faster card by name under Graphics card.",
   "fix.text.q": "Small text is hard to read",
   "fix.text.a": "Choose CuNNy under Quality. It keeps dialogue and menu text sharp.",
   "fix.pixel.q": "Pixel art looks blurry",

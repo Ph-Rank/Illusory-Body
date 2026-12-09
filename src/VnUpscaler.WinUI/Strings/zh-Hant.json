@@ -103,7 +103,7 @@
   "fix.permission.q": "Windows 不允許擷取畫面",
   "fix.permission.a": "請前往 Windows 的螢幕擷取隱私權設定，允許 Illusory Body 擷取視窗，然後重新開始放大。",
   "fix.slow.q": "放大後遊戲不順",
-  "fix.slow.a": "在「畫質」選擇 RAVU Lite。筆電也可以把「顯示卡」設為「高效能」。",
+  "fix.slow.a": "在「畫質」選擇 RAVU Lite。電腦有多張顯示卡時，也可以在「顯示卡」按名稱選擇效能較強的顯示卡。",
   "fix.text.q": "小字看不清楚",
   "fix.text.a": "在「畫質」選擇 CuNNy，對話與選單文字會更清晰。",
   "fix.pixel.q": "像素畫面變模糊",

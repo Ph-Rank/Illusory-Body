@@ -103,7 +103,7 @@
   "fix.permission.q": "Windows 不允许捕获画面",
   "fix.permission.a": "请在 Windows 的屏幕截图隐私设置中允许 Illusory Body 捕获窗口，然后重新开始放大。",
   "fix.slow.q": "放大后游戏卡顿",
-  "fix.slow.a": "在「画质」中选择 RAVU Lite。笔记本还可以把「显卡」设为「高性能」。",
+  "fix.slow.a": "在「画质」中选择 RAVU Lite。电脑有多块显卡时，也可以在「显卡」中按名称选择性能较强的显卡。",
   "fix.text.q": "小字看不清",
   "fix.text.a": "在「画质」中选择 CuNNy，对白和菜单文字会更清晰。",
   "fix.pixel.q": "像素画面变模糊",
