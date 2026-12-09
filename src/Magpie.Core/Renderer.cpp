@@ -955,11 +955,12 @@ ID3D11Texture2D* Renderer::_BuildEffects() noexcept {
 	_effectDrawers.resize(effectCount);
 
 	ID3D11Texture2D* inOutTexture = _PreparePlaySource();
-	const auto integerFit = _VnIntegerFit(effects.back());
+	auto fitOptions = _VnIntegerFit(effects.back());
+	if (!fitOptions) fitOptions = _VnCuNNyFit(inOutTexture);
 	for (uint32_t i = 0; i < effectCount; ++i) {
 		if (!_effectDrawers[i].Initialize(
 			_effectDescs[i],
-			integerFit && i == effectCount - 1 ? *integerFit : effects[i],
+			fitOptions && i == effectCount - 1 ? *fitOptions : effects[i],
 			_backendResources,
 			_backendDescriptorStore,
 			&inOutTexture
@@ -1026,6 +1027,35 @@ std::optional<EffectOption> Renderer::_VnIntegerFit(const EffectOption& ordinary
 	EffectOption fit = ordinaryFit;
 	fit.scalingType = ScalingType::Absolute;
 	fit.scale = { float(integerSize.cx), float(integerSize.cy) };
+	return fit;
+}
+
+std::optional<EffectOption> Renderer::_VnCuNNyFit(ID3D11Texture2D* input) const noexcept {
+	const auto& window = ScalingWindow::Get();
+	const auto& options = window.Options();
+	const auto& effects = _Effects();
+	if (!options.autoProtectDialogue || options.bitmapDialogueRegion || effects.size() != 2 ||
+		effects.front().name != "CuNNy2\\CuNNy-4x16-NVL" || effects.back().name != "Bicubic" ||
+		!effects.back().parameters.empty()) {
+		return std::nullopt;
+	}
+
+	D3D11_TEXTURE2D_DESC source{};
+	input->GetDesc(&source);
+	const SIZE target = Win32Helper::GetSizeOfRect(window.RendererRect());
+	const float scale = std::min(float(target.cx) / float(source.Width), float(target.cy) / float(source.Height));
+	if (scale <= 1.0f) return std::nullopt;
+
+	// CuNNy outputs a fixed 2x image. Smooth that image for small enlargements
+	// to limit aliasing, then taper toward interpolation near the model size.
+	// The existing Bicubic sampling footprint still covers partial updates.
+	const float modelProgress = std::clamp((scale * 0.5f - 0.60f) / 0.30f, 0.0f, 1.0f);
+	const float remaining = 1.0f - modelProgress;
+	const float enlargement = std::clamp((scale - 1.0f) / 0.17f, 0.0f, 1.0f);
+	const float smooth = std::lerp(0.33f, 0.65f * remaining, enlargement);
+	const float sharp = std::lerp(0.33f, 0.55f, enlargement * (1.0f - remaining * remaining * remaining));
+	EffectOption fit = effects.back();
+	fit.parameters = {{"paramB", smooth}, {"paramC", sharp}};
 	return fit;
 }
 
@@ -1224,11 +1254,12 @@ ID3D11Texture2D* Renderer::_ResizeEffects(bool useOriginalCapture) noexcept {
 
 	if (useOriginalCapture) _playSource.reset();
 	ID3D11Texture2D* inOutTexture = useOriginalCapture ? _frameSource->GetOutput() : _PreparePlaySource();
-	const auto integerFit = _VnIntegerFit(effects.back());
+	auto fitOptions = _VnIntegerFit(effects.back());
+	if (!fitOptions) fitOptions = _VnCuNNyFit(inOutTexture);
 	for (uint32_t i = 0; i < effectCount; ++i) {
 		if (!_effectDrawers[i].ResizeTextures(
 			_effectDescs[i],
-			integerFit && i == effectCount - 1 ? *integerFit : effects[i],
+			fitOptions && i == effectCount - 1 ? *fitOptions : effects[i],
 			_backendResources,
 			&inOutTexture
 		)) {

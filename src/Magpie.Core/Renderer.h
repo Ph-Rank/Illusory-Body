@@ -108,6 +108,7 @@ private:
 
 	void _InitializeVnRegionState() noexcept;
 	std::optional<EffectOption> _VnIntegerFit(const EffectOption& ordinaryFit) const noexcept;
+	std::optional<EffectOption> _VnCuNNyFit(ID3D11Texture2D* input) const noexcept;
 	void _ConfigureVnBitmapStage(ID3D11Texture2D* output) noexcept;
 	ID3D11Texture2D* _ConfigureAutoDialogue(ID3D11Texture2D* output) noexcept;
 	ID3D11Texture2D* _PreparePlaySource() noexcept;
