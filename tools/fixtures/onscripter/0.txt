@@ -1,0 +1,28 @@
+;mode800
+*define
+caption "VN Engine Fixture [ONScripter]"
+luasub fixtureevent
+game
+
+*start
+bg "harbor.bmp",1
+lsp 1,":c;choice1.bmp",108,88
+lsp 5,":c;choice5.bmp",348,268
+lsp 9,":c;choice9.bmp",588,448
+lsp 20,":c;dialogue0.bmp",36,518
+print 1
+fixtureevent 0,0,0
+
+*choose
+btndef clear
+spbtn 1,1
+spbtn 5,5
+spbtn 9,9
+btnwait %0
+getmousepos %1,%2
+fixtureevent %0,%1,%2
+if %0=1 lsp 20,":c;dialogue1.bmp",36,518
+if %0=5 lsp 20,":c;dialogue5.bmp",36,518
+if %0=9 lsp 20,":c;dialogue9.bmp",36,518
+print 1
+goto *choose

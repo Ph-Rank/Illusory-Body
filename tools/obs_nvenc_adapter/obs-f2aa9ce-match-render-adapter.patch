@@ -1,0 +1,129 @@
+--- a/plugins/obs-nvenc/nvenc-internal.h
++++ b/plugins/obs-nvenc/nvenc-internal.h
+@@ -92,6 +92,7 @@
+ 	DARRAY(struct nv_texture) textures;
+ 	ID3D11Device *device;
+ 	ID3D11DeviceContext *context;
++	uint64_t vn_d3d11_inputs;
+ #endif
+ 
+ 	uint32_t cx;
+--- a/plugins/obs-nvenc/nvenc-d3d11.c
++++ b/plugins/obs-nvenc/nvenc-d3d11.c
+@@ -20,53 +20,63 @@
+ 	return mod;
+ }
+ 
+-typedef HRESULT(WINAPI *CREATEDXGIFACTORY1PROC)(REFIID, void **);
++static HRESULT obs_render_adapter(IDXGIAdapter **adapter)
++{
++	HRESULT hr = E_NOINTERFACE;
++
++	obs_enter_graphics();
++	if (gs_get_context() && gs_get_device_type() == GS_DEVICE_DIRECT3D_11) {
++		ID3D11Device *device = gs_get_device_obj();
++		if (device) {
++			IDXGIDevice *dxgi_device;
++			hr = device->lpVtbl->QueryInterface(device, &IID_IDXGIDevice, &dxgi_device);
++			if (SUCCEEDED(hr)) {
++				hr = dxgi_device->lpVtbl->GetAdapter(dxgi_device, adapter);
++				dxgi_device->lpVtbl->Release(dxgi_device);
++			}
++		}
++	}
++	obs_leave_graphics();
++	return hr;
++}
+ 
+ bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings)
+ {
+-	HMODULE dxgi = get_lib(enc, "DXGI.dll");
++	UNUSED_PARAMETER(settings);
+ 	HMODULE d3d11 = get_lib(enc, "D3D11.dll");
+-	CREATEDXGIFACTORY1PROC create_dxgi;
+-	PFN_D3D11_CREATE_DEVICE create_device;
+-	IDXGIFactory1 *factory;
++	if (!d3d11)
++		return false;
++
++	PFN_D3D11_CREATE_DEVICE create_device =
++		(PFN_D3D11_CREATE_DEVICE)GetProcAddress(d3d11, "D3D11CreateDevice");
++	if (!create_device) {
++		error("Failed to load D3D11CreateDevice");
++		return false;
++	}
++
+ 	IDXGIAdapter *adapter;
++	HRESULT hr = obs_render_adapter(&adapter);
++	if (FAILED(hr)) {
++		error_hr("Could not resolve OBS's Direct3D 11 render adapter");
++		return false;
++	}
++
++	DXGI_ADAPTER_DESC desc;
++	const HRESULT described = adapter->lpVtbl->GetDesc(adapter, &desc);
+ 	ID3D11Device *device;
+ 	ID3D11DeviceContext *context;
+-	HRESULT hr;
+-
+-	if (!dxgi || !d3d11) {
+-		return false;
+-	}
+-
+-	create_dxgi = (CREATEDXGIFACTORY1PROC)GetProcAddress(dxgi, "CreateDXGIFactory1");
+-	create_device = (PFN_D3D11_CREATE_DEVICE)GetProcAddress(d3d11, "D3D11CreateDevice");
+-
+-	if (!create_dxgi || !create_device) {
+-		error("Failed to load D3D11/DXGI procedures");
+-		return false;
+-	}
+-
+-	hr = create_dxgi(&IID_IDXGIFactory1, &factory);
+-	if (FAILED(hr)) {
+-		error_hr("CreateDXGIFactory1 failed");
+-		return false;
+-	}
+-
+-	hr = factory->lpVtbl->EnumAdapters(factory, 0, &adapter);
+-	factory->lpVtbl->Release(factory);
+-	if (FAILED(hr)) {
+-		error_hr("EnumAdapters failed");
+-		return false;
+-	}
+-
+ 	hr = create_device(adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &device, NULL,
+ 			   &context);
+ 	adapter->lpVtbl->Release(adapter);
+ 	if (FAILED(hr)) {
+-		error_hr("D3D11CreateDevice failed");
+-		return false;
+-	}
+-
++		error_hr("D3D11CreateDevice failed on the OBS render adapter");
++		return false;
++	}
++
++	if (SUCCEEDED(described)) {
++		info("VN probe selected OBS render LUID %lu,%ld (vendor %04x)",
++		     desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart, desc.VendorId);
++	}
+ 	enc->device = device;
+ 	enc->context = context;
+ 	return true;
+@@ -74,6 +84,8 @@
+ 
+ void d3d11_free(struct nvenc_data *enc)
+ {
++	if (enc->vn_d3d11_inputs)
++		info("VN probe passed %llu D3D11 textures to the NVENC input path", (unsigned long long)enc->vn_d3d11_inputs);
+ 	for (size_t i = 0; i < enc->input_textures.num; i++) {
+ 		ID3D11Texture2D *tex = enc->input_textures.array[i].tex;
+ 		IDXGIKeyedMutex *km = enc->input_textures.array[i].km;
+@@ -245,6 +257,7 @@
+ 	context->lpVtbl->CopyResource(context, (ID3D11Resource *)output_tex, (ID3D11Resource *)input_tex);
+ 
+ 	km->lpVtbl->ReleaseSync(km, *next_key);
++	++enc->vn_d3d11_inputs;
+ 
+ 	/* ------------------------------------ */
+ 	/* map output tex so nvenc can use it   */

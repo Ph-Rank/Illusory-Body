@@ -1,0 +1,30 @@
+var fixtureSequence = 0;
+
+func setup() {
+    return {width: 800, height: 600, title: "VN Engine Fixture [Suika3]", fullscreen: false};
+}
+
+func start() {
+    Suika.start();
+}
+
+func update() {
+    Suika.update();
+}
+
+func render() {
+    Suika.render();
+}
+
+func Tag_fixture(args) {
+    fixtureSequence = fixtureSequence + 1;
+    var target = "0";
+    if (args.event == "target") {
+        target = Suika.getVariableString({name: "choice"});
+    }
+    var key = "fixture " + fixtureSequence + " " + args.event + " " + target + " " + Suika.getMousePosX() + " " + Suika.getMousePosY();
+    Engine.writeSaveData({key: key, value: 0});
+    Suika.moveToNextTag();
+    return true;
+}
+

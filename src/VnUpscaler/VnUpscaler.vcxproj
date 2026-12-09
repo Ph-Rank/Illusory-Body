@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Import Project="..\Common.Pre.props" />
+  <PropertyGroup Label="Globals">
+    <Keyword>Win32Proj</Keyword>
+    <ProjectGuid>{4C2D3EE1-62CB-4A52-B3BC-AAB88A8775B1}</ProjectGuid>
+    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+    <OutDir>$(OutBaseDir)</OutDir>
+    <TargetName>VnUpscaler</TargetName>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <Import Project="..\Common.Post.props" />
+  <Import Project="..\VnUpscaler.Player\Win32Isolation.props" />
+  <Import Project="$(SolutionDir)obj\$(Platform)\$(Configuration)\_ConanDeps\Magpie\conandeps.props" />
+  <PropertyGroup>
+    <CoreGenerated>$(SolutionDir)obj\$(Platform)\$(Configuration)\Magpie.Core\Generated Files</CoreGenerated>
+    <CoreGenerated Condition="'$(VnBuildRoot)' != ''">$(VnBuildRoot)\obj\Magpie.Core\Generated Files</CoreGenerated>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <PreprocessorDefinitions>VN_FILE_ISOLATION_MIN_BUILD=$(VnFileIsolationMinBuild);%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <AdditionalIncludeDirectories>..\Magpie.Core;..\Magpie.Core\include;$(CoreGenerated);..\..\packages\Microsoft.Windows.ImplementationLibrary.1.0.260126.7\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Link>
+      <SubSystem>Windows</SubSystem>
+      <AdditionalDependencies>Gdi32.lib;Dwmapi.lib;Shell32.lib;Ole32.lib;Imagehlp.lib;Comctl32.lib;Shlwapi.lib;Magnification.lib;bcp47mrm.lib;Shcore.lib;Uxtheme.lib;Dcomp.lib;WindowsApp.lib;CoreMessaging.lib;D3D11.lib;DXGI.lib;D3DCompiler.lib;WindowsCodecs.lib;Winmm.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="main.cpp" />
+    <ClInclude Include="Profiles.h" />
+    <ClInclude Include="Presets.h" />
+    <ClCompile Include="Presets.cpp" />
+    <ClCompile Include="Profiles.cpp" />
+    <ClInclude Include="DialoguePicker.h" />
+    <ClCompile Include="DialoguePicker.cpp" />
+    <ClInclude Include="DialoguePreprocess.h" />
+    <ClCompile Include="DialoguePreprocess.cpp" />
+    <ClInclude Include="DialogueDetector.h" />
+    <ClCompile Include="DialogueDetector.cpp" />
+    <ClInclude Include="BlackBorders.h" />
+    <ClCompile Include="BlackBorders.cpp" />
+    <ClInclude Include="ChildViewport.h" />
+    <ClCompile Include="ChildViewport.cpp" />
+    <ClInclude Include="ChildViewportMonitor.h" />
+    <ClCompile Include="ChildViewportMonitor.cpp" />
+    <ClInclude Include="PanelLayout.h" />
+    <ClCompile Include="PanelLayout.cpp" />
+    <ClInclude Include="OutputDisplays.h" />
+    <ClCompile Include="OutputDisplays.cpp" />
+    <ClInclude Include="RemoteInputCheck.h" />
+    <ClCompile Include="RemoteInputCheck.cpp" />
+    <ClInclude Include="UiLanguage.h" />
+    <ClInclude Include="UiSession.h" />
+    <ClInclude Include="PlayerVolumes.h" />
+    <ClCompile Include="UiSession.cpp" />
+    <ClCompile Remove="..\Shared\Logger.cpp;..\Shared\SmallVector.cpp;..\Shared\StrHelper.cpp;..\Shared\Version.cpp" />
+    <ResourceCompile Remove="..\Shared\Version.rc" />
+    <ProjectReference Include="..\Magpie.Core\Magpie.Core.vcxproj">
+      <Project>{0E5205AE-DFA9-4CB8-B662-E43CD6512E2A}</Project>
+    </ProjectReference>
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

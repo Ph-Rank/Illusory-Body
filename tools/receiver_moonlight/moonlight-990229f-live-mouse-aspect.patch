@@ -1,0 +1,392 @@
+diff --git a/app/app.pro b/app/app.pro
+index ba06441..405a378 100644
+--- a/app/app.pro
++++ b/app/app.pro
+@@ -234,6 +234,7 @@ HEADERS += \
+     gui/computermodel.h \
+     gui/appmodel.h \
+     streaming/video/decoder.h \
++    streaming/video/mousevideosize.h \
+     streaming/bandwidth.h \
+     streaming/streamutils.h \
+     backend/autoupdatechecker.h \
+diff --git a/app/streaming/input/input.cpp b/app/streaming/input/input.cpp
+index a659d2e..f9b51d6 100644
+--- a/app/streaming/input/input.cpp
++++ b/app/streaming/input/input.cpp
+@@ -270,6 +270,9 @@ void SdlInputHandler::setWindow(SDL_Window *window)
+ 
+ void SdlInputHandler::notifyFocusLost()
+ {
++    m_ForwardedAbsoluteMouseButtons = 0;
++    refreshMouseVideoSize();
++
+     // Release mouse cursor when another window is activated (e.g. by using ALT+TAB).
+     // This lets user to interact with our window's title bar and with the buttons in it.
+     // Doing this while the window is full-screen breaks the transition out of FS
+@@ -385,6 +388,7 @@ void SdlInputHandler::setCaptureActive(bool active)
+         }
+     }
+     else {
++        m_ForwardedAbsoluteMouseButtons = 0;
+         if (m_FakeMouseCaptureActive) {
+             // Display the cursor again
+             SDL_ShowCursor(SDL_ENABLE);
+@@ -395,6 +399,8 @@ void SdlInputHandler::setCaptureActive(bool active)
+         }
+     }
+ 
++    refreshMouseVideoSize();
++
+     // Update mouse pointer region constraints
+     updatePointerRegionLock();
+ 
+diff --git a/app/streaming/input/input.h b/app/streaming/input/input.h
+index 5a7b5f9..f51108e 100644
+--- a/app/streaming/input/input.h
++++ b/app/streaming/input/input.h
+@@ -2,6 +2,7 @@
+ 
+ #include "settings/streamingpreferences.h"
+ #include "backend/computermanager.h"
++#include "streaming/video/mousevideosize.h"
+ 
+ #include "SDL_compat.h"
+ 
+@@ -92,6 +93,8 @@ public:
+     ~SdlInputHandler();
+ 
+     void setWindow(SDL_Window* window);
++    void setMouseVideoSizePublication(const MouseVideoSizePublication* publication);
++    void refreshMouseVideoSize();
+ 
+     void handleKeyEvent(SDL_KeyboardEvent* event);
+ 
+@@ -159,6 +162,8 @@ public:
+     QString getUnmappedGamepads();
+ 
+ private:
++    MouseVideoSize mouseVideoSize() const;
++
+     enum KeyCombo {
+         KeyComboQuit,
+         KeyComboUngrabInput,
+@@ -242,6 +247,9 @@ private:
+     SDL_TimerID m_LongPressTimer;
+     int m_StreamWidth;
+     int m_StreamHeight;
++    const MouseVideoSizePublication* m_MouseVideoSizePublication = nullptr;
++    MouseVideoSize m_MouseVideoSize{};
++    Uint32 m_ForwardedAbsoluteMouseButtons = 0;
+     bool m_AbsoluteMouseMode;
+     bool m_AbsoluteTouchMode;
+     bool m_DisabledTouchFeedback;
+diff --git a/app/streaming/input/mouse.cpp b/app/streaming/input/mouse.cpp
+index 6d053db..2ba34ca 100644
+--- a/app/streaming/input/mouse.cpp
++++ b/app/streaming/input/mouse.cpp
+@@ -4,6 +4,34 @@
+ #include "SDL_compat.h"
+ #include "streaming/streamutils.h"
+ 
++void SdlInputHandler::setMouseVideoSizePublication(const MouseVideoSizePublication* publication)
++{
++    m_MouseVideoSizePublication = publication;
++    m_MouseVideoSize = { m_StreamWidth, m_StreamHeight };
++}
++
++MouseVideoSize SdlInputHandler::mouseVideoSize() const
++{
++    return m_MouseVideoSize.width ? m_MouseVideoSize : MouseVideoSize{ m_StreamWidth, m_StreamHeight };
++}
++
++void SdlInputHandler::refreshMouseVideoSize()
++{
++    if (!m_MouseVideoSizePublication || m_ForwardedAbsoluteMouseButtons) {
++        return;
++    }
++    MouseVideoSize size = m_MouseVideoSizePublication->read();
++    if (!size.width || !size.height) {
++        size = { m_StreamWidth, m_StreamHeight };
++    }
++    if (size.width != m_MouseVideoSize.width || size.height != m_MouseVideoSize.height) {
++        m_MouseVideoSize = size;
++        if (m_Window) {
++            updatePointerRegionLock();
++        }
++    }
++}
++
+ void SdlInputHandler::notifyMouseLeave()
+ {
+     if (m_NeedsManualCaptureOnLeave) {
+@@ -29,6 +57,7 @@ void SdlInputHandler::notifyMouseLeave()
+ void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
+ {
+     int button;
++    refreshMouseVideoSize();
+ 
+     if (event->which == SDL_TOUCH_MOUSEID) {
+         // Ignore synthetic mouse events
+@@ -88,6 +117,16 @@ void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
+                                BUTTON_ACTION_PRESS :
+                                BUTTON_ACTION_RELEASE,
+                            button);
++    if (m_AbsoluteMouseMode && m_MouseVideoSizePublication) {
++        const Uint32 mask = SDL_BUTTON(event->button);
++        if (event->state == SDL_PRESSED) {
++            m_ForwardedAbsoluteMouseButtons |= mask;
++        }
++        else {
++            m_ForwardedAbsoluteMouseButtons &= ~mask;
++            refreshMouseVideoSize();
++        }
++    }
+ }
+ 
+ void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
+@@ -120,6 +159,7 @@ void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
+     event = nullptr;
+ 
+     if (m_AbsoluteMouseMode) {
++        refreshMouseVideoSize();
+         int windowWidth, windowHeight;
+         SDL_GetWindowSize(m_Window, &windowWidth, &windowHeight);
+ 
+@@ -127,8 +167,9 @@ void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
+         bool mouseInVideoRegion;
+ 
+         src.x = src.y = 0;
+-        src.w = m_StreamWidth;
+-        src.h = m_StreamHeight;
++        const auto size = mouseVideoSize();
++        src.w = size.width;
++        src.h = size.height;
+ 
+         dst.x = dst.y = 0;
+         dst.w = windowWidth;
+@@ -190,6 +231,7 @@ void SdlInputHandler::handleMouseWheelEvent(SDL_MouseWheelEvent* event)
+     }
+ 
+     if (m_AbsoluteMouseMode) {
++        refreshMouseVideoSize();
+         int mouseX, mouseY;
+         SDL_GetMouseState(&mouseX, &mouseY);
+         if (!isMouseInVideoRegion(mouseX, mouseY)) {
+@@ -268,8 +310,9 @@ bool SdlInputHandler::isMouseInVideoRegion(int mouseX, int mouseY, int windowWid
+     }
+ 
+     src.x = src.y = 0;
+-    src.w = m_StreamWidth;
+-    src.h = m_StreamHeight;
++    const auto size = mouseVideoSize();
++    src.w = size.width;
++    src.h = size.height;
+ 
+     dst.x = dst.y = 0;
+     dst.w = windowWidth;
+@@ -305,8 +348,9 @@ void SdlInputHandler::updatePointerRegionLock()
+         SDL_Rect src, dst;
+ 
+         src.x = src.y = 0;
+-        src.w = m_StreamWidth;
+-        src.h = m_StreamHeight;
++        const auto size = mouseVideoSize();
++        src.w = size.width;
++        src.h = size.height;
+ 
+         dst.x = dst.y = 0;
+         SDL_GetWindowSize(m_Window, &dst.w, &dst.h);
+diff --git a/app/streaming/session.cpp b/app/streaming/session.cpp
+index 4635b08..0bb4f3a 100644
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -285,7 +285,7 @@ bool Session::chooseDecoder(StreamingPreferences::VideoDecoderSelection vds,
+                             StreamingPreferences::RendererSelection renderer,
+                             SDL_Window* window, int videoFormat, int width, int height,
+                             int frameRate, bool enableVsync, bool enableFramePacing, bool testOnly,
+-                            IVideoDecoder*& chosenDecoder, bool receiverLanczos)
++                            IVideoDecoder*& chosenDecoder, bool receiverLanczos, MouseVideoSizePublication* mouseVideoSize)
+ {
+     DECODER_PARAMETERS params;
+ 
+@@ -305,6 +305,7 @@ bool Session::chooseDecoder(StreamingPreferences::VideoDecoderSelection vds,
+     params.vds = vds;
+     params.renderer = renderer;
+     params.receiverLanczos = receiverLanczos;
++    params.mouseVideoSize = mouseVideoSize;
+ 
+     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                 "V-sync %s",
+@@ -1803,6 +1804,7 @@ void Session::start()
+     // Initialize the gamepad code with our preferences
+     // NB: m_InputHandler must be initialize before starting the connection.
+     m_InputHandler = new SdlInputHandler(*m_Preferences, m_StreamConfig.width, m_StreamConfig.height);
++    m_InputHandler->setMouseVideoSizePublication(&m_MouseVideoSize);
+ 
+     // Kick off the async connection thread then return to the caller to pump the event loop
+     auto thread = new AsyncConnectionStartThread(this);
+@@ -2050,6 +2052,9 @@ void Session::exec()
+ 
+         case SDL_USEREVENT:
+             switch (event.user.code) {
++            case SDL_CODE_MOUSE_VIDEO_SIZE_CHANGED:
++                m_InputHandler->refreshMouseVideoSize();
++                break;
+             case SDL_CODE_FRAME_READY:
+                 if (m_VideoDecoder != nullptr) {
+                     m_VideoDecoder->renderFrameOnMainThread();
+@@ -2221,6 +2226,8 @@ void Session::exec()
+ 
+             // Destroy the old decoder
+             delete m_VideoDecoder;
++            m_MouseVideoSize.clear();
++            m_InputHandler->refreshMouseVideoSize();
+ 
+             // Insert a barrier to discard any additional window events
+             // that could cause the renderer to be and recreated again.
+@@ -2263,7 +2270,8 @@ void Session::exec()
+                                    enableVsync && m_Preferences->framePacing,
+                                    false,
+                                    s_ActiveSession->m_VideoDecoder,
+-                                   m_Preferences->receiverLanczos)) {
++                                   m_Preferences->receiverLanczos,
++                                   &m_MouseVideoSize)) {
+                     SDL_UnlockMutex(m_DecoderLock);
+                     SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                                  "Failed to recreate decoder after reset");
+diff --git a/app/streaming/session.h b/app/streaming/session.h
+index 5a75b73..03420db 100644
+--- a/app/streaming/session.h
++++ b/app/streaming/session.h
+@@ -190,7 +190,8 @@ private:
+                        SDL_Window* window, int videoFormat, int width, int height,
+                        int frameRate, bool enableVsync, bool enableFramePacing,
+                        bool testOnly,
+-                       IVideoDecoder*& chosenDecoder, bool receiverLanczos = false);
++                       IVideoDecoder*& chosenDecoder, bool receiverLanczos = false,
++                       MouseVideoSizePublication* mouseVideoSize = nullptr);
+ 
+     static
+     void clStageStarting(int stage);
+@@ -261,6 +262,7 @@ private:
+     QQuickWindow* m_QtWindow;
+     bool m_UnexpectedTermination;
+     SdlInputHandler* m_InputHandler;
++    MouseVideoSizePublication m_MouseVideoSize;
+     int m_MouseEmulationRefCount;
+     int m_FlushingWindowEventsRef;
+     QStringList m_LaunchWarnings;
+diff --git a/app/streaming/video/decoder.h b/app/streaming/video/decoder.h
+index 6eefd4e..9fdd7a4 100644
+--- a/app/streaming/video/decoder.h
++++ b/app/streaming/video/decoder.h
+@@ -3,6 +3,7 @@
+ #include <Limelight.h>
+ #include "SDL_compat.h"
+ #include "settings/streamingpreferences.h"
++#include "mousevideosize.h"
+ 
+ #include <QSize>
+ 
+@@ -48,6 +49,7 @@ typedef struct _DECODER_PARAMETERS {
+     bool enableFramePacing;
+     bool testOnly;
+     bool receiverLanczos;
++    MouseVideoSizePublication* mouseVideoSize;
+ } DECODER_PARAMETERS, *PDECODER_PARAMETERS;
+ 
+ #define WINDOW_STATE_CHANGE_SIZE 0x01
+diff --git a/app/streaming/video/ffmpeg-renderers/plvk.cpp b/app/streaming/video/ffmpeg-renderers/plvk.cpp
+index 868ca82..e512995 100644
+--- a/app/streaming/video/ffmpeg-renderers/plvk.cpp
++++ b/app/streaming/video/ffmpeg-renderers/plvk.cpp
+@@ -465,6 +465,7 @@ bool PlVkRenderer::initialize(PDECODER_PARAMETERS params)
+ {
+     m_Window = params->window;
+     m_MaxVideoFps = params->frameRate;
++    m_MouseVideoSize = params->mouseVideoSize;
+ 
+     unsigned int instanceExtensionCount = 0;
+     if (!SDL_Vulkan_GetInstanceExtensions(params->window, &instanceExtensionCount, nullptr)) {
+@@ -1153,7 +1154,10 @@ void PlVkRenderer::renderFrame(AVFrame *frame)
+             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Using VN Lanczos in the Vulkan video renderer");
+         }
+     }
+-    if (!rendered && !pl_render_image(m_Renderer, &mappedFrame, &targetFrame, &pl_render_fast_params)) {
++    if (!rendered) {
++        rendered = pl_render_image(m_Renderer, &mappedFrame, &targetFrame, &pl_render_fast_params);
++    }
++    if (!rendered) {
+         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                      "pl_render_image() failed");
+         // NB: We must fallthrough to call pl_swapchain_submit_frame()
+@@ -1199,6 +1203,13 @@ void PlVkRenderer::renderFrame(AVFrame *frame)
+     pl_swapchain_swap_buffers(m_Swapchain);
+ #endif
+ 
++    if (rendered && m_MouseVideoSize && m_MouseVideoSize->publish(src.w, src.h)) {
++        SDL_Event event{};
++        event.type = SDL_USEREVENT;
++        event.user.code = SDL_CODE_MOUSE_VIDEO_SIZE_CHANGED;
++        SDL_PushEvent(&event);
++    }
++
+ UnmapExit:
+     // Delete any textures that need to be destroyed
+     for (pl_tex& texture : texturesToDestroy) {
+diff --git a/app/streaming/video/ffmpeg-renderers/plvk.h b/app/streaming/video/ffmpeg-renderers/plvk.h
+index 489a589..5e2a988 100644
+--- a/app/streaming/video/ffmpeg-renderers/plvk.h
++++ b/app/streaming/video/ffmpeg-renderers/plvk.h
+@@ -95,6 +95,7 @@ private:
+ 
+     // Stream state
+     int m_MaxVideoFps;
++    MouseVideoSizePublication* m_MouseVideoSize = nullptr;
+ 
+     // The libplacebo rendering state
+     pl_log m_Log = nullptr;
+diff --git a/app/streaming/video/mousevideosize.h b/app/streaming/video/mousevideosize.h
+new file mode 100644
+index 0000000..244811b
+--- /dev/null
++++ b/app/streaming/video/mousevideosize.h
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: GPL-3.0-only
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++
++struct MouseVideoSize {
++    int width = 0;
++    int height = 0;
++};
++
++// Owned by Session. The renderer publishes an entire pair and the SDL event
++// thread alone uses it to update input geometry and pointer constraints.
++class MouseVideoSizePublication {
++public:
++    bool publish(int width, int height)
++    {
++        if (width <= 0 || height <= 0) {
++            return false;
++        }
++        const uint64_t packed = (uint64_t(width) << 32) | uint32_t(height);
++        return m_Size.exchange(packed, std::memory_order_release) != packed;
++    }
++
++    MouseVideoSize read() const
++    {
++        const uint64_t packed = m_Size.load(std::memory_order_acquire);
++        return { int(packed >> 32), int(uint32_t(packed)) };
++    }
++
++    void clear() { m_Size.store(0, std::memory_order_release); }
++
++private:
++    std::atomic<uint64_t> m_Size{0};
++};
++
++inline constexpr int SDL_CODE_MOUSE_VIDEO_SIZE_CHANGED = 106;

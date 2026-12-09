@@ -1,0 +1,214 @@
+diff --git a/app/backend/systemproperties.cpp b/app/backend/systemproperties.cpp
+index 98be8a4..d566f9f 100644
+--- a/app/backend/systemproperties.cpp
++++ b/app/backend/systemproperties.cpp
+@@ -106,6 +106,12 @@ SystemProperties::SystemProperties()
+     hasDiscordIntegration = false;
+ #endif
+ 
++#ifdef HAVE_LIBPLACEBO_VULKAN
++    hasVulkanRenderer = true;
++#else
++    hasVulkanRenderer = false;
++#endif
++
+     // These will be queried asynchronously to avoid blocking the UI
+     hasHardwareAcceleration = true;
+     rendererAlwaysFullScreen = false;
+diff --git a/app/backend/systemproperties.h b/app/backend/systemproperties.h
+index 9061ac1..9e70a2b 100644
+--- a/app/backend/systemproperties.h
++++ b/app/backend/systemproperties.h
+@@ -25,6 +25,7 @@ public:
+     Q_PROPERTY(bool hasDesktopEnvironment MEMBER hasDesktopEnvironment CONSTANT)
+     Q_PROPERTY(bool hasBrowser MEMBER hasBrowser CONSTANT)
+     Q_PROPERTY(bool hasDiscordIntegration MEMBER hasDiscordIntegration CONSTANT)
++    Q_PROPERTY(bool hasVulkanRenderer MEMBER hasVulkanRenderer CONSTANT)
+     Q_PROPERTY(bool usesMaterial3Theme MEMBER usesMaterial3Theme CONSTANT)
+     Q_PROPERTY(QString versionString MEMBER versionString CONSTANT)
+ 
+@@ -66,6 +67,7 @@ private:
+     bool hasDesktopEnvironment;
+     bool hasBrowser;
+     bool hasDiscordIntegration;
++    bool hasVulkanRenderer;
+     QString versionString;
+     bool usesMaterial3Theme;
+     bool isDarwin;
+diff --git a/app/gui/SettingsView.qml b/app/gui/SettingsView.qml
+index c119d15..188a53c 100644
+--- a/app/gui/SettingsView.qml
++++ b/app/gui/SettingsView.qml
+@@ -1712,6 +1712,24 @@ Flickable {
+                     }
+                 }
+ 
++                CheckBox {
++                    id: receiverLanczosCheck
++                    objectName: "receiverLanczosCheck"
++                    width: parent.width
++                    text: qsTr("Upscale SDR video with Lanczos (Experimental)")
++                    font.pointSize: 12
++                    visible: SystemProperties.hasVulkanRenderer
++                    checked: StreamingPreferences.receiverLanczos
++                    onToggled: StreamingPreferences.receiverLanczos = checked
++
++                    Accessible.name: text
++                    Accessible.description: qsTr("Applies to the next stream when the Vulkan renderer enlarges SDR video. Other cases use the standard scaler.")
++                    ToolTip.delay: 1000
++                    ToolTip.timeout: 5000
++                    ToolTip.visible: hovered || activeFocus
++                    ToolTip.text: Accessible.description
++                }
++
+                 CheckBox {
+                     id: enableYUV444
+                     width: parent.width
+diff --git a/app/settings/streamingpreferences.cpp b/app/settings/streamingpreferences.cpp
+index 6d143af..d67ae1c 100644
+--- a/app/settings/streamingpreferences.cpp
++++ b/app/settings/streamingpreferences.cpp
+@@ -52,6 +52,7 @@
+ #define SER_KEEPAWAKE "keepawake"
+ #define SER_LANGUAGE "language"
+ #define SER_RENDERER "renderer"
++#define SER_RECEIVER_LANCZOS "receiverlanczos"
+ 
+ #define CURRENT_DEFAULT_VER 2
+ 
+@@ -162,6 +163,7 @@ void StreamingPreferences::reload()
+                                                   static_cast<int>(VideoDecoderSelection::VDS_AUTO)).toInt());
+     rendererSelection = static_cast<RendererSelection>(settings.value(SER_RENDERER,
+                                                   static_cast<int>(RendererSelection::RS_AUTO)).toInt());
++    receiverLanczos = settings.value(SER_RECEIVER_LANCZOS, false).toBool();
+     windowMode = static_cast<WindowMode>(settings.value(SER_WINDOWMODE,
+                                                         // Try to load from the old preference value too
+                                                         static_cast<int>(settings.value(SER_FULLSCREEN, true).toBool() ?
+@@ -351,6 +353,7 @@ void StreamingPreferences::save()
+     settings.setValue(SER_VIDEOCFG, static_cast<int>(videoCodecConfig));
+     settings.setValue(SER_VIDEODEC, static_cast<int>(videoDecoderSelection));
+     settings.setValue(SER_RENDERER, static_cast<int>(rendererSelection));
++    settings.setValue(SER_RECEIVER_LANCZOS, receiverLanczos);
+     settings.setValue(SER_WINDOWMODE, static_cast<int>(windowMode));
+     settings.setValue(SER_UIDISPLAYMODE, static_cast<int>(uiDisplayMode));
+     settings.setValue(SER_LANGUAGE, static_cast<int>(language));
+diff --git a/app/settings/streamingpreferences.h b/app/settings/streamingpreferences.h
+index 130d703..13b4556 100644
+--- a/app/settings/streamingpreferences.h
++++ b/app/settings/streamingpreferences.h
+@@ -145,6 +145,7 @@ public:
+     Q_PROPERTY(bool enableYUV444 MEMBER enableYUV444 NOTIFY enableYUV444Changed)
+     Q_PROPERTY(VideoDecoderSelection videoDecoderSelection MEMBER videoDecoderSelection NOTIFY videoDecoderSelectionChanged)
+     Q_PROPERTY(RendererSelection rendererSelection MEMBER rendererSelection NOTIFY rendererSelectionChanged)
++    Q_PROPERTY(bool receiverLanczos MEMBER receiverLanczos NOTIFY receiverLanczosChanged)
+     Q_PROPERTY(WindowMode windowMode MEMBER windowMode NOTIFY windowModeChanged)
+     Q_PROPERTY(WindowMode recommendedFullScreenMode MEMBER recommendedFullScreenMode CONSTANT)
+     Q_PROPERTY(UIDisplayMode uiDisplayMode MEMBER uiDisplayMode NOTIFY uiDisplayModeChanged)
+@@ -199,6 +200,7 @@ public:
+     Language language;
+     CaptureSysKeysMode captureSysKeysMode;
+     RendererSelection rendererSelection;
++    bool receiverLanczos;
+ 
+ signals:
+     void displayModeChanged();
+@@ -237,6 +239,7 @@ signals:
+     void keepAwakeChanged();
+     void languageChanged();
+     void rendererSelectionChanged();
++    void receiverLanczosChanged();
+ 
+ private:
+     explicit StreamingPreferences(QQmlEngine *qmlEngine);
+diff --git a/app/streaming/session.cpp b/app/streaming/session.cpp
+index 83c6472..4635b08 100644
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -284,7 +284,8 @@ void Session::clSetAdaptiveTriggers(uint16_t controllerNumber, uint8_t eventFlag
+ bool Session::chooseDecoder(StreamingPreferences::VideoDecoderSelection vds,
+                             StreamingPreferences::RendererSelection renderer,
+                             SDL_Window* window, int videoFormat, int width, int height,
+-                            int frameRate, bool enableVsync, bool enableFramePacing, bool testOnly, IVideoDecoder*& chosenDecoder)
++                            int frameRate, bool enableVsync, bool enableFramePacing, bool testOnly,
++                            IVideoDecoder*& chosenDecoder, bool receiverLanczos)
+ {
+     DECODER_PARAMETERS params;
+ 
+@@ -303,6 +304,7 @@ bool Session::chooseDecoder(StreamingPreferences::VideoDecoderSelection vds,
+     params.testOnly = testOnly;
+     params.vds = vds;
+     params.renderer = renderer;
++    params.receiverLanczos = receiverLanczos;
+ 
+     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                 "V-sync %s",
+@@ -530,7 +532,7 @@ bool Session::populateDecoderProperties(SDL_Window* window)
+                        m_StreamConfig.width,
+                        m_StreamConfig.height,
+                        m_StreamConfig.fps,
+-                       false, false, true, decoder)) {
++                       false, false, true, decoder, m_Preferences->receiverLanczos)) {
+         return false;
+     }
+ 
+@@ -2260,7 +2262,8 @@ void Session::exec()
+                                    enableVsync,
+                                    enableVsync && m_Preferences->framePacing,
+                                    false,
+-                                   s_ActiveSession->m_VideoDecoder)) {
++                                   s_ActiveSession->m_VideoDecoder,
++                                   m_Preferences->receiverLanczos)) {
+                     SDL_UnlockMutex(m_DecoderLock);
+                     SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                                  "Failed to recreate decoder after reset");
+diff --git a/app/streaming/session.h b/app/streaming/session.h
+index 0b6ad3a..5a75b73 100644
+--- a/app/streaming/session.h
++++ b/app/streaming/session.h
+@@ -190,7 +190,7 @@ private:
+                        SDL_Window* window, int videoFormat, int width, int height,
+                        int frameRate, bool enableVsync, bool enableFramePacing,
+                        bool testOnly,
+-                       IVideoDecoder*& chosenDecoder);
++                       IVideoDecoder*& chosenDecoder, bool receiverLanczos = false);
+ 
+     static
+     void clStageStarting(int stage);
+diff --git a/app/streaming/video/decoder.h b/app/streaming/video/decoder.h
+index 4a11c96..6eefd4e 100644
+--- a/app/streaming/video/decoder.h
++++ b/app/streaming/video/decoder.h
+@@ -47,6 +47,7 @@ typedef struct _DECODER_PARAMETERS {
+     bool enableVsync;
+     bool enableFramePacing;
+     bool testOnly;
++    bool receiverLanczos;
+ } DECODER_PARAMETERS, *PDECODER_PARAMETERS;
+ 
+ #define WINDOW_STATE_CHANGE_SIZE 0x01
+diff --git a/app/streaming/video/ffmpeg-renderers/plvk.cpp b/app/streaming/video/ffmpeg-renderers/plvk.cpp
+index 88bcac3..868ca82 100644
+--- a/app/streaming/video/ffmpeg-renderers/plvk.cpp
++++ b/app/streaming/video/ffmpeg-renderers/plvk.cpp
+@@ -580,7 +580,7 @@ bool PlVkRenderer::initialize(PDECODER_PARAMETERS params)
+                      "pl_renderer_create() failed");
+         return false;
+     }
+-    m_VnUpscale = qEnvironmentVariableIntValue(VnUpscale::Environment) == 1;
++    m_VnUpscale = params->receiverLanczos || qEnvironmentVariableIntValue(VnUpscale::Environment) == 1;
+ 
+ #ifdef PLVK_USE_EARLY_RENDER_TO_WAIT
+     SDL_Surface *emptySurface = SDL_CreateRGBSurfaceWithFormat(0, 1, 1, 0, SDL_PIXELFORMAT_ARGB8888);
+diff --git a/app/streaming/video/ffmpeg.cpp b/app/streaming/video/ffmpeg.cpp
+index 3593a1a..8d3f4a7 100644
+--- a/app/streaming/video/ffmpeg.cpp
++++ b/app/streaming/video/ffmpeg.cpp
+@@ -1338,7 +1338,7 @@ bool FFmpegVideoDecoder::tryInitializeRendererForUnknownDecoder(const AVCodec* d
+         // Windows normally chooses D3D11VA first. On explicit opt-in, give the
+         // native Vulkan Video path a chance on SDR streams, with stock fallback.
+         if (!(params->videoFormat & VIDEO_FORMAT_MASK_10BIT) &&
+-                qEnvironmentVariableIntValue(VnUpscale::Environment) == 1) {
++                (params->receiverLanczos || qEnvironmentVariableIntValue(VnUpscale::Environment) == 1)) {
+             for (int i = 0; const auto* config = avcodec_get_hw_config(decoder, i); i++) {
+                 if (config->device_type == AV_HWDEVICE_TYPE_VULKAN &&
+                         tryInitializeRenderer(decoder, AV_PIX_FMT_NONE, params, config, nullptr,

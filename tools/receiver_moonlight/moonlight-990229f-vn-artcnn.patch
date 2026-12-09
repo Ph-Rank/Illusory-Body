@@ -1,0 +1,117 @@
+--- a/app/resources.qrc
++++ b/app/resources.qrc
+@@ -1,5 +1,6 @@
+ <RCC>
+     <qresource prefix="/">
++        <file>res/ArtCNN_C4F16.glsl</file>
+         <file>res/ic_videogame_asset_white_48px.svg</file>
+         <file>res/desktop_windows-48px.svg</file>
+         <file>res/ic_add_to_queue_white_48px.svg</file>
+--- a/app/streaming/video/ffmpeg-renderers/vnupscale.h
++++ b/app/streaming/video/ffmpeg-renderers/vnupscale.h
+@@ -6,6 +6,7 @@
+ namespace VnUpscale {
+ 
+ inline constexpr char Environment[] = "MOONLIGHT_VN_LANCZOS";
++inline constexpr char ArtCnnEnvironment[] = "MOONLIGHT_VN_ARTCNN";
+ inline constexpr int RenderErrors = PL_RENDER_ERR_FBO | PL_RENDER_ERR_SAMPLING;
+ 
+ inline bool select(bool enabled, const pl_gpu_limits& limits, const pl_frame& source,
+--- a/app/streaming/video/ffmpeg.cpp
++++ b/app/streaming/video/ffmpeg.cpp
+@@ -71,7 +71,11 @@
+ static bool shouldPreferVnVulkan(const DECODER_PARAMETERS& params)
+ {
+     return !(params.videoFormat & VIDEO_FORMAT_MASK_10BIT) &&
+-           (params.receiverLanczos || qEnvironmentVariableIntValue(VnUpscale::Environment) == 1);
++           (params.receiverLanczos || qEnvironmentVariableIntValue(VnUpscale::Environment) == 1
++#if PL_API_VER >= 387
++            || qEnvironmentVariableIntValue(VnUpscale::ArtCnnEnvironment) == 1
++#endif
++           );
+ }
+ #endif
+ 
+--- a/app/streaming/video/ffmpeg-renderers/plvk.h
++++ b/app/streaming/video/ffmpeg-renderers/plvk.h
+@@ -9,6 +9,10 @@
+ #include <libplacebo/log.h>
+ #include <libplacebo/renderer.h>
+ #include <libplacebo/vulkan.h>
++
++#if defined(Q_OS_WIN32) && PL_API_VER >= 387
++#include "vnartcnn.h"
++#endif
+ 
+ #ifdef Q_OS_DARWIN
+ #include <memory>
+@@ -108,6 +112,10 @@
+     pl_renderer m_Renderer = nullptr;
+     bool m_VnUpscale = false;
+     bool m_VnUpscaleAnnounced = false;
++#if defined(Q_OS_WIN32) && PL_API_VER >= 387
++    VnUpscale::ArtCnnHook m_VnArtCnn;
++    bool m_VnArtCnnAnnounced = false;
++#endif
+     pl_tex m_Textures[PL_MAX_PLANES] = {};
+     pl_color_space m_LastColorspace = {};
+ 
+--- a/app/streaming/video/ffmpeg-renderers/plvk.cpp
++++ b/app/streaming/video/ffmpeg-renderers/plvk.cpp
+@@ -184,6 +184,9 @@
+         DrmMasterLocker locker;
+ 
+         pl_renderer_destroy(&m_Renderer);
++#if defined(Q_OS_WIN32) && PL_API_VER >= 387
++        m_VnArtCnn.release();
++#endif
+         pl_swapchain_destroy(&m_Swapchain);
+ #ifdef Q_OS_DARWIN
+         m_MetalTextureFactory.reset();
+@@ -582,6 +585,15 @@
+         return false;
+     }
+     m_VnUpscale = params->receiverLanczos || qEnvironmentVariableIntValue(VnUpscale::Environment) == 1;
++#if defined(Q_OS_WIN32) && PL_API_VER >= 387
++    if (!(params->videoFormat & VIDEO_FORMAT_MASK_10BIT) &&
++        qEnvironmentVariableIntValue(VnUpscale::ArtCnnEnvironment) == 1) {
++        m_VnUpscale = true;
++        if (!m_VnArtCnn.initialize(m_Vulkan->gpu)) {
++            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "VN ArtCNN could not load; using Lanczos when eligible");
++        }
++    }
++#endif
+ 
+ #ifdef PLVK_USE_EARLY_RENDER_TO_WAIT
+     SDL_Surface *emptySurface = SDL_CreateRGBSurfaceWithFormat(0, 1, 1, 0, SDL_PIXELFORMAT_ARGB8888);
+@@ -1141,7 +1153,29 @@
+     targetFrame.overlays = overlays.data();
+     pl_render_params vnParams;
+     bool rendered = false;
+-    if (VnUpscale::select(m_VnUpscale, m_Vulkan->gpu->limits, mappedFrame, targetFrame, vnParams)) {
++    const bool vnEligible = VnUpscale::select(m_VnUpscale, m_Vulkan->gpu->limits, mappedFrame, targetFrame, vnParams);
++#if defined(Q_OS_WIN32) && PL_API_VER >= 387
++    if (vnEligible) {
++        // The downstream scale and all overlays keep the same viewport and geometry.
++        pl_render_params artParams = vnParams;
++        if (m_VnArtCnn.attach(m_Vulkan->gpu->limits, mappedFrame, targetFrame, artParams)) {
++            const bool ok = pl_render_image(m_Renderer, &mappedFrame, &targetFrame, &artParams);
++            const auto errors = pl_renderer_get_errors(m_Renderer);
++            rendered = ok && m_VnArtCnn.applied() &&
++                !(errors.errors & (VnUpscale::RenderErrors | PL_RENDER_ERR_HOOKS));
++            if (!rendered) {
++                m_VnArtCnn.disable();
++                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
++                            "VN ArtCNN did not complete its luma stage; using Lanczos when eligible");
++            }
++            else if (!m_VnArtCnnAnnounced) {
++                m_VnArtCnnAnnounced = true;
++                SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "VN ArtCNN C4F16 doubled decoded luma in Vulkan");
++            }
++        }
++    }
++#endif
++    if (vnEligible && !rendered) {
+         rendered = pl_render_image(m_Renderer, &mappedFrame, &targetFrame, &vnParams);
+         const auto errors = pl_renderer_get_errors(m_Renderer);
+         if (!rendered || (errors.errors & VnUpscale::RenderErrors)) {

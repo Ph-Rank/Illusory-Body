@@ -1,0 +1,7 @@
+ProjectName = "Tide Chart"
+CodeName = "chart.ain"
+CodeVersion = "6.0"
+SourceDir = "."
+OutputDir = "run"
+SystemSource = { "SACT2.hll", "SACT2", "vmTimer.hll", "vmTimer" }
+Source = { "duration.jaf", "map.jaf" }

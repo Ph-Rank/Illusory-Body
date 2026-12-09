@@ -1,0 +1,2 @@
+# Cover command-line builds of fixtures that skip Directory.Build.props.
+-p:TrackFileAccess=false

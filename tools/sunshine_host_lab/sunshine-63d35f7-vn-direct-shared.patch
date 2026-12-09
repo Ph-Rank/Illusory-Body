@@ -1,0 +1,488 @@
+diff --git a/cmake/compile_definitions/windows.cmake b/cmake/compile_definitions/windows.cmake
+index a7c18bd..3af4f35 100644
+--- a/cmake/compile_definitions/windows.cmake
++++ b/cmake/compile_definitions/windows.cmake
+@@ -82,6 +82,17 @@ set(PLATFORM_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/third-party/ViGEmClient/include/ViGEm/km/BusShared.h"
+         ${NVPREFS_FILES})
+ 
++if(SUNSHINE_VN_PORTABLE_LAB)
++    set(VN_SHARED_CORE "" CACHE PATH "Path to the VN shared-texture implementation")
++    if(NOT EXISTS "${VN_SHARED_CORE}/VnSharedTexture.cpp" OR NOT EXISTS "${VN_SHARED_CORE}/VnSharedTexture.h")
++        message(FATAL_ERROR "The isolated VN host requires the exact VN shared-texture sources")
++    endif()
++    include_directories("${VN_SHARED_CORE}")
++    list(APPEND PLATFORM_TARGET_FILES
++        "${CMAKE_SOURCE_DIR}/src/platform/windows/display_vn_shared.cpp"
++        "${VN_SHARED_CORE}/VnSharedTexture.cpp")
++endif()
++
+ set(OPENSSL_LIBRARIES
+         libssl.a
+         libcrypto.a)
+diff --git a/src/main.cpp b/src/main.cpp
+index 91c7269..127087d 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -265,7 +265,8 @@ int main(int argc, char *argv[]) {
+ 
+ #ifdef SUNSHINE_VN_PORTABLE_LAB
+   if (!vn_lab::accepts_config() || !vn_lab::accepts_scene() ||
+-      (config::sunshine.cmd.name.empty() && !vn_lab::owned_source())) {
++      (config::sunshine.cmd.name.empty() &&
++        (!vn_lab::owned_source() || (vn_lab::shared_capture_requested() && !vn_lab::shared_capture_ready())))) {
+     std::cerr << "The Windows VN lab rejected its configuration or source identity.\n";
+     return 2;
+   }
+diff --git a/src/platform/windows/display.h b/src/platform/windows/display.h
+index 514cb31..c9077cc 100644
+--- a/src/platform/windows/display.h
++++ b/src/platform/windows/display.h
+@@ -307,6 +307,9 @@ namespace platf::dxgi {
+      * @return 0 on success; nonzero or negative platform status on failure.
+      */
+     int init(const ::video::config_t &config, const std::string &display_name);
++#ifdef SUNSHINE_VN_PORTABLE_LAB
++    int init_vn_shared(const ::video::config_t &config, LUID luid, UINT width, UINT height, DXGI_FORMAT format);
++#endif
+ 
+     capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override;
+ 
+@@ -445,6 +448,8 @@ namespace platf::dxgi {
+     virtual std::vector<DXGI_FORMAT> get_supported_capture_formats() = 0;
+ 
+   protected:
++    int init_device(const ::video::config_t &config);
++
+     /**
+      * @brief Get pixel pitch.
+      *
+diff --git a/src/platform/windows/display_base.cpp b/src/platform/windows/display_base.cpp
+index ac3ac0a..53a4f6c 100644
+--- a/src/platform/windows/display_base.cpp
++++ b/src/platform/windows/display_base.cpp
+@@ -44,6 +44,13 @@ typedef enum _D3DKMT_GPU_PREFERENCE_QUERY_STATE : DWORD {
+ #include "src/logging.h"
+ #include "src/platform/common.h"
+ #include "src/video.h"
++#include "src/windows_vn_lab.h"
++
++#ifdef SUNSHINE_VN_PORTABLE_LAB
++namespace platf::dxgi {
++  std::shared_ptr<display_t> make_vn_shared_display(mem_type_e type, const ::video::config_t &config);
++}
++#endif
+ 
+ namespace platf {
+   using namespace std::literals;
+@@ -238,6 +245,7 @@ namespace platf::dxgi {
+     std::optional<std::chrono::steady_clock::time_point> frame_pacing_group_start;
+     uint32_t frame_pacing_group_frames = 0;
+ 
++#ifndef SUNSHINE_VN_PORTABLE_LAB
+     // Keep the display awake during capture. If the display goes to sleep during
+     // capture, best case is that capture stops until it powers back on. However,
+     // worst case it will trigger us to reinit DD, waking the display back up in
+@@ -246,6 +254,7 @@ namespace platf::dxgi {
+     auto clear_display_required = util::fail_guard([]() {
+       SetThreadExecutionState(ES_CONTINUOUS);
+     });
++#endif
+ 
+     sleep_overshoot_logger.reset();
+ 
+@@ -547,11 +556,13 @@ namespace platf::dxgi {
+         break;
+       }
+ 
++#ifndef SUNSHINE_VN_PORTABLE_LAB
+       // If we made it here without finding an output, try to power on the display and retry.
+       if (tries == 0) {
+         SetThreadExecutionState(ES_DISPLAY_REQUIRED);
+         Sleep(500);
+       }
++#endif
+     }
+ 
+     if (!output) {
+@@ -559,6 +570,32 @@ namespace platf::dxgi {
+       return -1;
+     }
+ 
++    return init_device(config);
++  }
++
++#ifdef SUNSHINE_VN_PORTABLE_LAB
++  int display_base_t::init_vn_shared(const ::video::config_t &config, LUID luid, UINT frame_width, UINT frame_height, DXGI_FORMAT format) {
++    if (config.dynamicRange || FAILED(CreateDXGIFactory1(IID_IDXGIFactory1, (void **) &factory))) {
++      return -1;
++    }
++    winrt::com_ptr<IDXGIFactory4> by_luid;
++    if (FAILED(factory->QueryInterface(IID_IDXGIFactory4, by_luid.put_void())) ||
++        FAILED(by_luid->EnumAdapterByLuid(luid, IID_IDXGIAdapter1, (void **) &adapter))) {
++      BOOST_LOG(error) << "VN shared source adapter LUID could not be resolved";
++      return -1;
++    }
++    display_rotation = DXGI_MODE_ROTATION_IDENTITY;
++    width = width_before_rotation = logical_width = env_width = env_logical_width = frame_width;
++    height = height_before_rotation = logical_height = env_height = env_logical_height = frame_height;
++    offset_x = offset_y = 0;
++    display_refresh_rate = {0, 1};
++    display_refresh_rate_rounded = 0;
++    capture_format = format;
++    return init_device(config);
++  }
++#endif
++
++  int display_base_t::init_device(const ::video::config_t &config) {
+     D3D_FEATURE_LEVEL featureLevels[] {
+       D3D_FEATURE_LEVEL_11_1,
+       D3D_FEATURE_LEVEL_11_0,
+@@ -569,7 +606,8 @@ namespace platf::dxgi {
+       D3D_FEATURE_LEVEL_9_1
+     };
+ 
+-    status = adapter->QueryInterface(IID_IDXGIAdapter, (void **) &adapter_p);
++    IDXGIAdapter *adapter_p = nullptr;
++    auto status = adapter->QueryInterface(IID_IDXGIAdapter, (void **) &adapter_p);
+     if (FAILED(status)) {
+       BOOST_LOG(error) << "Failed to query IDXGIAdapter interface"sv;
+       return -1;
+@@ -733,8 +771,7 @@ namespace platf::dxgi {
+     }
+ 
+     dxgi::output6_t output6 {};
+-    status = output->QueryInterface(IID_IDXGIOutput6, (void **) &output6);
+-    if (SUCCEEDED(status)) {
++    if (output && SUCCEEDED(output->QueryInterface(IID_IDXGIOutput6, (void **) &output6))) {
+       DXGI_OUTPUT_DESC1 desc1;
+       output6->GetDesc1(&desc1);
+ 
+@@ -760,6 +797,11 @@ namespace platf::dxgi {
+   }
+ 
+   bool display_base_t::is_hdr() {
++#ifdef SUNSHINE_VN_PORTABLE_LAB
++    if (!output) {
++      return false;
++    }
++#endif
+     dxgi::output6_t output6 {};
+ 
+     auto status = output->QueryInterface(IID_IDXGIOutput6, (void **) &output6);
+@@ -779,6 +821,11 @@ namespace platf::dxgi {
+ 
+     std::memset(&metadata, 0, sizeof(metadata));
+ 
++#ifdef SUNSHINE_VN_PORTABLE_LAB
++    if (!output) {
++      return false;
++    }
++#endif
+     auto status = output->QueryInterface(IID_IDXGIOutput6, (void **) &output6);
+     if (FAILED(status)) {
+       BOOST_LOG(warning) << "Failed to query IDXGIOutput6 from the output"sv;
+@@ -1016,6 +1063,11 @@ namespace platf {
+    * @param hwdevice_type enables possible use of hardware encoder
+    */
+   std::shared_ptr<display_t> display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config) {
++#ifdef SUNSHINE_VN_PORTABLE_LAB
++    if (vn_lab::shared_capture_requested()) {
++      return dxgi::make_vn_shared_display(hwdevice_type, config);
++    }
++#endif
+     if (config::video.capture == "ddx" || config::video.capture.empty()) {
+       if (hwdevice_type == mem_type_e::dxgi) {
+         auto disp = std::make_shared<dxgi::display_ddup_vram_t>();
+@@ -1053,6 +1105,11 @@ namespace platf {
+   }
+ 
+   std::vector<std::string> display_names(mem_type_e) {
++#ifdef SUNSHINE_VN_PORTABLE_LAB
++    if (vn_lab::shared_capture_requested()) {
++      return {"VN shared D3D11"};
++    }
++#endif
+     std::vector<std::string> display_names;
+ 
+     HRESULT status;
+diff --git a/src/platform/windows/display_vn_shared.cpp b/src/platform/windows/display_vn_shared.cpp
+new file mode 100644
+index 0000000..726266a
+--- /dev/null
++++ b/src/platform/windows/display_vn_shared.cpp
+@@ -0,0 +1,214 @@
++// SPDX-License-Identifier: GPL-3.0-only
++#include "src/windows_vn_lab.h"
++#include "display.h"
++#include "src/logging.h"
++#include "VnSharedTexture.h"
++
++#include <algorithm>
++#include <thread>
++
++namespace {
++  using namespace std::chrono_literals;
++  using Magpie::VnSharedTextureConsumer;
++  using Magpie::VnSharedTextureInfo;
++  using Magpie::VnTextureTransfer;
++  using owned_handle = std::unique_ptr<void, decltype(&CloseHandle)>;
++
++  std::filesystem::path manifest_path() {
++    constexpr std::wstring_view prefix = L"sunshine-host-profile-";
++    const auto profile = std::filesystem::current_path();
++    const auto name = profile.filename().native();
++    if (!name.starts_with(prefix) || name.size() == prefix.size()) {
++      return {};
++    }
++    return profile.parent_path() / (L"sunshine-windows-host-" + name.substr(prefix.size())) / "bridge-source.vns";
++  }
++
++  bool read_metadata(const std::filesystem::path &path, VnSharedTextureInfo &info, DWORD expected_pid) {
++    DWORD pid = 0;
++    return !path.empty() && expected_pid && SUCCEEDED(Magpie::VnReadSharedTextureManifest(path.c_str(), info, pid)) &&
++           pid == expected_pid && info.width == 640 && info.height == 480;
++  }
++
++  owned_handle open_producer(const std::filesystem::path &path, DWORD pid) {
++    owned_handle process {OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid), CloseHandle};
++    if (process && WaitForSingleObject(process.get(), 0) == WAIT_TIMEOUT) {
++      std::wstring image(32768, L'\0');
++      DWORD length = static_cast<DWORD>(image.size());
++      if (QueryFullProcessImageNameW(process.get(), 0, image.data(), &length)) {
++        image.resize(length);
++        if (vn_lab::path_is(image, path.parent_path() / "scaler-runtime" / "VnUpscaler.exe")) {
++          return process;
++        }
++      }
++    }
++    return {nullptr, CloseHandle};
++  }
++}  // namespace
++
++bool vn_lab::shared_capture_ready() {
++  const auto pid = identity(L"VN_SUNSHINE_PRODUCER_PID");
++  if (!pid || pid > MAXDWORD) {
++    return false;
++  }
++  VnSharedTextureInfo info;
++  const auto path = manifest_path();
++  return read_metadata(path, info, static_cast<DWORD>(pid)) && open_producer(path, static_cast<DWORD>(pid));
++}
++
++namespace platf::dxgi {
++  namespace {
++    class shared_texture_capture {
++    public:
++      VnSharedTextureInfo metadata;
++
++      bool open(display_base_t &display, const ::video::config_t &config) {
++        const auto raw_pid = vn_lab::identity(L"VN_SUNSHINE_PRODUCER_PID");
++        if (raw_pid == 0 || raw_pid > MAXDWORD) {
++          return false;
++        }
++        pid = static_cast<DWORD>(raw_pid);
++        manifest = manifest_path();
++        if (!read_metadata(manifest, metadata, pid)) {
++          return false;
++        }
++        producer = open_producer(manifest, pid);
++        if (!producer || display.init_vn_shared(config, metadata.adapter, metadata.width, metadata.height, metadata.format) ||
++            FAILED(display.device->QueryInterface(IID_ID3D11Device1, (void **) &device))) {
++          return false;
++        }
++        consumer = std::make_unique<VnSharedTextureConsumer>();
++        return SUCCEEDED(consumer->Open(device.get(), metadata));
++      }
++
++      capture_e read(ID3D11DeviceContext *context, ID3D11Texture2D *destination, std::chrono::milliseconds timeout) {
++        if (!consumer) {
++          return capture_e::interrupted;
++        }
++        const auto deadline = std::chrono::steady_clock::now() + timeout;
++        do {
++          if (WaitForSingleObject(producer.get(), 0) != WAIT_TIMEOUT) {
++            return source_closed("producer-exit");
++          }
++          if (!vn_lab::owned_source()) {
++            return source_closed("fixture-closed");
++          }
++          VnSharedTextureInfo current;
++          if (!read_metadata(manifest, current, pid) || current.name != metadata.name ||
++              current.format != metadata.format || current.adapter.LowPart != metadata.adapter.LowPart ||
++              current.adapter.HighPart != metadata.adapter.HighPart) {
++            return source_closed("manifest-invalidated");
++          }
++          switch (consumer->Read(context, destination)) {
++            case VnTextureTransfer::Copied:
++              if (++frames == 1) {
++                BOOST_LOG(info) << "VN_SUNSHINE:direct-shared-first-frame";
++              }
++              return capture_e::ok;
++            case VnTextureTransfer::Failed:
++              return source_closed("resource-unavailable");
++            case VnTextureTransfer::NoFrame:
++              break;
++          }
++          const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
++          if (left <= 0ms) {
++            break;
++          }
++          if (const auto ready = consumer->ReadyEvent()) {
++            WaitForSingleObject(ready, static_cast<DWORD>(std::min(left, 40ms).count()));
++          } else {
++            std::this_thread::sleep_for(std::min(left, 5ms));
++          }
++        } while (std::chrono::steady_clock::now() < deadline);
++        return capture_e::timeout;
++      }
++
++    private:
++      capture_e source_closed(std::string_view reason) {
++        consumer.reset();
++        BOOST_LOG(info) << "VN_SUNSHINE:direct-shared-ended:" << frames << ':' << reason;
++        return capture_e::interrupted;
++      }
++
++      std::filesystem::path manifest;
++      DWORD pid {};
++      owned_handle producer {nullptr, CloseHandle};
++      device1_t device;
++      std::unique_ptr<VnSharedTextureConsumer> consumer;
++      std::uint64_t frames {};
++    };
++
++    class shared_texture_ram final: public display_ram_t {
++    public:
++      bool open(const ::video::config_t &config) {
++        if (!source.open(*this, config)) {
++          return false;
++        }
++        D3D11_TEXTURE2D_DESC desc {};
++        desc.Width = source.metadata.width;
++        desc.Height = source.metadata.height;
++        desc.MipLevels = 1;
++        desc.ArraySize = 1;
++        desc.Format = source.metadata.format;
++        desc.SampleDesc.Count = 1;
++        desc.Usage = D3D11_USAGE_STAGING;
++        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++        if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture))) {
++          return false;
++        }
++        BOOST_LOG(info) << "VN_SUNSHINE:direct-shared:640x480:software-readback:" << static_cast<unsigned>(desc.Format);
++        return true;
++      }
++
++      capture_e snapshot(const pull_free_image_cb_t &pull, std::shared_ptr<platf::img_t> &img_out,
++                         std::chrono::milliseconds timeout, bool) override {
++        const auto result = source.read(device_ctx.get(), texture.get(), timeout);
++        if (result != capture_e::ok) {
++          return result;
++        }
++        const auto timestamp = std::chrono::steady_clock::now();
++        if (!pull(img_out)) {
++          return capture_e::interrupted;
++        }
++        if (FAILED(device_ctx->Map(texture.get(), 0, D3D11_MAP_READ, 0, &img_info))) {
++          return capture_e::error;
++        }
++        const auto unmap = util::fail_guard([&]() {
++          device_ctx->Unmap(texture.get(), 0);
++          img_info.pData = nullptr;
++        });
++        if (complete_img(img_out.get(), false)) {
++          return capture_e::error;
++        }
++        const auto bytes = static_cast<const std::uint8_t *>(img_info.pData);
++        std::copy_n(bytes, std::size_t(img_info.RowPitch) * source.metadata.height, img_out->data);
++        if (source.metadata.format == DXGI_FORMAT_R8G8B8A8_UNORM) {
++          // The Windows software converter reads BGRA. Swap just the R and B bytes.
++          for (UINT row = 0; row < source.metadata.height; ++row) {
++            const auto line = img_out->data + std::size_t(row) * img_out->row_pitch;
++            for (UINT x = 0; x < source.metadata.width; ++x) {
++              std::swap(line[4 * x], line[4 * x + 2]);
++            }
++          }
++        }
++        img_out->frame_timestamp = timestamp;
++        return capture_e::ok;
++      }
++
++      capture_e release_snapshot() override {
++        return capture_e::ok;
++      }
++
++    private:
++      shared_texture_capture source;
++    };
++  }  // namespace
++
++  std::shared_ptr<display_t> make_vn_shared_display(mem_type_e type, const ::video::config_t &config) {
++    if (type != mem_type_e::system) {
++      return nullptr;
++    }
++    auto source = std::make_shared<shared_texture_ram>();
++    return source->open(config) ? source : nullptr;
++  }
++}  // namespace platf::dxgi
+diff --git a/src/windows_vn_lab.h b/src/windows_vn_lab.h
+index 830d5e6..207c417 100644
+--- a/src/windows_vn_lab.h
++++ b/src/windows_vn_lab.h
+@@ -38,16 +38,29 @@ namespace vn_lab {
+       return false;
+     }
+     std::ifstream file(path);
+-    constexpr std::array lines {
++    constexpr std::array before_capture {
+       "address_family = ipv4", "bind_address = 127.0.0.1", "port = 57889", "upnp = disabled",
+       "system_tray = disabled", "origin_web_ui_allowed = pc", "sunshine_name = VN Windows Native Host",
+-      "capture = wgc", "encoder = software", "hevc_mode = 1", "av1_mode = 1",
++    };
++    constexpr std::array after_capture {
++      "hevc_mode = 1", "av1_mode = 1",
+       "dd_configuration_option = disabled", "stream_audio = disabled",
+       "install_steam_audio_drivers = disabled", "mouse = disabled", "keyboard = disabled",
+       "controller = disabled",
+     };
+     std::string line;
+-    for (const auto expected : lines) {
++    for (const auto expected : before_capture) {
++      if (!std::getline(file, line) || line != expected) {
++        return false;
++      }
++    }
++    if (!std::getline(file, line) || (line != "capture = wgc" && line != "capture = vn_shared")) {
++      return false;
++    }
++    if (!std::getline(file, line) || line != "encoder = software") {
++      return false;
++    }
++    for (const auto expected : after_capture) {
+       if (!std::getline(file, line) || line != expected) {
+         return false;
+       }
+@@ -98,6 +111,12 @@ namespace vn_lab {
+     return path_is(std::filesystem::path(executable), profile / "sunshine-vn-host-lab.exe");
+   }
+ 
++  inline bool shared_capture_requested() {
++    return config::video.capture == "vn_shared";
++  }
++
++  bool shared_capture_ready();
++
+   /** @brief Reject configuration that would expand the scope of the host experiment. */
+   inline bool accepts_config() {
+     using config::video_t;
+@@ -107,7 +126,8 @@ namespace vn_lab {
+            config::sunshine.address_family == "ipv4" && config::sunshine.port == port &&
+            !config::sunshine.flags.test(config::flag::UPNP) && !config::sunshine.system_tray &&
+            config::sunshine.prep_cmds.empty() && config::nvhttp.origin_web_ui_allowed == "pc" &&
+-           config::video.capture == "wgc" && config::video.encoder == "software" &&
++           (config::video.capture == "wgc" || shared_capture_requested()) &&
++           config::video.encoder == "software" &&
+            config::video.dd.configuration_option == video_t::dd_t::config_option_e::disabled &&
+            !config::input.mouse && !config::input.keyboard && !config::input.controller &&
+            !config::audio.stream && !config::audio.install_steam_drivers &&

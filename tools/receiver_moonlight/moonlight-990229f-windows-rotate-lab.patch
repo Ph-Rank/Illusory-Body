@@ -1,0 +1,14 @@
+--- a/app/streaming/input/loopbackmouse.h
++++ b/app/streaming/input/loopbackmouse.h
+@@ -41,7 +41,10 @@ public:
+             }
+             int width, height;
+             SDL_GetWindowSize(window, &width, &height);
+-            if (width != WindowWidth || height != WindowHeight) {
++            const bool portrait = desktopPointer() && step >= 4 &&
++                    qEnvironmentVariableIntValue("VN_LAB_ROTATE_RECEIVER") == 1;
++            if (width != (portrait ? 720 : WindowWidth) ||
++                    height != (portrait ? 960 : WindowHeight)) {
+                 SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "VN_LOOPBACK:input-window-mismatch:%dx%d", width, height);
+                 m_Failed = true;
+                 return;

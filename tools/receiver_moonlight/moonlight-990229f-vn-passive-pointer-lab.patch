@@ -1,0 +1,88 @@
+--- a/app/streaming/input/loopbackmouse.h
++++ b/app/streaming/input/loopbackmouse.h
+@@ -4,6 +4,10 @@
+ #include "SDL_compat.h"
+ 
+ #include <QFile>
++
++#ifdef _WIN32
++#include <SDL_syswm.h>
++#endif
+ 
+ namespace VnLoopbackMouse {
+ 
+@@ -16,6 +20,40 @@
+ {
+     return qEnvironmentVariableIntValue("VN_LAB_MOUSE") == 1;
+ }
++
++#ifdef _WIN32
++inline bool showWithoutActivation(SDL_Window* window)
++{
++    SDL_SysWMinfo info = {};
++    SDL_VERSION(&info.version);
++    if (!SDL_GetWindowWMInfo(window, &info) || info.subsystem != SDL_SYSWM_WINDOWS) {
++        return false;
++    }
++    const HWND target = info.info.win.window;
++    DWORD owner = 0;
++    if (!GetWindowThreadProcessId(target, &owner) || owner != GetCurrentProcessId()) {
++        return false;
++    }
++    SetLastError(ERROR_SUCCESS);
++    const auto style = GetWindowLongPtrW(target, GWL_EXSTYLE);
++    if ((!style && GetLastError()) || GetForegroundWindow() == target) {
++        return false;
++    }
++    SetLastError(ERROR_SUCCESS);
++    if (!SetWindowLongPtrW(target, GWL_EXSTYLE, style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) && GetLastError()) {
++        return false;
++    }
++    SDL_SetHint("SDL_WINDOW_NO_ACTIVATION_WHEN_SHOWN", "1");
++    SDL_SetHint("SDL_WINDOW_ACTIVATE_WHEN_SHOWN", "0");
++    SDL_ShowWindow(window);
++    const bool passive = GetForegroundWindow() != target &&
++        (GetWindowLongPtrW(target, GWL_EXSTYLE) & WS_EX_NOACTIVATE) != 0;
++    if (passive) {
++        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "VN_LOOPBACK:pointer-window-noactivate");
++    }
++    return passive;
++}
++#endif
+ 
+ class Replay
+ {
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -1875,6 +1875,12 @@
+ 
+     // We always want a resizable window with High DPI enabled
+     Uint32 defaultWindowFlags = SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_RESIZABLE;
++#if defined(MOONLIGHT_VN_LOOPBACK_LAB) && defined(_WIN32)
++    const bool passiveHostFit = replayMouse && qEnvironmentVariableIntValue("VN_LAB_HOST_FIT") == 1;
++    if (passiveHostFit) {
++        defaultWindowFlags |= SDL_WINDOW_HIDDEN;
++    }
++#endif
+ 
+     // If we're starting in windowed mode and the Moonlight GUI is maximized or
+     // minimized, match that with the streaming window.
+@@ -1936,6 +1942,18 @@
+         }
+     }
+ 
++#if defined(MOONLIGHT_VN_LOOPBACK_LAB) && defined(_WIN32)
++    if (passiveHostFit && !VnLoopbackMouse::showWithoutActivation(m_Window)) {
++        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "VN_LOOPBACK:pointer-window-could-not-remain-passive");
++        SDL_DestroyWindow(m_Window);
++        m_Window = nullptr;
++        delete m_InputHandler;
++        m_InputHandler = nullptr;
++        SDL_QuitSubSystem(SDL_INIT_VIDEO);
++        QThreadPool::globalInstance()->start(new DeferredSessionCleanupTask(this));
++        return;
++    }
++#endif
+     m_InputHandler->setWindow(m_Window);
+ 
+     QSvgRenderer svgIconRenderer(QString(":/res/moonlight.svg"));

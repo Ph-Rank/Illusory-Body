@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Command game</title>
+<style>
+* { box-sizing: border-box }
+html, body { height: 100%; margin: 0 }
+body { display: grid; grid-template: repeat(3,1fr) / repeat(3,1fr); background: #172b3a; color: white; font: 16px system-ui }
+button { margin: 8px; font: inherit; border: 1px solid #71aca3; background: #284e59; color: inherit }
+button[aria-pressed="true"] { background: #915534 }
+</style>
+<script>
+addEventListener('DOMContentLoaded', () => {
+  const labels = ['Scout','Inspect','Watch','Wait','Move','Return','Map','Supplies','Camp'];
+  for (const [index, label] of labels.entries()) {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.dataset.command = index + 1;
+    document.body.appendChild(b);
+  }
+  const send = entry => chrome.webview.postMessage(entry);
+  const notifySize = () => send({event:'layout', width:innerWidth, height:innerHeight, dpi:devicePixelRatio,
+     targets:[...document.querySelectorAll('button')].map(b => {
+        const r = b.getBoundingClientRect();
+        return [(r.left+r.right)/2,(r.top+r.bottom)/2];
+     })});
+  for (const kind of ['pointerdown','pointerup','click','dblclick']) {
+    document.addEventListener(kind, e => {
+      const id = Number(e.target.dataset.command || 0);
+      if (kind === 'click' && id) {
+        document.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b === e.target)));
+      }
+      send({event:kind,id,x:e.clientX,y:e.clientY,buttons:e.buttons});
+    });
+  }
+  addEventListener('resize', notifySize);
+  notifySize();
+});
+</script><body></body></html>

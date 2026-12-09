@@ -1,0 +1,163 @@
+diff --git a/src/main.cpp b/src/main.cpp
+index 127087d..91b9c7d 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -483,6 +483,9 @@ int main(int argc, char *argv[]) {
+ 
+   if (video::probe_encoders()) {
+     BOOST_LOG(error) << "Video failed to find working encoder"sv;
++#ifdef SUNSHINE_VN_PORTABLE_LAB
++    return 2;
++#endif
+   }
+ 
+   if (http::init()) {
+diff --git a/src/platform/windows/display.h b/src/platform/windows/display.h
+index c9077cc..3cbcbcc 100644
+--- a/src/platform/windows/display.h
++++ b/src/platform/windows/display.h
+@@ -535,6 +535,10 @@ namespace platf::dxgi {
+    */
+   class display_vram_t: public display_base_t, public std::enable_shared_from_this<display_vram_t> {
+   public:
++#ifdef SUNSHINE_VN_PORTABLE_LAB
++    capture_e capture_vn_shared_frame(const pull_free_image_cb_t &pull, std::shared_ptr<platf::img_t> &img_out,
++                                     const std::function<capture_e(ID3D11Texture2D *)> &read);
++#endif
+     /**
+      * @brief Allocate an image buffer compatible with this display backend.
+      *
+diff --git a/src/platform/windows/display_vn_shared.cpp b/src/platform/windows/display_vn_shared.cpp
+index 726266a..77b5025 100644
+--- a/src/platform/windows/display_vn_shared.cpp
++++ b/src/platform/windows/display_vn_shared.cpp
+@@ -202,13 +202,48 @@ namespace platf::dxgi {
+     private:
+       shared_texture_capture source;
+     };
++
++    class shared_texture_vram final: public display_vram_t {
++    public:
++      bool open(const ::video::config_t &config) {
++        if (!source.open(*this, config)) {
++          return false;
++        }
++        DXGI_ADAPTER_DESC1 description {};
++        if (FAILED(adapter->GetDesc1(&description)) || description.VendorId != 0x10DE) {
++          return false;
++        }
++        BOOST_LOG(info) << "VN_SUNSHINE:direct-shared:640x480:vram-copy:"
++                        << static_cast<unsigned>(source.metadata.format) << ':' << description.AdapterLuid.LowPart
++                        << ',' << description.AdapterLuid.HighPart;
++        return true;
++      }
++
++      capture_e snapshot(const pull_free_image_cb_t &pull, std::shared_ptr<platf::img_t> &img_out,
++                         std::chrono::milliseconds timeout, bool) override {
++        return capture_vn_shared_frame(pull, img_out, [&](ID3D11Texture2D *texture) {
++          return source.read(device_ctx.get(), texture, timeout);
++        });
++      }
++
++      capture_e release_snapshot() override {
++        return capture_e::ok;
++      }
++
++    private:
++      shared_texture_capture source;
++    };
+   }  // namespace
+ 
+   std::shared_ptr<display_t> make_vn_shared_display(mem_type_e type, const ::video::config_t &config) {
+-    if (type != mem_type_e::system) {
+-      return nullptr;
++    if (type == mem_type_e::system && config::video.encoder == "software") {
++      auto source = std::make_shared<shared_texture_ram>();
++      return source->open(config) ? source : nullptr;
++    }
++    if (type == mem_type_e::dxgi && config::video.encoder == "nvenc") {
++      auto source = std::make_shared<shared_texture_vram>();
++      return source->open(config) ? source : nullptr;
+     }
+-    auto source = std::make_shared<shared_texture_ram>();
+-    return source->open(config) ? source : nullptr;
++    return nullptr;
+   }
+ }  // namespace platf::dxgi
+diff --git a/src/platform/windows/display_vram.cpp b/src/platform/windows/display_vram.cpp
+index 558c3bf..d444b0f 100644
+--- a/src/platform/windows/display_vram.cpp
++++ b/src/platform/windows/display_vram.cpp
+@@ -1908,6 +1908,35 @@ namespace platf::dxgi {
+     return 0;
+   }
+ 
++#ifdef SUNSHINE_VN_PORTABLE_LAB
++  capture_e display_vram_t::capture_vn_shared_frame(const pull_free_image_cb_t &pull, std::shared_ptr<platf::img_t> &img_out,
++                                                    const std::function<capture_e(ID3D11Texture2D *)> &read) {
++    if (!pull(img_out)) {
++      return capture_e::interrupted;
++    }
++    const auto image = std::static_pointer_cast<img_d3d_t>(img_out);
++    if (complete_img(image.get(), false)) {
++      return capture_e::error;
++    }
++    const HRESULT acquired = image->capture_mutex->AcquireSync(0, 0);
++    if (acquired == WAIT_TIMEOUT) {
++      return capture_e::timeout;
++    }
++    if (acquired != S_OK) {
++      return capture_e::error;
++    }
++    const auto status = read(image->capture_texture.get());
++    if (image->capture_mutex->ReleaseSync(0) != S_OK) {
++      return capture_e::error;
++    }
++    if (status == capture_e::ok) {
++      image->blank = false;
++      image->frame_timestamp = std::chrono::steady_clock::now();
++    }
++    return status;
++  }
++#endif
++
+   std::shared_ptr<platf::img_t> display_vram_t::alloc_img() {
+     auto img = std::make_shared<img_d3d_t>();
+ 
+diff --git a/src/video.cpp b/src/video.cpp
+index 843a19a..0c6d75c 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -3342,6 +3342,9 @@ namespace video {
+ 
+       if (chosen_encoder == nullptr) {
+         BOOST_LOG(error) << "Couldn't find any working encoder matching ["sv << config::video.encoder << ']';
++#ifdef SUNSHINE_VN_PORTABLE_LAB
++        return -1;
++#endif
+       }
+     }
+ 
+diff --git a/src/windows_vn_lab.h b/src/windows_vn_lab.h
+index 207c417..f81fc6b 100644
+--- a/src/windows_vn_lab.h
++++ b/src/windows_vn_lab.h
+@@ -57,7 +57,8 @@ namespace vn_lab {
+     if (!std::getline(file, line) || (line != "capture = wgc" && line != "capture = vn_shared")) {
+       return false;
+     }
+-    if (!std::getline(file, line) || line != "encoder = software") {
++    const bool direct = line == "capture = vn_shared";
++    if (!std::getline(file, line) || (line != "encoder = software" && !(direct && line == "encoder = nvenc"))) {
+       return false;
+     }
+     for (const auto expected : after_capture) {
+@@ -127,7 +128,7 @@ namespace vn_lab {
+            !config::sunshine.flags.test(config::flag::UPNP) && !config::sunshine.system_tray &&
+            config::sunshine.prep_cmds.empty() && config::nvhttp.origin_web_ui_allowed == "pc" &&
+            (config::video.capture == "wgc" || shared_capture_requested()) &&
+-           config::video.encoder == "software" &&
++           (config::video.encoder == "software" || (shared_capture_requested() && config::video.encoder == "nvenc")) &&
+            config::video.dd.configuration_option == video_t::dd_t::config_option_e::disabled &&
+            !config::input.mouse && !config::input.keyboard && !config::input.controller &&
+            !config::audio.stream && !config::audio.install_steam_drivers &&

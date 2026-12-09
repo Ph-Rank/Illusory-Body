@@ -1,0 +1,173 @@
+#include "pch.h"
+#include "ScalingOptions.h"
+#include "Logger.h"
+#include "StrHelper.h"
+
+namespace Magpie {
+
+static std::string LogParameters(const phmap::flat_hash_map<std::string, float>& params) noexcept {
+	std::string result;
+
+	if (params.empty()) {
+		result = "无";
+	} else {
+		for (const auto& pair : params) {
+			result.append(fmt::format("\n\t\t\t\t{}: {}", pair.first, pair.second));
+		}
+	}
+	
+	return result;
+}
+
+static std::string LogEffects(const std::vector<EffectOption>& effects) noexcept {
+	std::string result;
+	for (const EffectOption& effect : effects) {
+		result.append(fmt::format(R"(
+		{}
+			scalingType: {}
+			scale: {},{}
+			parameters: {})",
+			effect.name,
+			(int)effect.scalingType,
+			effect.scale.first, effect.scale.second,
+			LogParameters(effect.parameters)
+		));
+	}
+	return result;
+}
+
+void ScalingOptions::Prepare() noexcept {
+	assert(!effects.empty());
+	assert(cropping.Left >= 0 && cropping.Top >= 0 &&
+		cropping.Right >= 0 && cropping.Bottom >= 0);
+	assert(minFrameRate >= 0);
+	assert(!maxFrameRate.has_value() || *maxFrameRate > 0);
+	assert(cursorScaleFactor >= 0);
+	assert(!autoHideCursorDelay.has_value() || *autoHideCursorDelay > 0);
+	assert(initialWindowedScaleFactor >= 0);
+	assert(!overlayOptions.scaleShortcut.empty());
+	assert(!overlayOptions.windowedModeScaleShortcut.empty());
+	assert(!overlayOptions.takeScreenshotShortcut.empty());
+	assert(showToast && showError && save);
+
+	// GDI 和 DwmSharedSurface 不支持捕获标题栏
+	IsCaptureTitleBar(IsCaptureTitleBar() &&
+		captureMethod != CaptureMethod::GDI && captureMethod != CaptureMethod::DwmSharedSurface);
+
+	if (IsWindowedMode()) {
+		IsAllowScalingMaximized(false);
+		IsSimulateExclusiveFullscreen(false);
+	}
+
+	if (IsAlignedInput()) {
+		IsAllowScalingMaximized(true);
+		IsCaptureTitleBar(false);
+		IsStreamingInput(false);
+		IsWindowedMode(false);
+		outputDisplay.clear();
+		resolveOutputDisplay = {};
+	}
+
+	if (IsStreamingInput() || IsAlignedInput()) {
+		Is3DGameMode(false);
+		IsSimulateExclusiveFullscreen(false);
+		IsAdjustCursorSpeed(false);
+		// Desktop Duplication excludes the scaled window from display capture.
+		if (captureMethod == CaptureMethod::DesktopDuplication) {
+			captureMethod = CaptureMethod::GraphicsCapture;
+		}
+		IsTouchSupportEnabled(false);
+		fullscreenInitialToolbarState = ToolbarState::Off;
+		windowedInitialToolbarState = ToolbarState::Off;
+	}
+
+	if (Is3DGameMode()) {
+		duplicateFrameDetectionMode = DuplicateFrameDetectionMode::Never;
+	}
+
+	// 为 screenshotFilenameTemplate 设置默认值。screenshotsDir 可以为空，
+	// 将显示错误消息。
+	if (screenshotFilenameTemplate.empty()) {
+		screenshotFilenameTemplate = "%PN:20%";
+	}
+
+	Logger::Get().Info(fmt::format(R"(缩放选项
+	IsWindowedMode: {}
+	IsDebugMode: {}
+	IsBenchmarkMode: {}
+	IsTopmostDisabled: {}
+	IsFP16Disabled: {}
+	IsEffectCacheDisabled: {}
+	IsFontCacheDisabled: {}
+	IsSaveEffectSources: {}
+	IsWarningsAreErrors: {}
+	IsStatisticsForDynamicDetectionEnabled: {}
+	IsInlineParams: {}
+	IsTouchSupportEnabled: {}
+	IsAllowScalingMaximized: {}
+	IsSimulateExclusiveFullscreen: {}
+	Is3DGameMode: {}
+	IsStreamingInput: {}
+	IsAlignedInput: {}
+	IsCaptureTitleBar: {}
+	IsAdjustCursorSpeed: {}
+	IsDirectFlipDisabled: {}
+	cropping: {},{},{},{}
+	graphicsCardId:
+		idx: {}
+		venderId: {}
+		deviceId: {}
+	minFrameRate: {}
+	maxFrameRate: {}
+	cursorScaleFactor: {}
+	captureMethod: {}
+	multiMonitorUsage: {}
+	cursorInterpolationMode: {}
+	duplicateFrameDetectionMode: {}
+	fullscreenInitialToolbarState: {}
+	windowedInitialToolbarState: {}
+	initialWindowedScaleFactor: {}
+	screenshotsDir: {}
+	screenshotFilenameTemplate: {}
+	effects: {})",
+		IsWindowedMode(),
+		IsDebugMode(),
+		IsBenchmarkMode(),
+		IsTopmostDisabled(),
+		IsFP16Disabled(),
+		IsEffectCacheDisabled(),
+		IsFontCacheDisabled(),
+		IsSaveEffectSources(),
+		IsWarningsAreErrors(),
+		IsStatisticsForDynamicDetectionEnabled(),
+		IsInlineParams(),
+		IsTouchSupportEnabled(),
+		IsAllowScalingMaximized(),
+		IsSimulateExclusiveFullscreen(),
+		Is3DGameMode(),
+		IsStreamingInput(),
+		IsAlignedInput(),
+		IsCaptureTitleBar(),
+		IsAdjustCursorSpeed(),
+		IsDirectFlipDisabled(),
+		cropping.Left, cropping.Top, cropping.Right, cropping.Bottom,
+		graphicsCardId.idx,
+		graphicsCardId.vendorId,
+		graphicsCardId.deviceId,
+		minFrameRate,
+		maxFrameRate.has_value() ? *maxFrameRate : 0.0f,
+		cursorScaleFactor,
+		(int)captureMethod,
+		(int)multiMonitorUsage,
+		(int)cursorInterpolationMode,
+		(int)duplicateFrameDetectionMode,
+		(int)fullscreenInitialToolbarState,
+		(int)windowedInitialToolbarState,
+		initialWindowedScaleFactor,
+		StrHelper::UTF16ToUTF8(screenshotsDir.native()),
+		screenshotFilenameTemplate,
+		LogEffects(effects)
+	));
+}
+
+}

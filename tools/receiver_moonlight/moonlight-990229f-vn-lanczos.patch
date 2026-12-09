@@ -1,0 +1,147 @@
+diff --git a/app/app.pro b/app/app.pro
+index 1c0661b..ba06441 100644
+--- a/app/app.pro
++++ b/app/app.pro
+@@ -349,7 +349,8 @@ libplacebo {
+         streaming/video/ffmpeg-renderers/plvk.cpp \
+         streaming/video/ffmpeg-renderers/plvk_c.c
+     HEADERS += \
+-        streaming/video/ffmpeg-renderers/plvk.h
++        streaming/video/ffmpeg-renderers/plvk.h \
++        streaming/video/ffmpeg-renderers/vnupscale.h
+ 
+     macx {
+         SOURCES += streaming/video/ffmpeg-renderers/plvk_objc.mm
+diff --git a/app/streaming/video/ffmpeg-renderers/plvk.cpp b/app/streaming/video/ffmpeg-renderers/plvk.cpp
+index d408d09..88bcac3 100644
+--- a/app/streaming/video/ffmpeg-renderers/plvk.cpp
++++ b/app/streaming/video/ffmpeg-renderers/plvk.cpp
+@@ -1,4 +1,5 @@
+ #include "plvk.h"
++#include "vnupscale.h"
+ 
+ #include "streaming/session.h"
+ #include "streaming/streamutils.h"
+@@ -579,6 +580,7 @@ bool PlVkRenderer::initialize(PDECODER_PARAMETERS params)
+                      "pl_renderer_create() failed");
+         return false;
+     }
++    m_VnUpscale = qEnvironmentVariableIntValue(VnUpscale::Environment) == 1;
+ 
+ #ifdef PLVK_USE_EARLY_RENDER_TO_WAIT
+     SDL_Surface *emptySurface = SDL_CreateRGBSurfaceWithFormat(0, 1, 1, 0, SDL_PIXELFORMAT_ARGB8888);
+@@ -1136,7 +1138,22 @@ void PlVkRenderer::renderFrame(AVFrame *frame)
+     // Render the video image and overlays into the swapchain buffer
+     targetFrame.num_overlays = (int)overlays.size();
+     targetFrame.overlays = overlays.data();
+-    if (!pl_render_image(m_Renderer, &mappedFrame, &targetFrame, &pl_render_fast_params)) {
++    pl_render_params vnParams;
++    bool rendered = false;
++    if (VnUpscale::select(m_VnUpscale, m_Vulkan->gpu->limits, mappedFrame, targetFrame, vnParams)) {
++        rendered = pl_render_image(m_Renderer, &mappedFrame, &targetFrame, &vnParams);
++        const auto errors = pl_renderer_get_errors(m_Renderer);
++        if (!rendered || (errors.errors & VnUpscale::RenderErrors)) {
++            m_VnUpscale = false;
++            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
++                         "VN Lanczos unavailable; continuing with the standard video scaler");
++        }
++        else if (!m_VnUpscaleAnnounced) {
++            m_VnUpscaleAnnounced = true;
++            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Using VN Lanczos in the Vulkan video renderer");
++        }
++    }
++    if (!rendered && !pl_render_image(m_Renderer, &mappedFrame, &targetFrame, &pl_render_fast_params)) {
+         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                      "pl_render_image() failed");
+         // NB: We must fallthrough to call pl_swapchain_submit_frame()
+diff --git a/app/streaming/video/ffmpeg-renderers/plvk.h b/app/streaming/video/ffmpeg-renderers/plvk.h
+index 7d85691..489a589 100644
+--- a/app/streaming/video/ffmpeg-renderers/plvk.h
++++ b/app/streaming/video/ffmpeg-renderers/plvk.h
+@@ -105,6 +105,8 @@ private:
+     pl_vulkan m_Vulkan = nullptr;
+     pl_swapchain m_Swapchain = nullptr;
+     pl_renderer m_Renderer = nullptr;
++    bool m_VnUpscale = false;
++    bool m_VnUpscaleAnnounced = false;
+     pl_tex m_Textures[PL_MAX_PLANES] = {};
+     pl_color_space m_LastColorspace = {};
+ 
+diff --git a/app/streaming/video/ffmpeg-renderers/vnupscale.h b/app/streaming/video/ffmpeg-renderers/vnupscale.h
+new file mode 100644
+index 0000000..38154f4
+--- /dev/null
++++ b/app/streaming/video/ffmpeg-renderers/vnupscale.h
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: GPL-3.0-only
++#pragma once
++
++#include <libplacebo/renderer.h>
++
++namespace VnUpscale {
++
++inline constexpr char Environment[] = "MOONLIGHT_VN_LANCZOS";
++inline constexpr int RenderErrors = PL_RENDER_ERR_FBO | PL_RENDER_ERR_SAMPLING;
++
++inline bool select(bool enabled, const pl_gpu_limits& limits, const pl_frame& source,
++                   const pl_frame& target, pl_render_params& result)
++{
++    const float srcWidth = source.crop.x1 - source.crop.x0;
++    const float srcHeight = source.crop.y1 - source.crop.y0;
++    const float dstWidth = target.crop.x1 - target.crop.x0;
++    const float dstHeight = target.crop.y1 - target.crop.y0;
++    const float maxTextureSize = static_cast<float>(limits.max_tex_2d_dim);
++    if (!enabled || !(srcWidth > 0 && srcHeight > 0 &&
++                      dstWidth >= srcWidth && dstHeight >= srcHeight &&
++                      (dstWidth > srcWidth || dstHeight > srcHeight) &&
++                      dstWidth <= maxTextureSize && dstHeight <= maxTextureSize) ||
++            pl_color_space_is_hdr(&source.color) || pl_color_space_is_hdr(&target.color)) {
++        return false;
++    }
++
++    result = pl_render_fast_params;
++    // Keep the baseline's direct chroma-plane filtering when reconstructing RGB.
++    // With no plane override, libplacebo would also use this kernel there.
++    result.upscaler = &pl_filter_lanczos;
++    result.plane_upscaler = pl_render_fast_params.plane_upscaler ?
++        pl_render_fast_params.plane_upscaler : &pl_filter_bilinear;
++    result.antiringing_strength = 0.5f;
++    return true;
++}
++
++} // namespace VnUpscale
+diff --git a/app/streaming/video/ffmpeg.cpp b/app/streaming/video/ffmpeg.cpp
+index 2fd7824..3593a1a 100644
+--- a/app/streaming/video/ffmpeg.cpp
++++ b/app/streaming/video/ffmpeg.cpp
+@@ -53,6 +53,9 @@ extern "C" {
+ 
+ #ifdef HAVE_LIBPLACEBO_VULKAN
+ #include "ffmpeg-renderers/plvk.h"
++#ifdef Q_OS_WIN32
++#include "ffmpeg-renderers/vnupscale.h"
++#endif
+ #endif
+ 
+ // This is gross but it allows us to use sizeof()
+@@ -1331,6 +1334,20 @@ bool FFmpegVideoDecoder::tryInitializeRendererForUnknownDecoder(const AVCodec* d
+ 
+     // This might be a hwaccel decoder, so try any hw configs first
+     if (tryHwAccel) {
++#if defined(Q_OS_WIN32) && defined(HAVE_LIBPLACEBO_VULKAN)
++        // Windows normally chooses D3D11VA first. On explicit opt-in, give the
++        // native Vulkan Video path a chance on SDR streams, with stock fallback.
++        if (!(params->videoFormat & VIDEO_FORMAT_MASK_10BIT) &&
++                qEnvironmentVariableIntValue(VnUpscale::Environment) == 1) {
++            for (int i = 0; const auto* config = avcodec_get_hw_config(decoder, i); i++) {
++                if (config->device_type == AV_HWDEVICE_TYPE_VULKAN &&
++                        tryInitializeRenderer(decoder, AV_PIX_FMT_NONE, params, config, nullptr,
++                                              [config, params]() { return createHwAccelRenderer(config, params, 0); })) {
++                    return true;
++                }
++            }
++        }
++#endif
+         for (int pass = 0; pass <= MAX_DECODER_PASS; pass++) {
+             for (int i = 0;; i++) {
+                 const AVCodecHWConfig *config = avcodec_get_hw_config(decoder, i);

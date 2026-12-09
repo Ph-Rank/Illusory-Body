@@ -1,0 +1,93 @@
+int tile(int x, int y)
+{
+	if (x < 48 || x >= 744 || y < 112 || y >= 472) return -1;
+	return (y - 112) / 120 * 4 + (x - 48) / 174;
+}
+
+void log_point(string kind, int x, int y)
+{
+	system.Output("VN_CHART " + kind + " " + string(x) + " " + string(y) + " " + string(tile(x, y)) + "\n");
+}
+
+int main(void)
+{
+	int x = 0;
+	int y = 0;
+	int previous_tile = -1;
+	int left = 0;
+	int right = 0;
+	int key = 0;
+	int page = 0;
+	int forward = 0;
+	int back = 0;
+	int started = 0;
+	int token_x = 105;
+	int token_y = 149;
+	int dragging = 0;
+	SACT2.Init(0, 16);
+	SACT2.SP_SetCGFromFile(1, "map.png");
+	SACT2.SP_SetCGFromFile(2, "token.png");
+	SACT2.SP_SetCGFromFile(3, "report.png");
+	SACT2.SP_SetZ(1, 1);
+	SACT2.SP_SetZ(2, 2);
+	SACT2.SP_SetZ(3, 3);
+	SACT2.SP_SetPos(2, token_x, token_y);
+	SACT2.SP_SetShow(1, 1);
+	SACT2.SP_SetShow(2, 1);
+	SACT2.SP_SetShow(3, 0);
+	SACT2.Update();
+	system.Output("VN_CHART ready\n");
+	started = SACT2.Timer_Get();
+	while (SACT2.Timer_Get() - started < duration_ms && !SACT2.Key_IsDown(27)) {
+		SACT2.Update();
+		int now_key = SACT2.Key_IsDown(32);
+		if (now_key && !key) {
+			page = !page;
+			SACT2.SP_SetShow(3, page);
+			if (page) log_point("report", x, y);
+			else log_point("map", x, y);
+		}
+		key = now_key;
+		if (SACT2.Mouse_GetPos(x, y)) {
+			if (tile(x, y) != previous_tile) {
+				previous_tile = tile(x, y);
+				log_point("hover", x, y);
+			}
+			if (SACT2.Key_IsDown(1)) {
+				if (!left) {
+					log_point("down", x, y);
+					dragging = !page && x >= token_x && x < token_x + 60 && y >= token_y && y < token_y + 46;
+				}
+				left = 1;
+				if (dragging && (token_x != x - 30 || token_y != y - 23)) {
+					token_x = x - 30;
+					token_y = y - 23;
+					SACT2.SP_SetPos(2, token_x, token_y);
+					log_point("drag", x, y);
+				}
+			} else if (left) {
+				if (dragging) {
+					log_point("drop", x, y);
+					log_point("token", token_x + 30, token_y + 23);
+				}
+				else log_point("choose", x, y);
+				left = 0;
+				dragging = 0;
+			}
+			int now_right = SACT2.Key_IsDown(2);
+			SACT2.Mouse_GetWheel(forward, back);
+			if ((now_right && !right) || forward || back) {
+				page = !page;
+				SACT2.SP_SetShow(3, page);
+				if (page) log_point("report", x, y);
+				else log_point("map", x, y);
+				SACT2.Mouse_ClearWheel();
+			}
+			if (right && !now_right) log_point("rightrelease", x, y);
+			right = now_right;
+		}
+		vmTimer.Wait(12);
+	}
+	system.Output("VN_CHART closed\n");
+	return 0;
+}

@@ -1,0 +1,54 @@
+html, body {
+    margin: 0;
+    background: #16283d;
+    font-family: "Segoe UI", sans-serif;
+    color: #f1e5ce;
+}
+
+#tyrano_base {
+    overflow: hidden;
+}
+
+.fixture-art {
+    position: absolute;
+    inset: 0;
+    width: 800px;
+    height: 600px;
+    pointer-events: none;
+}
+
+.fixture-title, .fixture-caption {
+    position: absolute;
+    left: 20px;
+    right: 20px;
+    box-sizing: border-box;
+    padding: 11px 15px;
+    background: #142235;
+    border: 1px solid #718d99;
+    color: #f1e5ce;
+}
+
+.fixture-title {
+    top: 12px;
+    font-size: 24px;
+}
+
+.fixture-caption {
+    top: 520px;
+    font-size: 18px;
+}
+
+#tyrano_base .fixture-choice {
+    display: grid;
+    box-sizing: border-box;
+    place-items: center;
+    padding: 0;
+    margin: 0;
+    color: #f1e5ce;
+    border: 1px solid #718d99;
+    background: #284459;
+}
+
+#tyrano_base .fixture-choice:hover {
+    background: #426a77;
+}

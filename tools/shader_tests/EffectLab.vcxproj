@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Import Project="..\..\src\Common.Pre.props" />
+  <PropertyGroup Label="Globals">
+    <Keyword>Win32Proj</Keyword>
+    <ProjectGuid>{14C3670E-BD73-4B26-8F11-539D22097E29}</ProjectGuid>
+    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+    <OutDir>$(OutBaseDir)</OutDir>
+    <TargetName>EffectLab</TargetName>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <Import Project="..\..\src\Common.Post.props" />
+  <Import Project="$(SolutionDir)obj\$(Platform)\$(Configuration)\_ConanDeps\Magpie\conandeps.props" />
+  <PropertyGroup>
+    <CoreGenerated>$(SolutionDir)obj\$(Platform)\$(Configuration)\Magpie.Core\Generated Files</CoreGenerated>
+    <CoreGenerated Condition="'$(VnBuildRoot)' != ''">$(VnBuildRoot)\obj\Magpie.Core\Generated Files</CoreGenerated>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <AdditionalIncludeDirectories>..\..\src\Magpie.Core;..\..\src\Magpie.Core\include;..\..\src\VnUpscaler;$(CoreGenerated);..\..\packages\Microsoft.Windows.ImplementationLibrary.1.0.260126.7\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <AdditionalDependencies>Gdi32.lib;Dwmapi.lib;Shell32.lib;Ole32.lib;Imagehlp.lib;Comctl32.lib;Shlwapi.lib;Magnification.lib;bcp47mrm.lib;Shcore.lib;Uxtheme.lib;Dcomp.lib;WindowsApp.lib;CoreMessaging.lib;D3D11.lib;DXGI.lib;D3DCompiler.lib;WindowsCodecs.lib;Winmm.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="EffectLab.cpp" />
+    <ClCompile Include="..\..\src\VnUpscaler\Presets.cpp" />
+    <ClCompile Remove="..\..\src\Shared\Logger.cpp;..\..\src\Shared\SmallVector.cpp;..\..\src\Shared\StrHelper.cpp;..\..\src\Shared\Version.cpp" />
+    <ResourceCompile Remove="..\..\src\Shared\Version.rc" />
+    <ProjectReference Include="..\..\src\Magpie.Core\Magpie.Core.vcxproj">
+      <Project>{0E5205AE-DFA9-4CB8-B662-E43CD6512E2A}</Project>
+    </ProjectReference>
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

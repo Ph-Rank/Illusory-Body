@@ -1,0 +1,155 @@
+--- a/cmake/compile_definitions/windows.cmake
++++ b/cmake/compile_definitions/windows.cmake
+@@ -102,6 +102,7 @@
+             COMPILE_DEFINITIONS MAGPIE_STREAMING_INPUT_STANDALONE)
+         list(APPEND PLATFORM_TARGET_FILES
+             "${VN_POINTER_SOURCE}/WindowPointer.cpp"
++            "${VN_SHARED_CORE}/VnSharedViewport.cpp"
+             "${VN_SHARED_CORE}/StreamingInput.cpp")
+     endif()
+ endif()
+--- a/src/windows_vn_lab.h
++++ b/src/windows_vn_lab.h
+@@ -128,6 +128,18 @@
+     #endif
+   }
+ 
++  inline bool pointer_layout_requested() {
++    #ifdef SUNSHINE_VN_WINDOW_POINTER
++    static const bool enabled = []() {
++      wchar_t value[2] {};
++      return GetEnvironmentVariableW(L"VN_SUNSHINE_WINDOW_POINTER_LAYOUT", value, 2) == 1 && value[0] == L'1';
++    }();
++    return enabled;
++    #else
++    return false;
++    #endif
++  }
++
+   bool shared_capture_ready();
+ 
+   /** @brief Reject configuration that would expand the scope of the host experiment. */
+@@ -141,6 +153,7 @@
+            config::sunshine.prep_cmds.empty() && config::nvhttp.origin_web_ui_allowed == "pc" &&
+            (config::video.capture == "wgc" || shared_capture_requested()) &&
+            (!pointer_requested() || shared_capture_requested()) &&
++           (!pointer_layout_requested() || pointer_requested()) &&
+            (config::video.encoder == "software" || (shared_capture_requested() && config::video.encoder == "nvenc")) &&
+            config::video.dd.configuration_option == video_t::dd_t::config_option_e::disabled &&
+            !config::input.mouse && !config::input.keyboard && !config::input.controller &&
+--- a/src/platform/windows/display_vn_shared.cpp
++++ b/src/platform/windows/display_vn_shared.cpp
+@@ -3,6 +3,9 @@
+ #include "display.h"
+ #include "src/logging.h"
+ #include "VnSharedTexture.h"
++#ifdef SUNSHINE_VN_WINDOW_POINTER
++  #include "WindowPointer.h"
++#endif
+ 
+ #include <algorithm>
+ #include <thread>
+@@ -55,6 +58,26 @@
+   const auto path = manifest_path();
+   return read_metadata(path, info, static_cast<DWORD>(pid)) && open_producer(path, static_cast<DWORD>(pid));
+ }
++
++#ifdef SUNSHINE_VN_WINDOW_POINTER
++bool vn_lab::read_pointer_layout(HWND source, Magpie::VnSharedTextureInfo &texture,
++                                 Magpie::VnSharedViewportInfo &viewport) noexcept {
++  try {
++    const auto identity = vn_lab::identity(L"VN_SUNSHINE_PRODUCER_PID");
++    const auto manifest = manifest_path();
++    if (!source || !identity || identity > MAXDWORD ||
++        !read_metadata(manifest, texture, static_cast<DWORD>(identity))) {
++      return false;
++    }
++    auto path = manifest;
++    path.replace_extension(L".vnv");
++    return SUCCEEDED(Magpie::VnReadSharedViewport(path.c_str(), texture, static_cast<DWORD>(identity), viewport)) &&
++           viewport.source == source;
++  } catch (const std::exception&) {
++    return false;
++  }
++}
++#endif
+ 
+ namespace platf::dxgi {
+   namespace {
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -313,6 +313,7 @@
+ #ifdef SUNSHINE_VN_WINDOW_POINTER
+     std::mutex window_pointer_lock;
+     vn_lab::window_pointer window_pointer;
++    std::wstring window_pointer_generation;
+ #endif
+ 
+     int32_t accumulated_vscroll_delta;  ///< Accumulated vscroll delta.
+@@ -417,6 +418,8 @@
+ #ifdef SUNSHINE_VN_WINDOW_POINTER
+     const std::lock_guard lock(input->window_pointer_lock);
+     input->window_pointer.reset();
++    input->window_pointer_generation.clear();
++    input->touch_port = {};
+ #endif
+     input->touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
+     input->feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
+@@ -2159,11 +2162,43 @@
+     if (input.touch_port_event->peek()) {
+       const auto next = input.touch_port_event->pop();
+       if (next) {
+-        const SIZE capture{next->env_width, next->env_height};
+-        const SIZE encoded{next->width, next->height};
+-        if (pointer.bind(vn_lab::owned_source(), capture, encoded)) {
+-          BOOST_LOG(info) << "VN_SUNSHINE:window-pointer:" << capture.cx << 'x' << capture.cy
+-                          << ':' << encoded.cx << 'x' << encoded.cy;
++        input.touch_port = *next;
++        pointer.reset();
++        input.window_pointer_generation.clear();
++      }
++    }
++    const auto &port = input.touch_port;
++    if (!port) {
++      return;
++    }
++    const bool using_layout = vn_lab::pointer_layout_requested();
++    const HWND source = pointer.bound() ? pointer.source() : vn_lab::owned_source();
++    Magpie::VnSharedTextureInfo texture;
++    Magpie::VnSharedViewportInfo layout;
++    if (using_layout) {
++      if (!vn_lab::read_pointer_layout(source, texture, layout) ||
++          texture.width != port.env_width || texture.height != port.env_height) {
++        pointer.leave();
++        return;
++      }
++      if (!input.window_pointer_generation.empty() && texture.name != input.window_pointer_generation) {
++        // The ongoing stream still describes the previous encoded surface.
++        pointer.reset();
++        input.touch_port = {};
++        return;
++      }
++    }
++    if (!pointer.bound()) {
++      const SIZE capture{port.env_width, port.env_height};
++      const SIZE encoded{port.width, port.height};
++      if (pointer.bind(source, capture, encoded, using_layout ? &layout : nullptr)) {
++        input.window_pointer_generation = std::move(texture.name);
++        BOOST_LOG(info) << "VN_SUNSHINE:window-pointer:" << capture.cx << 'x' << capture.cy
++                        << ':' << encoded.cx << 'x' << encoded.cy;
++        if (using_layout) {
++          const auto &crop = layout.captured;
++          BOOST_LOG(info) << "VN_SUNSHINE:window-pointer-layout:" << crop.left << ',' << crop.top
++                          << ',' << crop.right << ',' << crop.bottom;
+         }
+       }
+     }
+@@ -2300,6 +2335,8 @@
+     {
+       const std::lock_guard lock(input->window_pointer_lock);
+       input->window_pointer.reset();
++      input->window_pointer_generation.clear();
++      input->touch_port = {};
+     }
+ #endif
+     reset_mouse_buttons();

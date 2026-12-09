@@ -1,0 +1,82 @@
+diff --git a/app/streaming/video/ffmpeg.cpp b/app/streaming/video/ffmpeg.cpp
+index 8d3f4a7..09e2701 100644
+--- a/app/streaming/video/ffmpeg.cpp
++++ b/app/streaming/video/ffmpeg.cpp
+@@ -67,6 +67,14 @@ extern "C" {
+ 
+ #define FAILED_DECODES_RESET_THRESHOLD 20
+ 
++#if defined(Q_OS_WIN32) && defined(HAVE_LIBPLACEBO_VULKAN)
++static bool shouldPreferVnVulkan(const DECODER_PARAMETERS& params)
++{
++    return !(params.videoFormat & VIDEO_FORMAT_MASK_10BIT) &&
++           (params.receiverLanczos || qEnvironmentVariableIntValue(VnUpscale::Environment) == 1);
++}
++#endif
++
+ bool FFmpegVideoDecoder::isHardwareAccelerated()
+ {
+     return m_HwDecodeCfg != nullptr ||
+@@ -1337,8 +1345,7 @@ bool FFmpegVideoDecoder::tryInitializeRendererForUnknownDecoder(const AVCodec* d
+ #if defined(Q_OS_WIN32) && defined(HAVE_LIBPLACEBO_VULKAN)
+         // Windows normally chooses D3D11VA first. On explicit opt-in, give the
+         // native Vulkan Video path a chance on SDR streams, with stock fallback.
+-        if (!(params->videoFormat & VIDEO_FORMAT_MASK_10BIT) &&
+-                (params->receiverLanczos || qEnvironmentVariableIntValue(VnUpscale::Environment) == 1)) {
++        if (shouldPreferVnVulkan(*params)) {
+             for (int i = 0; const auto* config = avcodec_get_hw_config(decoder, i); i++) {
+                 if (config->device_type == AV_HWDEVICE_TYPE_VULKAN &&
+                         tryInitializeRenderer(decoder, AV_PIX_FMT_NONE, params, config, nullptr,
+@@ -1518,7 +1525,9 @@ bool FFmpegVideoDecoder::isDecoderMatchForParams(const AVCodec *decoder, PDECODE
+            ((params->videoFormat & VIDEO_FORMAT_MASK_AV1)  && decoder->id == AV_CODEC_ID_AV1);
+ }
+ 
+-bool FFmpegVideoDecoder::tryInitializeHwAccelDecoder(PDECODER_PARAMETERS params, int pass, QSet<const AVCodec*>& terminallyFailedHardwareDecoders)
++bool FFmpegVideoDecoder::tryInitializeHwAccelDecoder(PDECODER_PARAMETERS params, int pass,
++                                                    QSet<const AVCodec*>& terminallyFailedHardwareDecoders,
++                                                    AVHWDeviceType deviceFilter)
+ {
+     const AVCodec* decoder;
+     void* codecIterator;
+@@ -1555,6 +1564,9 @@ bool FFmpegVideoDecoder::tryInitializeHwAccelDecoder(PDECODER_PARAMETERS params,
+                 // No remaining hwaccel options
+                 break;
+             }
++            if (deviceFilter != AV_HWDEVICE_TYPE_NONE && config->device_type != deviceFilter) {
++                continue;
++            }
+ 
+             // Initialize the hardware codec and submit a test frame if the renderer needs it
+             IFFmpegRenderer::InitFailureReason failureReason;
+@@ -1714,6 +1726,17 @@ bool FFmpegVideoDecoder::initialize(PDECODER_PARAMETERS params)
+     if (params->vds != StreamingPreferences::VDS_FORCE_SOFTWARE) {
+         QSet<const AVCodec*> terminallyFailedHardwareDecoders;
+ 
++#if defined(Q_OS_WIN32) && defined(HAVE_LIBPLACEBO_VULKAN)
++        if (shouldPreferVnVulkan(*params)) {
++            // Failure on the opted-in device must not exclude this decoder
++            // from the unchanged D3D11VA and other hardware fallback order.
++            QSet<const AVCodec*> failedVulkanDecoders;
++            if (tryInitializeHwAccelDecoder(params, 0, failedVulkanDecoders, AV_HWDEVICE_TYPE_VULKAN)) {
++                return true;
++            }
++        }
++#endif
++
+         // Try tier 1 hwaccel decoders first
+         if (tryInitializeHwAccelDecoder(params, 0, terminallyFailedHardwareDecoders)) {
+             return true;
+diff --git a/app/streaming/video/ffmpeg.h b/app/streaming/video/ffmpeg.h
+index 13cb83d..73104a8 100644
+--- a/app/streaming/video/ffmpeg.h
++++ b/app/streaming/video/ffmpeg.h
+@@ -71,7 +71,8 @@ private:
+ 
+     bool tryInitializeHwAccelDecoder(PDECODER_PARAMETERS params,
+                                      int pass,
+-                                     QSet<const AVCodec*>& terminallyFailedHardwareDecoders);
++                                     QSet<const AVCodec*>& terminallyFailedHardwareDecoders,
++                                     AVHWDeviceType deviceFilter = AV_HWDEVICE_TYPE_NONE);
+ 
+     bool tryInitializeNonHwAccelDecoder(PDECODER_PARAMETERS params,
+                                         bool requireZeroCopyFormat,

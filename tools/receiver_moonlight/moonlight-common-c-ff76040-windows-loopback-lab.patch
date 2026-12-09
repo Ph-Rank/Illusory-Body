@@ -1,0 +1,295 @@
+--- a/src/Connection.c
++++ b/src/Connection.c
+@@ -1,4 +1,7 @@
+ #include "Limelight-internal.h"
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++#include "VnLoopbackPorts.h"
++#endif
+ 
+ static int stage = STAGE_NONE;
+ static ConnListenerConnectionTerminated originalTerminationCallback;
+@@ -283,6 +286,13 @@
+         Limelog("RTSP port: %u\n", RtspPortNumber);
+     }
+ 
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    if (RtspPortNumber != VN_LOOPBACK_RTSP) {
++        Limelog("Loopback lab rejected the advertised RTSP port\n");
++        return -1;
++    }
++#endif
++
+     alreadyTerminated = false;
+     ConnectionInterrupted = false;
+     
+--- a/src/ConnectionTester.c
++++ b/src/ConnectionTester.c
+@@ -107,6 +107,9 @@
+ 
+ unsigned int LiTestClientConnectivity(const char* testServer, unsigned short referencePort, unsigned int testPortFlags)
+ {
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    return ML_TEST_RESULT_INCONCLUSIVE;
++#endif
+     unsigned int failingPortFlags;
+     struct sockaddr_storage address;
+     SOCKADDR_LEN address_length;
+--- a/src/ControlStream.c
++++ b/src/ControlStream.c
+@@ -1,4 +1,7 @@
+ #include "Limelight-internal.h"
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++#include "VnLoopbackPorts.h"
++#endif
+ 
+ // This is a private header, but it just contains some time macros
+ #include <enet/time.h>
+@@ -1983,7 +1986,20 @@
+ 
+         LC_ASSERT(ControlPortNumber != 0);
+ 
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++        if (ControlPortNumber != VN_LOOPBACK_CONTROL || RemoteAddr.ss_family != AF_INET ||
++                ((struct sockaddr_in*)&RemoteAddr)->sin_addr.s_addr != htonl(INADDR_LOOPBACK)) {
++            return -1;
++        }
++        {
++            struct sockaddr_in loopback = { 0 };
++            loopback.sin_family = AF_INET;
++            loopback.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++            enet_address_set_address(&localAddress, (struct sockaddr*)&loopback, sizeof(loopback));
++        }
++#else
+         enet_address_set_address(&localAddress, (struct sockaddr *)&LocalAddr, AddrLen);
++#endif
+ #ifdef __3DS__
+         // binding to wildcard port is broken on the 3DS, so we need to define a port manually
+         enet_address_set_port(&localAddress, htons(n3ds_udp_port++));
+@@ -1996,7 +2012,11 @@
+ 
+         // Create a client
+         client = enet_host_create(RemoteAddr.ss_family,
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++                                  &localAddress,
++#else
+                                   LocalAddr.ss_family != 0 ? &localAddress : NULL,
++#endif
+                                   1, CTRL_CHANNEL_COUNT, 0, 0);
+         if (client == NULL) {
+             stopping = true;
+--- a/src/PlatformSockets.c
++++ b/src/PlatformSockets.c
+@@ -1,4 +1,7 @@
+ #include "Limelight-internal.h"
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++#include "VnLoopbackPorts.h"
++#endif
+ 
+ #define TEST_PORT_TIMEOUT_SEC 3
+ 
+@@ -298,11 +301,24 @@
+     LC_SOCKADDR bindAddr;
+     int err;
+ 
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    if (addressFamily != AF_INET) {
++        WSASetLastError(WSAEAFNOSUPPORT);
++        return INVALID_SOCKET;
++    }
++#endif
++
+     s = createSocket(addressFamily, SOCK_DGRAM, IPPROTO_UDP, false);
+     if (s == INVALID_SOCKET) {
+         return INVALID_SOCKET;
+     }
+ 
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    memset(&bindAddr, 0, sizeof(bindAddr));
++    ((struct sockaddr_in*)&bindAddr)->sin_family = AF_INET;
++    ((struct sockaddr_in*)&bindAddr)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    addrLen = sizeof(struct sockaddr_in);
++#else
+     // Use localAddr to bind if it was provided
+     if (localAddr && localAddr->ss_family != 0) {
+         memcpy(&bindAddr, localAddr, addrLen);
+@@ -321,6 +337,7 @@
+         addrLen = sizeof(struct sockaddr_in);
+ #endif
+     }
++#endif
+ 
+ #ifdef __3DS__
+     // binding to wildcard port is broken on the 3DS, so we need to define a port manually
+@@ -458,6 +475,15 @@
+     LC_SOCKADDR addr;
+     struct pollfd pfd;
+     int err;
++
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    if (dstaddr->ss_family != AF_INET || addrlen != sizeof(struct sockaddr_in) ||
++            ((struct sockaddr_in*)dstaddr)->sin_addr.s_addr != htonl(INADDR_LOOPBACK) ||
++            !vnLoopbackTcpPort(port)) {
++        WSASetLastError(WSAEACCES);
++        return INVALID_SOCKET;
++    }
++#endif
+ 
+     // Create a non-blocking TCP socket
+     s = createSocket(dstaddr->ss_family, SOCK_STREAM, IPPROTO_TCP, true);
+@@ -675,6 +701,18 @@
+ 
+ int resolveHostName(const char* host, int family, int tcpTestPort, struct sockaddr_storage* addr, SOCKADDR_LEN* addrLen)
+ {
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    if (strcmp(host, VN_LOOPBACK_HOST) != 0 ||
++            (family != AF_UNSPEC && family != AF_INET) ||
++            (tcpTestPort && !vnLoopbackTcpPort(tcpTestPort & TCP_PORT_MASK))) {
++        return WSAEACCES;
++    }
++    memset(addr, 0, sizeof(*addr));
++    ((struct sockaddr_in*)addr)->sin_family = AF_INET;
++    ((struct sockaddr_in*)addr)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    *addrLen = sizeof(struct sockaddr_in);
++    return 0;
++#else
+     struct addrinfo hints, *res, *currentAddr;
+     int err;
+     bool needsFallbackV4 = false;
+@@ -750,6 +788,7 @@
+         Limelog("No working addresses found for host: %s\n", host);
+         return -1;
+     }
++#endif
+ }
+ 
+ #ifdef AF_INET6
+--- a/src/RtspConnection.c
++++ b/src/RtspConnection.c
+@@ -1,4 +1,7 @@
+ #include "Limelight-internal.h"
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++#include "VnLoopbackPorts.h"
++#endif
+ #include "Rtsp.h"
+ #include "VideoFormats.h"
+ 
+@@ -1011,6 +1014,10 @@
+ 
+     // Setup ENet if required by this GFE version
+     if (useEnet) {
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++        Limelog("Loopback lab requires RTSP over TCP\n");
++        return -1;
++#endif
+         ENetAddress address;
+         ENetEvent event;
+ 
+@@ -1166,6 +1173,14 @@
+             Limelog("Audio port: %u\n", AudioPortNumber);
+         }
+ 
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++        if (AudioPortNumber != VN_LOOPBACK_AUDIO) {
++            freeMessage(&response);
++            ret = -1;
++            goto Exit;
++        }
++#endif
++
+         // Parse the Sunshine ping payload protocol extension if present
+         memset(&AudioPingPayload, 0, sizeof(AudioPingPayload));
+         pingPayload = getOptionContent(response.options, "X-SS-Ping-Payload");
+@@ -1251,6 +1266,12 @@
+         }
+ 
+         freeMessage(&response);
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++        if (VideoPortNumber != VN_LOOPBACK_VIDEO) {
++            ret = -1;
++            goto Exit;
++        }
++#endif
+     }
+ 
+     if (AppVersionQuad[0] >= 5) {
+@@ -1295,6 +1316,12 @@
+         }
+ 
+         freeMessage(&response);
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++        if (ControlPortNumber != VN_LOOPBACK_CONTROL) {
++            ret = -1;
++            goto Exit;
++        }
++#endif
+     }
+ 
+     {
+--- a/src/SimpleStun.c
++++ b/src/SimpleStun.c
+@@ -113,6 +113,9 @@
+ // This is extremely rudamentary STUN code simply for deriving the WAN IPv4 address when behind a NAT.
+ int LiFindExternalAddressIP4(const char* stunServer, unsigned short stunPort, unsigned int* wanAddr)
+ {
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    return -1;
++#endif
+     SOCKET sock;
+     struct addrinfo* stunAddrs;
+     struct addrinfo hints;
+--- a/src/VideoStream.c
++++ b/src/VideoStream.c
+@@ -67,16 +67,33 @@
+     // to sending a packet prior to the host PC binding to that port.
+     int pingCount = 0;
+     while (!PltIsThreadInterrupted(&udpPingThread)) {
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++        int sent;
++#endif
+         if (VideoPingPayload.payload[0] != 0) {
+             pingCount++;
+             VideoPingPayload.sequenceNumber = BE32(pingCount);
+ 
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++            sent = sendto(rtpSocket, (char*)&VideoPingPayload, sizeof(VideoPingPayload), 0, (struct sockaddr*)&saddr, AddrLen);
++#else
+             sendto(rtpSocket, (char*)&VideoPingPayload, sizeof(VideoPingPayload), 0, (struct sockaddr*)&saddr, AddrLen);
++#endif
+         }
+         else {
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++            pingCount++;
++            sent = sendto(rtpSocket, legacyPingData, sizeof(legacyPingData), 0, (struct sockaddr*)&saddr, AddrLen);
++#else
+             sendto(rtpSocket, legacyPingData, sizeof(legacyPingData), 0, (struct sockaddr*)&saddr, AddrLen);
+-        }
+-
++#endif
++        }
++
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++        if (pingCount <= 8) {
++            Limelog("VN_LOOPBACK:video-ping:%d:%d:%d\n", pingCount, sent, sent == SOCKET_ERROR ? LastSocketError() : 0);
++        }
++#endif
+         PltSleepMsInterruptible(&udpPingThread, 500);
+     }
+ }
+--- /dev/null
++++ b/src/VnLoopbackPorts.h
+@@ -0,0 +1,15 @@
++#pragma once
++
++#define VN_LOOPBACK_HOST "127.0.0.1"
++#define VN_LOOPBACK_ENDPOINT "127.0.0.1:57889"
++#define VN_LOOPBACK_HTTPS 57884
++#define VN_LOOPBACK_HTTP 57889
++#define VN_LOOPBACK_RTSP 57910
++#define VN_LOOPBACK_VIDEO 57898
++#define VN_LOOPBACK_CONTROL 57899
++#define VN_LOOPBACK_AUDIO 57900
++
++static inline int vnLoopbackTcpPort(unsigned short port)
++{
++    return port == VN_LOOPBACK_HTTP || port == VN_LOOPBACK_HTTPS || port == VN_LOOPBACK_RTSP;
++}

@@ -1,0 +1,580 @@
+--- a/app/app.pro
++++ b/app/app.pro
+@@ -23,6 +23,7 @@
+ }
+ 
+ TEMPLATE = app
++HEADERS += loopbacklab.h
+ 
+ # The following define makes your compiler emit warnings if you use
+ # any feature of Qt which has been marked as deprecated (the exact warnings
+--- a/app/backend/autoupdatechecker.cpp
++++ b/app/backend/autoupdatechecker.cpp
+@@ -33,6 +33,9 @@
+ 
+ void AutoUpdateChecker::start()
+ {
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    return;
++#endif
+     if (!m_Nam) {
+         Q_ASSERT(m_Nam);
+         return;
+--- a/app/backend/computermanager.cpp
++++ b/app/backend/computermanager.cpp
+@@ -376,6 +376,7 @@
+         return;
+     }
+ 
++#ifndef MOONLIGHT_VN_LOOPBACK_LAB
+     if (m_Prefs->enableMdns) {
+         // Start an MDNS query for GameStream hosts
+         m_MdnsServer.reset(new QMdnsEngine::Server());
+@@ -393,6 +394,7 @@
+     else {
+         qWarning() << "mDNS is disabled by user preference";
+     }
++#endif
+ 
+     // Start polling threads for each known host
+     QMapIterator<QString, NvComputer*> i(m_KnownHosts);
+--- a/app/backend/nvcomputer.cpp
++++ b/app/backend/nvcomputer.cpp
+@@ -1,6 +1,7 @@
+ #include "nvcomputer.h"
+ #include "nvapp.h"
+ #include "settings/compatfetcher.h"
++#include "loopbacklab.h"
+ 
+ #include <QUdpSocket>
+ #include <QTcpSocket>
+@@ -222,6 +223,9 @@
+ 
+ bool NvComputer::wake() const
+ {
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    return false;
++#else
+     QByteArray wolPayload;
+ 
+     {
+@@ -360,6 +364,7 @@
+     }
+ 
+     return success;
++#endif
+ }
+ 
+ NvComputer::ReachabilityType NvComputer::getActiveAddressReachability() const
+@@ -377,6 +382,13 @@
+         // the computer lock while doing socket operations
+         copyOfActiveAddress = activeAddress;
+     }
++
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    if (copyOfActiveAddress.address() != QStringLiteral(VN_LOOPBACK_HOST) ||
++        copyOfActiveAddress.port() != VN_LOOPBACK_HTTP) {
++        return ReachabilityType::RI_UNKNOWN;
++    }
++#endif
+ 
+     QTcpSocket s;
+     s.setProxy(QNetworkProxy::NoProxy);
+@@ -493,6 +505,9 @@
+ {
+     QReadLocker readLocker(&lock);
+     QVector<NvAddress> uniqueAddressList;
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    return {NvAddress(QStringLiteral(VN_LOOPBACK_HOST), VN_LOOPBACK_HTTP)};
++#endif
+ 
+     // Start with addresses correctly ordered
+     uniqueAddressList.append(activeAddress);
+--- a/app/backend/nvhttp.cpp
++++ b/app/backend/nvhttp.cpp
+@@ -1,5 +1,6 @@
+ #include "nvhttp.h"
+ #include "nvcomputer.h"
++#include "loopbacklab.h"
+ #include <Limelight.h>
+ 
+ #include <QCoreApplication>
+@@ -503,6 +504,13 @@
+                  ((arguments != nullptr) ? ("&" + arguments) : ""));
+ 
+     QNetworkRequest request(url);
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    if (!LoopbackLab::allowsHttp(url)) {
++        throw QtNetworkReplyException(QNetworkReply::ContentAccessDenied,
++                                      QStringLiteral("Loopback lab denied an unexpected destination"));
++    }
++    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
++#endif
+ 
+     // Add our client certificate
+     request.setSslConfiguration(IdentityManager::get()->getSslConfig());
+@@ -554,7 +562,11 @@
+ #endif
+ 
+     if (logLevel >= NvLogLevel::NVLL_VERBOSE) {
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++        qInfo() << "Executing loopback request:" << url.adjusted(QUrl::RemoveQuery).toString();
++#else
+         qInfo() << "Executing request:" << url.toString();
++#endif
+     }
+     loop.exec(QEventLoop::ExcludeUserInputEvents);
+ 
+@@ -562,7 +574,11 @@
+     if (!reply->isFinished())
+     {
+         if (logLevel >= NvLogLevel::NVLL_ERROR) {
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++            qWarning() << "Aborting timed out loopback request for" << url.adjusted(QUrl::RemoveQuery).toString();
++#else
+             qWarning() << "Aborting timed out request for" << url.toString();
++#endif
+         }
+         reply->abort();
+     }
+--- a/app/backend/richpresencemanager.cpp
++++ b/app/backend/richpresencemanager.cpp
+@@ -7,7 +7,7 @@
+ RichPresenceManager::RichPresenceManager(StreamingPreferences& prefs, QString gameName)
+     : m_DiscordActive(false)
+ {
+-#ifdef HAVE_DISCORD
++#if defined(HAVE_DISCORD) && !defined(MOONLIGHT_VN_LOOPBACK_LAB)
+     if (prefs.richPresence) {
+         DiscordEventHandlers handlers = {};
+         handlers.ready = discordReady;
+--- /dev/null
++++ b/app/loopbacklab.h
+@@ -0,0 +1,82 @@
++#pragma once
++
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++#include <QDir>
++#include <QFileInfo>
++#include <QObject>
++#include <QUrl>
++#include <VnLoopbackPorts.h>
++#include <cstring>
++
++namespace LoopbackLab {
++
++inline bool allowsHttp(const QUrl& url)
++{
++    return url.host() == QLatin1String(VN_LOOPBACK_HOST) && url.userInfo().isEmpty() &&
++        ((url.scheme() == QLatin1String("http") && url.port() == VN_LOOPBACK_HTTP) ||
++         (url.scheme() == QLatin1String("https") && url.port() == VN_LOOPBACK_HTTPS));
++}
++
++inline bool allowsAction(const char* action, const char* host)
++{
++    return std::strcmp(host, VN_LOOPBACK_ENDPOINT) == 0 &&
++        (std::strcmp(action, "pair") == 0 || std::strcmp(action, "stream") == 0 ||
++         std::strcmp(action, "list") == 0);
++}
++
++inline bool allowsStartup(int argc, char* argv[])
++{
++    if (argc < 3 || !allowsAction(argv[1], argv[2]) ||
++        !QDir::currentPath().startsWith(QStringLiteral("E:/VN-Upscaler/work/"), Qt::CaseInsensitive) ||
++        !QFileInfo(QStringLiteral("portable.dat")).isFile() ||
++        !QFileInfo(QStringLiteral("vn-loopback-profile.dat")).isFile()) {
++        return false;
++    }
++    if (std::strcmp(argv[1], "pair") == 0) {
++        return argc == 5 && std::strcmp(argv[3], "--pin") == 0 && std::strcmp(argv[4], "5173") == 0;
++    }
++    if (std::strcmp(argv[1], "list") == 0) {
++        return argc == 3;
++    }
++    const char* expected[] = {
++        "VN Loopback Fixture", "--resolution", "640x480", "--fps", "15", "--bitrate", "3000",
++        "--video-codec", "H.264", "--video-decoder", "software", "--display-mode", "windowed",
++        "--absolute-mouse", "--no-keep-awake", "--no-game-optimization", "--no-vsync",
++        "--capture-system-keys", "never"
++    };
++    if (argc != 3 + sizeof(expected) / sizeof(expected[0])) {
++        return false;
++    }
++    int i = 3;
++    for (const char* argument : expected) {
++        if (std::strcmp(argv[i++], argument) != 0) {
++            return false;
++        }
++    }
++    return true;
++}
++
++inline bool selfTest()
++{
++    return allowsAction("pair", "127.0.0.1:57889") &&
++        allowsAction("stream", "127.0.0.1:57889") &&
++        !allowsAction("normal", "127.0.0.1:57889") &&
++        !allowsAction("stream", "localhost:57889") &&
++        !allowsAction("stream", "127.0.0.1:47989") &&
++        allowsHttp(QUrl(QStringLiteral("http://127.0.0.1:57889/serverinfo"))) &&
++        allowsHttp(QUrl(QStringLiteral("https://127.0.0.1:57884/pair"))) &&
++        !allowsHttp(QUrl(QStringLiteral("https://127.0.0.1:57889/pair"))) &&
++        !allowsHttp(QUrl(QStringLiteral("http://10.0.2.15:57889/serverinfo"))) &&
++        !allowsHttp(QUrl(QStringLiteral("https://[::1]:57884/pair")));
++}
++
++class ExternalUrlSink final : public QObject
++{
++    Q_OBJECT
++
++private slots:
++    void discard(const QUrl&) {}
++};
++
++}
++#endif
+--- a/app/main.cpp
++++ b/app/main.cpp
+@@ -15,6 +15,7 @@
+ #include <QRegularExpression>
+ #include <QAtomicInt>
+ #include <QTextStream>
++#include <QTimer>
+ #include <QThreadPool>
+ #include <QRunnable>
+ #include <QTime>
+@@ -23,6 +24,7 @@
+ #include <QSettings>
+ #include <QSurfaceFormat>
+ #include <QUrl>
++#include <QDesktopServices>
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -59,6 +61,7 @@
+ #include "cli/pair.h"
+ #include "cli/commandlineparser.h"
+ #include "path.h"
++#include "loopbacklab.h"
+ #include "utils.h"
+ #include "gui/computermodel.h"
+ #include "gui/appmodel.h"
+@@ -438,6 +441,19 @@
+ 
+ int main(int argc, char *argv[])
+ {
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    if (argc == 2 && std::strcmp(argv[1], "--vn-loopback-self-test") == 0) {
++        const bool pass = LoopbackLab::selfTest();
++        std::fputs(pass ? "loopback policy passed\n" : "loopback policy failed\n", stderr);
++        return pass ? 0 : 2;
++    }
++    if (!LoopbackLab::allowsStartup(argc, argv)) {
++        std::fputs("Loopback lab requires an E-drive portable profile and the fixed lab endpoint.\n", stderr);
++        return 2;
++    }
++    QNetworkProxyFactory::setUseSystemConfiguration(false);
++    QNetworkProxy::setApplicationProxy(QNetworkProxy::NoProxy);
++#endif
+     SDL_SetMainReady();
+ 
+     // Set the app version for the QCommandLineParser's showVersion() command
+@@ -448,7 +464,14 @@
+     // it is critical that these be called before Path::initialize().
+     QCoreApplication::setOrganizationName("Moonlight Game Streaming Project");
+     QCoreApplication::setOrganizationDomain("moonlight-stream.com");
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    QCoreApplication::setApplicationName("Moonlight VN Loopback Lab");
++    LoopbackLab::ExternalUrlSink urlSink;
++    QDesktopServices::setUrlHandler(QStringLiteral("http"), &urlSink, "discard");
++    QDesktopServices::setUrlHandler(QStringLiteral("https"), &urlSink, "discard");
++#else
+     QCoreApplication::setApplicationName("Moonlight");
++#endif
+ 
+     if (QFile(QDir::currentPath() + "/portable.dat").exists()) {
+         QSettings::setDefaultFormat(QSettings::IniFormat);
+@@ -1037,11 +1060,26 @@
+         }
+     case GlobalCommandLineParser::PairRequested:
+         {
+-            initialView = "qrc:/gui/CliPair.qml";
+             PairCommandLineParser pairParser;
+             pairParser.parse(app.arguments());
+             auto launcher = new CliPair::Launcher(pairParser.getHost(), pairParser.getPredefinedPin(), &app);
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++            hasGUI = false;
++            auto manager = new ComputerManager(StreamingPreferences::get());
++            manager->setParent(&app);
++            QObject::connect(launcher, &CliPair::Launcher::success, &app, [&app]() {
++                qInfo() << "VN_LOOPBACK:pair:success";
++                app.exit(0);
++            });
++            QObject::connect(launcher, &CliPair::Launcher::failed, &app, [&app](const QString& error) {
++                qWarning() << "VN_LOOPBACK:pair:failed" << error;
++                app.exit(3);
++            });
++            QTimer::singleShot(0, launcher, [launcher, manager]() { launcher->execute(manager); });
++#else
++            initialView = "qrc:/gui/CliPair.qml";
+             engine.rootContext()->setContextProperty("launcher", launcher);
++#endif
+             break;
+         }
+     case GlobalCommandLineParser::ListRequested:
+--- a/app/settings/compatfetcher.cpp
++++ b/app/settings/compatfetcher.cpp
+@@ -25,6 +25,9 @@
+ 
+ void CompatFetcher::start()
+ {
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    return;
++#endif
+     if (!m_Nam) {
+         Q_ASSERT(m_Nam);
+         return;
+--- a/app/settings/mappingfetcher.cpp
++++ b/app/settings/mappingfetcher.cpp
+@@ -21,6 +21,9 @@
+ 
+ void MappingFetcher::start()
+ {
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    return;
++#endif
+     if (!m_Nam) {
+         Q_ASSERT(m_Nam);
+         return;
+--- a/app/streaming/input/input.cpp
++++ b/app/streaming/input/input.cpp
+@@ -353,6 +353,11 @@
+ 
+ void SdlInputHandler::setCaptureActive(bool active)
+ {
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    if (active) {
++        return;
++    }
++#endif
+     if (active) {
+         // If we're in relative mode, try to activate SDL's relative mouse mode
+         if (m_AbsoluteMouseMode || SDL_SetRelativeMouseMode(SDL_TRUE) < 0) {
+--- a/app/streaming/video/ffmpeg-renderers/pacer/pacer.cpp
++++ b/app/streaming/video/ffmpeg-renderers/pacer/pacer.cpp
+@@ -2,6 +2,7 @@
+ #include "streaming/streamutils.h"
+ #include "streaming/session.h"
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ #ifdef Q_OS_WIN32
+@@ -375,8 +376,63 @@
+     m_VsyncSignalled.wakeOne();
+ }
+ 
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++// Sample the original fixture from decoded planes before passing them to the renderer.
++// The completion log follows the renderer call and does not read the compositor.
++static char labFixtureColor(const AVFrame* frame, int (&rgb)[3][3])
++{
++    if (frame->width != 640 || frame->height != 480 ||
++            (frame->format != AV_PIX_FMT_YUV420P && frame->format != AV_PIX_FMT_YUVJ420P &&
++             frame->format != AV_PIX_FMT_NV12)) {
++        return 0;
++    }
++    const bool fullRange = frame->format == AV_PIX_FMT_YUVJ420P || frame->color_range == AVCOL_RANGE_JPEG;
++    const bool interleaved = frame->format == AV_PIX_FMT_NV12;
++    const bool bt709 = frame->colorspace == AVCOL_SPC_BT709;
++    const int redV = bt709 ? (fullRange ? 403 : 459) : (fullRange ? 359 : 409);
++    const int greenU = bt709 ? (fullRange ? 48 : 55) : (fullRange ? 88 : 100);
++    const int greenV = bt709 ? (fullRange ? 120 : 136) : (fullRange ? 183 : 208);
++    const int blueU = bt709 ? (fullRange ? 475 : 541) : (fullRange ? 454 : 516);
++    // Sunshine composites the guest's default cursor around the display center.
++    const SDL_Point positions[] = {{160, 120}, {400, 180}, {480, 360}};
++    char result = 0;
++    bool consistent = true;
++    for (int i = 0; i < 3; ++i) {
++        const auto [x, y] = positions[i];
++        const int luma = frame->data[0][y * frame->linesize[0] + x];
++        const int u = frame->data[1][(y / 2) * frame->linesize[1] + (interleaved ? x : x / 2)] - 128;
++        const int v = interleaved ? frame->data[1][(y / 2) * frame->linesize[1] + x + 1] - 128
++                                  : frame->data[2][(y / 2) * frame->linesize[2] + x / 2] - 128;
++        const int l = fullRange ? 256 * luma : 298 * (luma - 16);
++        const int r = std::clamp((l + redV * v) / 256, 0, 255);
++        const int g = std::clamp((l - greenU * u - greenV * v) / 256, 0, 255);
++        const int b = std::clamp((l + blueU * u) / 256, 0, 255);
++        rgb[i][0] = r;
++        rgb[i][1] = g;
++        rgb[i][2] = b;
++        const char sample = r > g + 65 && r > b + 65 ? 'R'
++                          : g > r + 65 && g > b + 65 ? 'G'
++                          : b > r + 65 && b > g + 65 ? 'B' : 0;
++        if (!sample || (result && sample != result)) {
++            consistent = false;
++        }
++        result = sample;
++    }
++    return consistent ? result : 0;
++}
++#endif
++
+ void Pacer::renderFrame(AVFrame* frame)
+ {
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    int labRgb[3][3] = {};
++    const char labColor = labFixtureColor(frame, labRgb);
++    ++m_LabRenderCalls;
++    if (m_LabRenderCalls <= 3 || m_LabRenderCalls % 30 == 0) {
++        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "VN_LOOPBACK:pacer-input:%d:%dx%d:%d:%c",
++                    m_LabRenderCalls, frame->width, frame->height, frame->format, labColor ? labColor : '?');
++    }
++#endif
+     // Count time spent in Pacer's queues
+     uint64_t beforeRender = LiGetMicroseconds();
+     m_VideoStats->totalPacerTimeUs += (beforeRender - (uint64_t)frame->pkt_dts);
+@@ -389,6 +445,30 @@
+ 
+     m_VideoStats->totalRenderTimeUs += (afterRender - beforeRender);
+     m_VideoStats->renderedFrames++;
++
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    if (m_LabRenderCalls <= 3 || m_LabRenderCalls % 30 == 0) {
++        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "VN_LOOPBACK:pacer-render-return:%d", m_LabRenderCalls);
++    }
++    if (labColor && labColor != m_LastLabColor) {
++        const char expected[] = "RGBR";
++        m_LastLabColor = labColor;
++        if (m_LabColorTransitions < 4 && labColor == expected[m_LabColorTransitions]) {
++            ++m_LabColorTransitions;
++            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "VN_LOOPBACK:decoded-and-rendered:%d:%c",
++                        m_LabColorTransitions, labColor);
++            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
++                        "VN_LOOPBACK:color-samples:%d:%d,%d,%d:%d,%d,%d:%d,%d,%d",
++                        m_LabColorTransitions, labRgb[0][0], labRgb[0][1], labRgb[0][2],
++                        labRgb[1][0], labRgb[1][1], labRgb[1][2], labRgb[2][0], labRgb[2][1], labRgb[2][2]);
++            if (m_LabColorTransitions == 4) {
++                SDL_Event quit = {};
++                quit.type = SDL_QUIT;
++                SDL_PushEvent(&quit);
++            }
++        }
++    }
++#endif
+ 
+     // Wait until after next frame to free this one to ensure the GPU
+     // doesn't stall or read garbage if the backing buffer gets returned
+--- a/app/streaming/video/ffmpeg-renderers/pacer/pacer.h
++++ b/app/streaming/video/ffmpeg-renderers/pacer/pacer.h
+@@ -77,4 +77,9 @@
+     int m_DisplayFps;
+     PVIDEO_STATS m_VideoStats;
+     int m_RendererAttributes;
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    char m_LastLabColor = 0;
++    int m_LabColorTransitions = 0;
++    int m_LabRenderCalls = 0;
++#endif
+ };
+--- a/app/streaming/video/ffmpeg-renderers/plvk.cpp
++++ b/app/streaming/video/ffmpeg-renderers/plvk.cpp
+@@ -1180,6 +1180,15 @@
+     endRenderTiming();
+ #endif
+ 
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    if (rendered) {
++        ++m_LabPresentCount;
++        if (m_LabPresentCount <= 3 || m_LabPresentCount % 30 == 0) {
++            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "VN_LOOPBACK:vulkan-submitted:%u", m_LabPresentCount);
++        }
++    }
++#endif
++
+ #ifdef PLVK_USE_DYNAMIC_SWAPCHAIN_DEPTH
+     if (m_DelayedPresents == m_MaxVideoFps / 2 && m_SwapchainDepth < 2) {
+         SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+--- a/app/streaming/video/ffmpeg-renderers/plvk.h
++++ b/app/streaming/video/ffmpeg-renderers/plvk.h
+@@ -119,6 +119,9 @@
+     // Pending swapchain state shared between waitToRender(), renderFrame(), and cleanupRenderContext()
+     pl_swapchain_frame m_SwapchainFrame = {};
+     bool m_HasPendingSwapchainFrame = false;
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    unsigned m_LabPresentCount = 0;
++#endif
+ 
+     // Overlay state
+     SDL_SpinLock m_OverlayLock = 0;
+--- a/app/streaming/video/ffmpeg-renderers/sdlvid.cpp
++++ b/app/streaming/video/ffmpeg-renderers/sdlvid.cpp
+@@ -138,6 +138,15 @@
+ bool SdlRenderer::initialize(PDECODER_PARAMETERS params)
+ {
+     Uint32 rendererFlags = SDL_RENDERER_ACCELERATED;
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    const char* videoDriver = SDL_GetCurrentVideoDriver();
++    const bool labOffscreen = videoDriver && SDL_strcmp(videoDriver, "dummy") == 0;
++    if (labOffscreen) {
++        rendererFlags = SDL_RENDERER_SOFTWARE;
++    }
++#else
++    constexpr bool labOffscreen = false;
++#endif
+ 
+     m_VideoFormat = params->videoFormat;
+     m_SwFrameMapper.setVideoFormat(m_VideoFormat);
+@@ -155,9 +164,9 @@
+         return true;
+     }
+ 
+-    SDL_SysWMinfo info;
++    SDL_SysWMinfo info = {};
+     SDL_VERSION(&info.version);
+-    if (!SDL_GetWindowWMInfo(params->window, &info)) {
++    if (!labOffscreen && !SDL_GetWindowWMInfo(params->window, &info)) {
+         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                      "SDL_GetWindowWMInfo() failed: %s",
+                      SDL_GetError());
+--- a/app/streaming/video/ffmpeg.cpp
++++ b/app/streaming/video/ffmpeg.cpp
+@@ -1378,6 +1378,13 @@
+         }
+     }
+ 
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    if (qEnvironmentVariableIntValue("VN_LAB_FORCE_SDL") == 1) {
++        return tryInitializeRenderer(decoder, AV_PIX_FMT_NONE, params, nullptr, nullptr,
++                                     []() -> IFFmpegRenderer* { return new SdlRenderer(); });
++    }
++#endif
++
+     if (decoder_pix_fmts == NULL) {
+         // Supported output pixel formats are unknown. We'll just try DRM/SDL and hope it can cope.
+ 
+@@ -2099,6 +2106,15 @@
+ 
+                     m_ActiveWndVideoStats.decodedFrames++;
+ 
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++                    const auto labDecoded = m_ActiveWndVideoStats.decodedFrames;
++                    if (labDecoded <= 3 || labDecoded % 30 == 0) {
++                        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "VN_LOOPBACK:decode-available:%llu:%dx%d:%s",
++                                    static_cast<unsigned long long>(labDecoded), frame->width, frame->height,
++                                    av_get_pix_fmt_name(static_cast<AVPixelFormat>(frame->format)));
++                    }
++#endif
++
+                     // Queue the frame for rendering (or render now if pacer is disabled)
+                     m_Pacer->submitFrame(frame);
+                 }
+--- a/globaldefs.pri
++++ b/globaldefs.pri
+@@ -1,5 +1,6 @@
+ # Support debug and release builds from command line for CI
+ CONFIG += debug_and_release
++win32:DEFINES += MOONLIGHT_VN_LOOPBACK_LAB
+ 
+ # Ensure symbols are always generated
+ CONFIG += force_debug_info

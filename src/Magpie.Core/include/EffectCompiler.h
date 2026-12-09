@@ -1,0 +1,38 @@
+#pragma once
+#include <parallel_hashmap/phmap.h>
+#include <string_view>
+
+namespace Magpie {
+
+enum class EffectCompilerFlags {
+	// 会影响编译出的字节码的标志放在低 16 位中，这样组织是为了便于缓存
+	None,
+	InlineParams = 1,
+	NoFP16 = 1 << 1,
+	VnDispatchOrigin = 1 << 2,
+	VnIndirectDispatch = 1 << 3,
+	// 只解析输出尺寸和参数，供用户界面使用
+	NoCompile = 1 << 16,
+	NoCache = 1 << 17,
+	SaveSources = 1 << 18,
+	WarningsAreErrors = 1 << 19,
+	// Verify the original Bicubic source for a subsequent bitmap stage.
+	VerifyVnBitmapFit = 1 << 20,
+	VerifyVnStockCuNNy = 1 << 21
+};
+DEFINE_ENUM_FLAG_OPERATORS(EffectCompilerFlags)
+
+struct EffectCompiler {
+	static bool HasVnDispatchOrigin(const struct EffectDesc& desc) noexcept;
+	static bool HasVnIndirectDispatch(const struct EffectDesc& desc) noexcept;
+
+	// 调用者需填入 desc 中的 name 和 flags
+	static uint32_t Compile(
+		struct EffectDesc& desc,
+		EffectCompilerFlags flags,
+		const phmap::flat_hash_map<std::string, float>* inlineParams = nullptr,
+		std::string_view* verifiedVnSourceSha256 = nullptr
+	) noexcept;
+};
+
+}

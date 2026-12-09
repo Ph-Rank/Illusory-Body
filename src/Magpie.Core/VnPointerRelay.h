@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <windows.h>
+
+namespace Magpie {
+
+int RunVnPointerSupervisor() noexcept;
+int RunVnDesktopCursorRefresh(const wchar_t* arguments) noexcept;
+int RunVnSourceAppearanceRestore(const wchar_t* arguments) noexcept;
+void SetVnPointerRelayClient(DWORD client) noexcept;
+
+enum class SourceAppearanceRequest : uint8_t { Release, Prepare, Conceal };
+enum class SourceAppearanceState : uint8_t { Idle, Preparing, Ready, Concealed, Unavailable };
+
+// The player confirms game coordinates. The desktop helper delivers input
+// only to the active game and uses the real mouse state for relayed buttons.
+class VnPointerRelay {
+public:
+	enum class DeliveryResult : uint8_t { Pending, Delivered, Outside, Rejected };
+	static constexpr ULONGLONG MaxPressAge = 90;
+
+	struct DeliveryRequest {
+		POINT position{};
+		HWND hit{};
+		DWORD physicalSequence = 0, layout = 0;
+		ULONGLONG deadline = 0;
+		UINT message = WM_MOUSEMOVE;
+		WORD buttonData = 0;
+		POINT visual{};
+		bool nativePress = false;
+		DWORD hardwareSequence = 0;
+		bool originalRelease = false;
+	};
+
+	struct PointerReturn {
+		POINT target{}, observed{};
+		DWORD hardwareSequence = 0, layout = 0;
+		ULONGLONG deadline = 0;
+		bool stationary = false;
+		HWND cursorSampleWindow{};
+		HWND localPositionGuard{};
+		DWORD physicalSequence = 0;
+	};
+
+	struct ParkedPosition {
+		POINT native{}, visual{};
+		bool dragging = false;
+	};
+
+	struct CommittedMove {
+		POINT point{};
+		DWORD hardwareSequence = 0;
+	};
+
+	struct Report {
+		POINT position{};
+		UINT message{};
+		DWORD data{};
+		DWORD physicalSequence{}, layout{};
+		bool originalButton = false;
+		ULONGLONG enqueuedAt = 0;
+		bool localMouse = false;
+	};
+
+	static std::unique_ptr<VnPointerRelay> Start(HWND picture, HWND game, DWORD gamePid, bool receiverLeaveOnly = false) noexcept;
+	static bool IsPointerReturn(ULONG_PTR extraInfo) noexcept;
+	~VnPointerRelay();
+	VnPointerRelay(const VnPointerRelay&) = delete;
+	VnPointerRelay& operator=(const VnPointerRelay&) = delete;
+
+	void Publish(const RECT& picture, const RECT& source, const RECT& revealArea,
+		HWND viewport, HWND guard, HWND toolbar, bool active, std::optional<ParkedPosition> parked) noexcept;
+	void SetSourceAppearance(SourceAppearanceRequest request) noexcept;
+	SourceAppearanceState GetSourceAppearance() const noexcept;
+	void RecordLocalCursorPlacement(POINT target) noexcept;
+	void ExpectInjected(UINT message, POINT position, uint16_t mouseData) noexcept;
+	bool Read(Report& report) noexcept;
+	void DisarmButtonRelease() noexcept;
+	bool OwnsButtonPress() const noexcept;
+	bool RelayedButtonIsDown() const noexcept;
+	bool QueueDelivery(const DeliveryRequest& request) noexcept;
+	DeliveryResult CheckDelivery() const noexcept;
+	bool QueuePointerReturn(const PointerReturn& request) noexcept;
+	DeliveryResult CheckPointerReturn() const noexcept;
+	DWORD HardwareSequence() const noexcept;
+	ULONGLONG LastHardwareTime() const noexcept;
+	bool LocalGameCursorMasked() const noexcept;
+	DWORD Layout() const noexcept;
+	bool Ready() const noexcept;
+	DWORD PhysicalSequence() const noexcept;
+	UINT PhysicalEvent() const noexcept;
+	DWORD DeferredPhysicalMove() const noexcept;
+	bool ExitsLocalPicture(DWORD sequence) const noexcept;
+	bool PhysicalMovePrepared(DWORD sequence) const noexcept;
+	void PreparePhysicalMove(DWORD sequence) noexcept;
+	void PresentDesktopPointer(DWORD sequence) noexcept;
+	std::optional<CommittedMove> CommittedPhysicalMove(DWORD sequence) const noexcept;
+	DWORD QueueOverflow() const noexcept;
+	HANDLE Event() const noexcept;
+
+private:
+	struct State;
+	VnPointerRelay() noexcept;
+	std::unique_ptr<State> _state;
+};
+}

@@ -1,0 +1,34 @@
+;mode800
+*define
+caption "VN Engine Fixture [NScripter]"
+luasub fixtureevent
+game
+
+*start
+bg "harbor.bmp",1
+strsp 30,"海辺の時計は、朝の光を待つ。",86,145,24,2,20,20,1,0,0,1,#fff3dd
+strsp 31,"夜明けまで、もうすこし。",160,191,24,2,18,18,0,0,0,1,#fff3dd
+strsp 32,"記録",640,45,2,1,15,15,0,0,0,0,#d4ebff
+lsp 1,":c;choice1.bmp",108,88
+lsp 5,":c;choice5.bmp",348,268
+lsp 9,":c;choice9.bmp",588,448
+lsp 20,":c;dialogue0.bmp",36,518
+print 1
+fixtureevent 0,0,0
+
+*chart
+btndef clear
+spbtn 1,1
+spbtn 5,5
+spbtn 9,9
+btnwait %0
+getmousepos %1,%2
+fixtureevent %0,%1,%2
+if %0=1 strsp 30,"海の向こうに、小さな灯が見える。",86,145,24,2,20,20,1,0,0,1,#fff3dd
+if %0=5 strsp 31,"桟橋の下で、水が鳴った。",160,191,24,2,18,18,0,0,0,1,#fff3dd
+if %0=9 strsp 32,"帰路",640,45,2,1,15,15,0,0,0,0,#d4ebff
+if %0=1 lsp 20,":c;dialogue1.bmp",36,518
+if %0=5 lsp 20,":c;dialogue5.bmp",36,518
+if %0=9 lsp 20,":c;dialogue9.bmp",36,518
+print 1
+goto *chart

@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>VN Engine Fixture [MV launcher]</title>
+<script>
+const rendererMode = process.env.VN_MV_RENDERER;
+nw.Window.open("scene.html?" + rendererMode + "&noaudio", {
+    focus: process.env.VN_MV_FOREGROUND === "1",
+    show: process.env.VN_MV_HIDDEN !== "1",
+    frame: process.env.VN_MV_NATIVE_FRAME === "1",
+    position: "center",
+    width: 800,
+    height: 600,
+}, scene => scene.on("closed", () => nw.App.quit()));
+</script>
+</html>

@@ -1,0 +1,111 @@
+diff --git a/app/streaming/video/ffmpeg-renderers/loopbacklatency.h b/app/streaming/video/ffmpeg-renderers/loopbacklatency.h
+new file mode 100644
+index 0000000..2ad47bc
+--- /dev/null
++++ b/app/streaming/video/ffmpeg-renderers/loopbacklatency.h
+@@ -0,0 +1,11 @@
++#pragma once
++
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++#include <cstdint>
++
++namespace VnLoopbackLatency {
++int stateCount();
++void vulkanSubmitted();
++inline thread_local std::uint64_t submitQpc = 0;
++}
++#endif
+diff --git a/app/streaming/video/ffmpeg-renderers/pacer/pacer.cpp b/app/streaming/video/ffmpeg-renderers/pacer/pacer.cpp
+index 58340c3..c809e4e 100644
+--- a/app/streaming/video/ffmpeg-renderers/pacer/pacer.cpp
++++ b/app/streaming/video/ffmpeg-renderers/pacer/pacer.cpp
+@@ -1,6 +1,7 @@
+ #include "pacer.h"
+ #include "streaming/streamutils.h"
+ #include "streaming/session.h"
++#include "../loopbacklatency.h"
+ 
+ #include <algorithm>
+ #include <utility>
+@@ -377,6 +378,25 @@ void Pacer::signalVsync()
+ }
+ 
+ #ifdef MOONLIGHT_VN_LOOPBACK_LAB
++int VnLoopbackLatency::stateCount()
++{
++    static const int validCount = []() {
++        const int requested = qEnvironmentVariableIntValue("VN_LAB_LATENCY_STATES");
++        return requested >= 9 && requested <= 121 ? requested : 0;
++    }();
++    return validCount;
++}
++
++void VnLoopbackLatency::vulkanSubmitted()
++{
++    if (stateCount()) {
++        LARGE_INTEGER counter = {};
++        if (QueryPerformanceCounter(&counter)) {
++            submitQpc = static_cast<std::uint64_t>(counter.QuadPart);
++        }
++    }
++}
++
+ // Sample the original fixture from decoded planes before passing them to the renderer.
+ // The completion log follows the renderer call and does not read the compositor.
+ static char labFixtureColor(const AVFrame* frame, int (&rgb)[3][3])
+@@ -427,6 +447,8 @@ void Pacer::renderFrame(AVFrame* frame)
+ #ifdef MOONLIGHT_VN_LOOPBACK_LAB
+     int labRgb[3][3] = {};
+     const char labColor = labFixtureColor(frame, labRgb);
++    const int latencyStates = VnLoopbackLatency::stateCount();
++    VnLoopbackLatency::submitQpc = 0;
+     ++m_LabRenderCalls;
+     if (m_LabRenderCalls <= 3 || m_LabRenderCalls % 30 == 0) {
+         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "VN_LOOPBACK:pacer-input:%d:%dx%d:%d:%c",
+@@ -450,18 +472,23 @@ void Pacer::renderFrame(AVFrame* frame)
+     if (m_LabRenderCalls <= 3 || m_LabRenderCalls % 30 == 0) {
+         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "VN_LOOPBACK:pacer-render-return:%d", m_LabRenderCalls);
+     }
+-    if (labColor && labColor != m_LastLabColor) {
+-        const char expected[] = "RGBR";
++    if (labColor && labColor != m_LastLabColor && (!latencyStates || VnLoopbackLatency::submitQpc)) {
++        const int expectedStates = latencyStates ? latencyStates : 4;
++        const char expectedColor = "RGB"[m_LabColorTransitions % 3];
+         m_LastLabColor = labColor;
+-        if (m_LabColorTransitions < 4 && labColor == expected[m_LabColorTransitions]) {
++        if (m_LabColorTransitions < expectedStates && labColor == expectedColor) {
+             ++m_LabColorTransitions;
++            if (latencyStates) {
++                SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "VN_LOOPBACK:latency-submit-qpc:%d:%llu",
++                            m_LabColorTransitions, static_cast<unsigned long long>(VnLoopbackLatency::submitQpc));
++            }
+             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "VN_LOOPBACK:decoded-and-rendered:%d:%c",
+                         m_LabColorTransitions, labColor);
+             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                         "VN_LOOPBACK:color-samples:%d:%d,%d,%d:%d,%d,%d:%d,%d,%d",
+                         m_LabColorTransitions, labRgb[0][0], labRgb[0][1], labRgb[0][2],
+                         labRgb[1][0], labRgb[1][1], labRgb[1][2], labRgb[2][0], labRgb[2][1], labRgb[2][2]);
+-            if (m_LabColorTransitions == 4) {
++            if (m_LabColorTransitions == expectedStates) {
+                 SDL_Event quit = {};
+                 quit.type = SDL_QUIT;
+                 SDL_PushEvent(&quit);
+diff --git a/app/streaming/video/ffmpeg-renderers/plvk.cpp b/app/streaming/video/ffmpeg-renderers/plvk.cpp
+index fdc4549..d29299c 100644
+--- a/app/streaming/video/ffmpeg-renderers/plvk.cpp
++++ b/app/streaming/video/ffmpeg-renderers/plvk.cpp
+@@ -1,5 +1,6 @@
+ #include "plvk.h"
+ #include "vnupscale.h"
++#include "loopbacklatency.h"
+ 
+ #include "streaming/session.h"
+ #include "streaming/streamutils.h"
+@@ -1182,6 +1183,7 @@ void PlVkRenderer::renderFrame(AVFrame *frame)
+ 
+ #ifdef MOONLIGHT_VN_LOOPBACK_LAB
+     if (rendered) {
++        VnLoopbackLatency::vulkanSubmitted();
+         ++m_LabPresentCount;
+         if (m_LabPresentCount <= 3 || m_LabPresentCount % 30 == 0) {
+             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "VN_LOOPBACK:vulkan-submitted:%u", m_LabPresentCount);

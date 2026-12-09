@@ -1,0 +1,67 @@
+diff --git a/src/main.cpp b/src/main.cpp
+index 91b9c7d..c37b5cd 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -487,6 +487,13 @@ int main(int argc, char *argv[]) {
+     return 2;
+ #endif
+   }
++#ifdef SUNSHINE_VN_PORTABLE_LAB
++  if ((config::video.hevc_mode == 2 && video::active_hevc_mode != 2) ||
++      (config::video.av1_mode == 2 && video::active_av1_mode != 2)) {
++    BOOST_LOG(error) << "The isolated VN host could not enable its requested 8-bit codec"sv;
++    return 2;
++  }
++#endif
+ 
+   if (http::init()) {
+     BOOST_LOG(fatal) << "HTTP interface failed to initialize"sv;
+diff --git a/src/windows_vn_lab.h b/src/windows_vn_lab.h
+index f81fc6b..59849d2 100644
+--- a/src/windows_vn_lab.h
++++ b/src/windows_vn_lab.h
+@@ -22,6 +22,11 @@
+ namespace vn_lab {
+   inline constexpr unsigned short port = 57889;  ///< Fixed local GameStream base port.
+ 
++  inline bool accepts_lab_codecs(int hevc, int av1, bool direct_nvenc) {
++    return (hevc == 1 && av1 == 1) ||
++           (direct_nvenc && ((hevc == 2 && av1 == 1) || (hevc == 1 && av1 == 2)));
++  }
++
+   /** @brief Check a Windows path without case sensitivity. */
+   inline bool path_is(const std::filesystem::path &left, const std::filesystem::path &right) {
+     auto first = left.lexically_normal();
+@@ -43,7 +48,6 @@ namespace vn_lab {
+       "system_tray = disabled", "origin_web_ui_allowed = pc", "sunshine_name = VN Windows Native Host",
+     };
+     constexpr std::array after_capture {
+-      "hevc_mode = 1", "av1_mode = 1",
+       "dd_configuration_option = disabled", "stream_audio = disabled",
+       "install_steam_audio_drivers = disabled", "mouse = disabled", "keyboard = disabled",
+       "controller = disabled",
+@@ -61,6 +65,15 @@ namespace vn_lab {
+     if (!std::getline(file, line) || (line != "encoder = software" && !(direct && line == "encoder = nvenc"))) {
+       return false;
+     }
++    const bool direct_nvenc = direct && line == "encoder = nvenc";
++    if (!std::getline(file, line) || (line != "hevc_mode = 1" && line != "hevc_mode = 2")) {
++      return false;
++    }
++    const int hevc = line.back() - '0';
++    if (!std::getline(file, line) || (line != "av1_mode = 1" && line != "av1_mode = 2") ||
++        !accepts_lab_codecs(hevc, line.back() - '0', direct_nvenc)) {
++      return false;
++    }
+     for (const auto expected : after_capture) {
+       if (!std::getline(file, line) || line != expected) {
+         return false;
+@@ -129,6 +142,8 @@ namespace vn_lab {
+            config::sunshine.prep_cmds.empty() && config::nvhttp.origin_web_ui_allowed == "pc" &&
+            (config::video.capture == "wgc" || shared_capture_requested()) &&
+            (config::video.encoder == "software" || (shared_capture_requested() && config::video.encoder == "nvenc")) &&
++           accepts_lab_codecs(config::video.hevc_mode, config::video.av1_mode,
++                              shared_capture_requested() && config::video.encoder == "nvenc") &&
+            config::video.dd.configuration_option == video_t::dd_t::config_option_e::disabled &&
+            !config::input.mouse && !config::input.keyboard && !config::input.controller &&
+            !config::audio.stream && !config::audio.install_steam_drivers &&

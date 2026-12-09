@@ -1,0 +1,17 @@
+LIBRARY obs.dll
+EXPORTS
+    blog
+    gs_effect_loop
+    gs_get_device_obj
+    gs_get_device_type
+    gs_texture_create
+    gs_texture_destroy
+    gs_texture_get_obj
+    obs_data_get_string
+    obs_enter_graphics
+    obs_get_base_effect
+    obs_leave_graphics
+    obs_properties_add_path
+    obs_properties_create
+    obs_register_source_s
+    obs_source_draw

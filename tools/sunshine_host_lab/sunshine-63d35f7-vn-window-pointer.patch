@@ -1,0 +1,220 @@
+--- a/cmake/compile_definitions/windows.cmake
++++ b/cmake/compile_definitions/windows.cmake
+@@ -91,6 +91,19 @@
+     list(APPEND PLATFORM_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/platform/windows/display_vn_shared.cpp"
+         "${VN_SHARED_CORE}/VnSharedTexture.cpp")
++    set(VN_POINTER_SOURCE "" CACHE PATH "Source of the optional VN owned-window pointer")
++    if(VN_POINTER_SOURCE)
++        if(NOT EXISTS "${VN_POINTER_SOURCE}/WindowPointer.cpp" OR NOT EXISTS "${VN_SHARED_CORE}/StreamingInput.cpp")
++            message(FATAL_ERROR "The VN pointer requires its adapter and shared Windows input source")
++        endif()
++        add_compile_definitions(SUNSHINE_VN_WINDOW_POINTER=1)
++        include_directories("${VN_POINTER_SOURCE}")
++        set_source_files_properties("${VN_SHARED_CORE}/StreamingInput.cpp" PROPERTIES
++            COMPILE_DEFINITIONS MAGPIE_STREAMING_INPUT_STANDALONE)
++        list(APPEND PLATFORM_TARGET_FILES
++            "${VN_POINTER_SOURCE}/WindowPointer.cpp"
++            "${VN_SHARED_CORE}/StreamingInput.cpp")
++    endif()
+ endif()
+ 
+ set(OPENSSL_LIBRARIES
+--- a/src/windows_vn_lab.h
++++ b/src/windows_vn_lab.h
+@@ -116,6 +116,18 @@
+     return config::video.capture == "vn_shared";
+   }
+ 
++  inline bool pointer_requested() {
++    #ifdef SUNSHINE_VN_WINDOW_POINTER
++    static const bool enabled = []() {
++      wchar_t value[2] {};
++      return GetEnvironmentVariableW(L"VN_SUNSHINE_WINDOW_POINTER", value, 2) == 1 && value[0] == L'1';
++    }();
++    return enabled;
++    #else
++    return false;
++    #endif
++  }
++
+   bool shared_capture_ready();
+ 
+   /** @brief Reject configuration that would expand the scope of the host experiment. */
+@@ -128,6 +140,7 @@
+            !config::sunshine.flags.test(config::flag::UPNP) && !config::sunshine.system_tray &&
+            config::sunshine.prep_cmds.empty() && config::nvhttp.origin_web_ui_allowed == "pc" &&
+            (config::video.capture == "wgc" || shared_capture_requested()) &&
++           (!pointer_requested() || shared_capture_requested()) &&
+            (config::video.encoder == "software" || (shared_capture_requested() && config::video.encoder == "nvenc")) &&
+            config::video.dd.configuration_option == video_t::dd_t::config_option_e::disabled &&
+            !config::input.mouse && !config::input.keyboard && !config::input.controller &&
+@@ -197,7 +210,10 @@
+     const bool loaded = QueryFullProcessImageNameW(process, 0, image.data(), &length) != FALSE;
+     CloseHandle(process);
+     image.resize(length);
+-    return loaded && path_is(image, LR"(E:\VN-Upscaler\artifacts\sunshine-source\VnSunshineSource.exe)") ? window : nullptr;
++    const wchar_t *expected_image = pointer_requested()
++      ? LR"(E:\VN-Upscaler\artifacts\sunshine-pointer-source\VnSunshineSource.exe)"
++      : LR"(E:\VN-Upscaler\artifacts\sunshine-source\VnSunshineSource.exe)";
++    return loaded && path_is(image, expected_image) ? window : nullptr;
+   }
+ }  // namespace vn_lab
+ #endif
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -36,6 +36,11 @@
+ #include "platform/virtualhid_input.h"
+ #include "thread_pool.h"
+ #include "utility.h"
++
++#ifdef SUNSHINE_VN_WINDOW_POINTER
++  #include "windows_vn_lab.h"
++  #include "WindowPointer.h"
++#endif
+ 
+ // Win32 WHEEL_DELTA constant
+ #ifndef WHEEL_DELTA
+@@ -305,6 +310,11 @@
+ 
+     input::touch_port_t touch_port;  ///< Touch coordinate bounds for the current stream.
+ 
++#ifdef SUNSHINE_VN_WINDOW_POINTER
++    std::mutex window_pointer_lock;
++    vn_lab::window_pointer window_pointer;
++#endif
++
+     int32_t accumulated_vscroll_delta;  ///< Accumulated vscroll delta.
+     int32_t accumulated_hscroll_delta;  ///< Accumulated hscroll delta.
+   };
+@@ -404,6 +414,10 @@
+    * @param mail Mailbox for the resumed stream connection.
+    */
+   void rebind_input(const std::shared_ptr<input_t> &input, const safe::mail_t &mail) {
++#ifdef SUNSHINE_VN_WINDOW_POINTER
++    const std::lock_guard lock(input->window_pointer_lock);
++    input->window_pointer.reset();
++#endif
+     input->touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
+     input->feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
+ 
+@@ -426,13 +440,13 @@
+    * @return 0 if no shortcut applied, > 0 if shortcut applied.
+    */
+   inline int apply_shortcut(short keyCode) {
+-    constexpr auto VK_F1 = 0x70;
+-    constexpr auto VK_F13 = 0x7C;
++    constexpr auto shortcut_f1 = 0x70;
++    constexpr auto shortcut_f13 = 0x7C;
+ 
+     BOOST_LOG(debug) << "Apply Shortcut: 0x"sv << util::hex((std::uint8_t) keyCode).to_string_view();
+ 
+-    if (keyCode >= VK_F1 && keyCode <= VK_F13) {
+-      mail::man->event<int>(mail::switch_display)->raise(keyCode - VK_F1);
++    if (keyCode >= shortcut_f1 && keyCode <= shortcut_f13) {
++      mail::man->event<int>(mail::switch_display)->raise(keyCode - shortcut_f1);
+       return 1;
+     }
+ 
+@@ -2118,13 +2132,87 @@
+     }
+   }
+ 
++#ifdef SUNSHINE_VN_WINDOW_POINTER
++  // This lab branch keeps the ordered control-channel packets on the original
++  // window and does not reach Sunshine's desktop or HID input paths.
++  void passthrough_window_pointer(input_t &input, std::span<const std::uint8_t> data) {
++    NV_INPUT_HEADER header {};
++    if (!vn_lab::pointer_requested() || !vn_lab::shared_capture_requested() ||
++        !validate_input_packet(data, &header) || data.size() != sizeof(header.size) + util::endian::big(header.size)) {
++      return;
++    }
++    const auto magic = util::endian::little(header.magic);
++    switch (magic) {
++      case MOUSE_MOVE_REL_MAGIC_GEN5:
++      case MOUSE_MOVE_ABS_MAGIC:
++      case MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5:
++      case MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5:
++      case SCROLL_MAGIC_GEN5:
++      case SS_HSCROLL_MAGIC:
++        break;
++      default:
++        return;
++    }
++
++    const std::lock_guard lock(input.window_pointer_lock);
++    auto &pointer = input.window_pointer;
++    if (input.touch_port_event->peek()) {
++      const auto next = input.touch_port_event->pop();
++      if (next) {
++        const SIZE capture{next->env_width, next->env_height};
++        const SIZE encoded{next->width, next->height};
++        if (pointer.bind(vn_lab::owned_source(), capture, encoded)) {
++          BOOST_LOG(info) << "VN_SUNSHINE:window-pointer:" << capture.cx << 'x' << capture.cy
++                          << ':' << encoded.cx << 'x' << encoded.cy;
++        }
++      }
++    }
++    if (!pointer.bound()) {
++      return;
++    }
++    switch (magic) {
++      case MOUSE_MOVE_REL_MAGIC_GEN5:
++        pointer.leave();
++        break;
++      case MOUSE_MOVE_ABS_MAGIC: {
++        NV_ABS_MOUSE_MOVE_PACKET packet {};
++        std::memcpy(&packet, data.data(), sizeof(packet));
++        pointer.move(util::endian::big(packet.x), util::endian::big(packet.y),
++                     util::endian::big(packet.width), util::endian::big(packet.height));
++        break;
++      }
++      case MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5:
++      case MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5: {
++        NV_MOUSE_BUTTON_PACKET packet {};
++        std::memcpy(&packet, data.data(), sizeof(packet));
++        pointer.button(util::endian::big(packet.button), magic == MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5);
++        break;
++      }
++      case SCROLL_MAGIC_GEN5: {
++        NV_SCROLL_PACKET packet {};
++        std::memcpy(&packet, data.data(), sizeof(packet));
++        pointer.wheel(util::endian::big(packet.scrollAmt1), false);
++        break;
++      }
++      case SS_HSCROLL_MAGIC: {
++        SS_HSCROLL_PACKET packet {};
++        std::memcpy(&packet, data.data(), sizeof(packet));
++        pointer.wheel(util::endian::big(packet.scrollAmount), true);
++        break;
++      }
++    }
++  }
++#endif
++
+   /**
+    * @brief Called on the control stream thread to queue an input message.
+    * @param input The input context pointer.
+    * @param input_data The input message.
+    */
+   void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data) {
+-#ifdef SUNSHINE_VN_PORTABLE_LAB
++#ifdef SUNSHINE_VN_WINDOW_POINTER
++    passthrough_window_pointer(*input, input_data);
++#elif defined(SUNSHINE_VN_PORTABLE_LAB)
+     (void) input;
+     (void) input_data;
+     return;
+@@ -2208,6 +2296,12 @@
+    * @param input Retained stream input state to reset.
+    */
+   void reset_input_state(const std::shared_ptr<input_t> &input) {
++#ifdef SUNSHINE_VN_WINDOW_POINTER
++    {
++      const std::lock_guard lock(input->window_pointer_lock);
++      input->window_pointer.reset();
++    }
++#endif
+     reset_mouse_buttons();
+     reset_keyboard_keys();
+     reset_gamepads(input);

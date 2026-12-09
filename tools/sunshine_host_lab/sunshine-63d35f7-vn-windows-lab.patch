@@ -1,0 +1,620 @@
+diff --git a/cmake/prep/options.cmake b/cmake/prep/options.cmake
+index a7f2e90..21b54d8 100644
+--- a/cmake/prep/options.cmake
++++ b/cmake/prep/options.cmake
+@@ -17,6 +17,13 @@ option(BUILD_WERROR "Enable -Werror flag." OFF)
+ option(SUNSHINE_CONFIGURE_ONLY "Configure special files only, then exit." OFF)
+ 
+ option(SUNSHINE_ENABLE_TRAY "Enable system tray icon." ON)
++option(SUNSHINE_VN_PORTABLE_LAB "Build the isolated fixed Windows VN host lab." OFF)
++if(SUNSHINE_VN_PORTABLE_LAB)
++    if(NOT WIN32)
++        message(FATAL_ERROR "The disposable VN host lab is Windows-only")
++    endif()
++    list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_VN_PORTABLE_LAB)
++endif()
+ 
+ if(WIN32)
+     option(SUNSHINE_USE_STATIC_QT
+diff --git a/src/input.cpp b/src/input.cpp
+index a12514d..ac85deb 100644
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -274,7 +274,9 @@ namespace input {
+     ):
+         shortcutFlags {},
+         gamepads(MAX_GAMEPADS),
++#ifndef SUNSHINE_VN_PORTABLE_LAB
+         client_context {platf::allocate_client_input_context(platf_input)},
++#endif
+         touch_port_event {std::move(touch_port_event)},
+         feedback_queue {std::move(feedback_queue)},
+         mouse_left_button_timeout {},
+@@ -2122,6 +2124,11 @@ namespace input {
+    * @param input_data The input message.
+    */
+   void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data) {
++#ifdef SUNSHINE_VN_PORTABLE_LAB
++    (void) input;
++    (void) input_data;
++    return;
++#else
+     NV_INPUT_HEADER header {};
+     if (!validate_input_packet(input_data, &header)) {
+       if (input_data.size() >= sizeof(header)) {
+@@ -2141,6 +2148,7 @@ namespace input {
+       input->input_queue.push_back(std::move(input_data));
+     }
+     task_pool.push(passthrough_next_message, input);
++#endif
+   }
+ 
+   /**
+@@ -2274,7 +2282,9 @@ namespace input {
+    * @brief Initialize the platform input backend.
+    */
+   [[nodiscard]] std::unique_ptr<platf::deinit_t> init() {
++#ifndef SUNSHINE_VN_PORTABLE_LAB
+     platf_input = platf::input();
++#endif
+ 
+     return std::make_unique<deinit_t>();
+   }
+@@ -2331,12 +2341,14 @@ namespace input {
+       });
+     }
+ 
++#ifndef SUNSHINE_VN_PORTABLE_LAB
+     // Workaround to ensure new frames will be captured when a client connects
+     task_pool.pushDelayed([]() {
+       platf::move_mouse(platf_input, 1, 1);
+       platf::move_mouse(platf_input, -1, -1);
+     },
+                           100ms);
++#endif
+ 
+     return input;
+   }
+diff --git a/src/main.cpp b/src/main.cpp
+index f349a23..91c7269 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -4,12 +4,14 @@
+  */
+ // standard includes
+ #include <cerrno>
++#include <chrono>
+ #include <codecvt>
+ #include <csignal>
+ #include <cstring>
+ #include <filesystem>
+ #include <fstream>
+ #include <iostream>
++#include <thread>
+ 
+ // platform includes
+ #ifdef __APPLE__
+@@ -43,6 +45,7 @@
+ #include "system_tray.h"
+ #include "upnp.h"
+ #include "video.h"
++#include "windows_vn_lab.h"
+ 
+ #ifdef __linux__
+   #include "platform/common.h"
+@@ -182,6 +185,12 @@ void mainThreadLoop(const std::shared_ptr<safe::event_t<bool>> &shutdown_event)
+  * @return Process or platform callback exit code.
+  */
+ int main(int argc, char *argv[]) {
++#ifdef SUNSHINE_VN_PORTABLE_LAB
++  if (!vn_lab::accepts_command(argc, argv)) {
++    std::cerr << "The Windows VN lab requires its exact fresh E-drive profile.\n";
++    return 2;
++  }
++#endif
+ #ifdef __linux__
+   const bool privileged_execution = getauxval(AT_SECURE) != 0 || platf::has_elevated_privileges(true);
+   if (privileged_execution && !platf::sanitize_process_environment()) {
+@@ -254,6 +263,14 @@ int main(int argc, char *argv[]) {
+     return 0;
+   }
+ 
++#ifdef SUNSHINE_VN_PORTABLE_LAB
++  if (!vn_lab::accepts_config() || !vn_lab::accepts_scene() ||
++      (config::sunshine.cmd.name.empty() && !vn_lab::owned_source())) {
++    std::cerr << "The Windows VN lab rejected its configuration or source identity.\n";
++    return 2;
++  }
++#endif
++
+   auto log_deinit_guard = logging::init(config::sunshine.min_log_level, config::sunshine.log_file);
+   if (!log_deinit_guard) {
+     BOOST_LOG(error) << "Logging failed to initialize"sv;
+@@ -287,19 +304,24 @@ int main(int argc, char *argv[]) {
+     return fn->second(argv[0], config::sunshine.cmd.argc, config::sunshine.cmd.argv);
+   }
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) && !defined(SUNSHINE_VN_PORTABLE_LAB)
+   config::select_all_gamepad_drivers_if_licensed(lvh::get_license_status().license.licensed());
+ #endif
+ 
+   // Adding guard here first as it also performs recovery after crash,
+   // otherwise people could theoretically end up without display output.
+   // It also should be destroyed before forced shutdown to expedite the cleanup.
++#ifdef SUNSHINE_VN_PORTABLE_LAB
++  std::unique_ptr<platf::deinit_t> display_device_deinit_guard;
++#else
+   auto display_device_deinit_guard = display_device::init(platf::appdata() / "display_device.state", config::video);
+   if (!display_device_deinit_guard) {
+     BOOST_LOG(error) << "Display device session failed to initialize"sv;
+   }
++#endif
+ 
+ #ifdef _WIN32
++#ifndef SUNSHINE_VN_PORTABLE_LAB
+   // Modify relevant NVIDIA control panel settings if the system has corresponding gpu
+   if (nvprefs_instance.load()) {
+     // Restore global settings to the undo file left by improper termination of sunshine.exe
+@@ -311,7 +333,6 @@ int main(int argc, char *argv[]) {
+     // Unload dynamic library to survive driver re-installation
+     nvprefs_instance.unload();
+   }
+-
+   // Wait as long as possible to terminate Sunshine.exe during logoff/shutdown
+   SetProcessShutdownParameters(0x100, SHUTDOWN_NORETRY);
+ 
+@@ -385,6 +406,7 @@ int main(int argc, char *argv[]) {
+     session_monitor_thread.detach();
+   });
+ 
++#endif
+ #endif
+ 
+   task_pool.start(1);
+@@ -475,14 +497,32 @@ int main(int argc, char *argv[]) {
+ 
+   std::unique_ptr<platf::deinit_t> mDNS;
+   auto sync_mDNS = std::async(std::launch::async, [&mDNS]() {
++#ifndef SUNSHINE_VN_PORTABLE_LAB
+     mDNS = platf::publish::start();
++#endif
+   });
+ 
+   std::unique_ptr<platf::deinit_t> upnp_unmap;
+   auto sync_upnp = std::async(std::launch::async, [&upnp_unmap]() {
++#ifndef SUNSHINE_VN_PORTABLE_LAB
+     upnp_unmap = upnp::start();
++#endif
+   });
+ 
++#ifdef SUNSHINE_VN_PORTABLE_LAB
++  const auto lab_stop = std::filesystem::current_path() / "stop-lab";
++  std::jthread lab_shutdown([lab_stop](std::stop_token stop) {
++    while (!stop.stop_requested()) {
++      std::error_code error;
++      if (std::filesystem::is_regular_file(lab_stop, error)) {
++        lifetime::exit_sunshine(0, true);
++        return;
++      }
++      std::this_thread::sleep_for(std::chrono::milliseconds(100));
++    }
++  });
++#endif
++
+   // FIXME: Temporary workaround: Simple-Web_server needs to be updated or replaced
+   if (shutdown_event->peek()) {
+     return lifetime::desired_exit_code;
+@@ -525,7 +565,7 @@ int main(int argc, char *argv[]) {
+   task_pool.stop();
+   task_pool.join();
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) && !defined(SUNSHINE_VN_PORTABLE_LAB)
+   // Restore global NVIDIA control panel settings
+   if (nvprefs_instance.owning_undo_file() && nvprefs_instance.load()) {
+     nvprefs_instance.restore_global_profile();
+diff --git a/src/platform/windows/audio.cpp b/src/platform/windows/audio.cpp
+index 9ace2a6..e7a20a0 100644
+--- a/src/platform/windows/audio.cpp
++++ b/src/platform/windows/audio.cpp
+@@ -1558,12 +1558,14 @@ namespace platf {
+     // Initialize COM
+     auto co_init = std::make_unique<platf::audio::co_init_t>();
+ 
++#ifndef SUNSHINE_VN_PORTABLE_LAB
+     // If Steam Streaming Speakers are currently the default audio device,
+     // change the default to something else (if another device is available).
+     audio::audio_control_t audio_ctrl;
+     if (audio_ctrl.init() == 0) {
+       audio_ctrl.reset_default_device();
+     }
++#endif
+ 
+     return co_init;
+   }
+diff --git a/src/platform/windows/display_base.cpp b/src/platform/windows/display_base.cpp
+index 151b8a6..ac3ac0a 100644
+--- a/src/platform/windows/display_base.cpp
++++ b/src/platform/windows/display_base.cpp
+@@ -613,6 +613,7 @@ namespace platf::dxgi {
+       << "Offset             : "sv << offset_x << 'x' << offset_y << std::endl
+       << "Virtual Desktop    : "sv << env_width << 'x' << env_height;
+ 
++#ifndef SUNSHINE_VN_PORTABLE_LAB
+     // Bump up thread priority
+     {
+       const DWORD flags = TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY;
+@@ -708,6 +709,7 @@ namespace platf::dxgi {
+       }
+     }
+ 
++#endif
+     // Try to reduce latency
+     {
+       dxgi::dxgi1_t dxgi {};
+diff --git a/src/platform/windows/display_wgc.cpp b/src/platform/windows/display_wgc.cpp
+index b85dbd2..2821a33 100644
+--- a/src/platform/windows/display_wgc.cpp
++++ b/src/platform/windows/display_wgc.cpp
+@@ -9,6 +9,7 @@
+ #include "display.h"
+ #include "misc.h"
+ #include "src/logging.h"
++#include "src/windows_vn_lab.h"
+ 
+ // Gross hack to work around MINGW-packages#22160
+ #define ____FIReference_1_boolean_INTERFACE_DEFINED__
+@@ -122,15 +123,35 @@ namespace platf::dxgi {
+       return -1;
+     }
+ 
+-    DXGI_OUTPUT_DESC output_desc;
+     uwp_device = d3d_comhandle.as<winrt::IDirect3DDevice>();
+-    display->output->GetDesc(&output_desc);
+-
+     auto monitor_factory = winrt::get_activation_factory<winrt::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
++#ifdef SUNSHINE_VN_PORTABLE_LAB
++    const auto source = vn_lab::owned_source();
++    if (!source || monitor_factory == nullptr ||
++        FAILED(monitor_factory->CreateForWindow(source, winrt::guid_of<winrt::IGraphicsCaptureItem>(), winrt::put_abi(item)))) {
++      BOOST_LOG(error) << "The isolated VN host could not capture its exact fixture window";
++      return -1;
++    }
++    const auto size = item.Size();
++    if (size.Width != 640 || size.Height != 480) {
++      BOOST_LOG(error) << "The isolated VN host requires a 640x480 WGC frame";
++      return -1;
++    }
++    display->display_rotation = DXGI_MODE_ROTATION_IDENTITY;
++    display->width = display->width_before_rotation = display->env_width = size.Width;
++    display->height = display->height_before_rotation = display->env_height = size.Height;
++    display->logical_width = display->env_logical_width = size.Width;
++    display->logical_height = display->env_logical_height = size.Height;
++    display->offset_x = display->offset_y = 0;
++    BOOST_LOG(info) << "VN_SUNSHINE:owned-window-capture:640x480";
++#else
++    DXGI_OUTPUT_DESC output_desc;
++    display->output->GetDesc(&output_desc);
+     if (monitor_factory == nullptr || FAILED(status = monitor_factory->CreateForMonitor(output_desc.Monitor, winrt::guid_of<winrt::IGraphicsCaptureItem>(), winrt::put_abi(item)))) {
+       BOOST_LOG(error) << "Screen capture is not supported on this device for this release of Windows: failed to acquire display: [0x"sv << util::hex(status).to_string_view() << ']';
+       return -1;
+     }
++#endif
+ 
+     if (config.dynamicRange) {
+       display->capture_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+@@ -141,11 +162,15 @@ namespace platf::dxgi {
+     try {
+       frame_pool = winrt::Direct3D11CaptureFramePool::CreateFreeThreaded(uwp_device, static_cast<winrt::Windows::Graphics::DirectX::DirectXPixelFormat>(display->capture_format), 2, item.Size());
+       capture_session = frame_pool.CreateCaptureSession(item);
++#ifdef SUNSHINE_VN_PORTABLE_LAB
++      capture_session.IsCursorCaptureEnabled(false);
++#endif
+       frame_pool.FrameArrived({this, &wgc_capture_t::on_frame_arrived});
+     } catch (winrt::hresult_error &e) {
+       BOOST_LOG(error) << "Screen capture is not supported on this device for this release of Windows: failed to create capture session: [0x"sv << util::hex(e.code()).to_string_view() << ']';
+       return -1;
+     }
++#ifndef SUNSHINE_VN_PORTABLE_LAB
+     try {
+       if (winrt::ApiInformation::IsPropertyPresent(L"Windows.Graphics.Capture.GraphicsCaptureSession", L"IsBorderRequired")) {
+         capture_session.IsBorderRequired(false);
+@@ -155,6 +180,7 @@ namespace platf::dxgi {
+     } catch (winrt::hresult_error &e) {
+       BOOST_LOG(warning) << "Screen capture may not be fully supported on this device for this release of Windows: failed to disable border around capture area: [0x"sv << util::hex(e.code()).to_string_view() << ']';
+     }
++#endif
+     try {
+       if (winrt::ApiInformation::IsPropertyPresent(L"Windows.Graphics.Capture.GraphicsCaptureSession", L"MinUpdateInterval")) {
+         capture_session.MinUpdateInterval(4ms);  // 250Hz
+@@ -205,6 +231,11 @@ namespace platf::dxgi {
+   capture_e wgc_capture_t::next_frame(std::chrono::milliseconds timeout, ID3D11Texture2D **out, uint64_t &out_time) {
+     // this CONSUMER runs in the capture thread
+     release_frame();
++#ifdef SUNSHINE_VN_PORTABLE_LAB
++    if (!vn_lab::owned_source()) {
++      return capture_e::interrupted;
++    }
++#endif
+ 
+     AcquireSRWLockExclusive(&frame_lock);
+     if (produced_frame == nullptr && SleepConditionVariableSRW(&frame_present_cv, &frame_lock, timeout.count(), 0) == 0) {
+@@ -242,6 +273,9 @@ namespace platf::dxgi {
+   }
+ 
+   int wgc_capture_t::set_cursor_visible(bool x) {
++#ifdef SUNSHINE_VN_PORTABLE_LAB
++    x = false;
++#endif
+     try {
+       if (capture_session.IsCursorCaptureEnabled() != x) {
+         capture_session.IsCursorCaptureEnabled(x);
+diff --git a/src/platform/windows/misc.cpp b/src/platform/windows/misc.cpp
+index a03f56d..87a7e0a 100644
+--- a/src/platform/windows/misc.cpp
++++ b/src/platform/windows/misc.cpp
+@@ -220,6 +220,9 @@ namespace platf {
+    * @brief Synchronize thread desktop.
+    */
+   HDESK syncThreadDesktop() {
++#ifdef SUNSHINE_VN_PORTABLE_LAB
++    return GetThreadDesktop(GetCurrentThreadId());
++#else
+     auto hDesk = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, FALSE, GENERIC_ALL);
+     if (!hDesk) {
+       auto err = GetLastError();
+@@ -236,6 +239,7 @@ namespace platf {
+     CloseDesktop(hDesk);
+ 
+     return hDesk;
++#endif
+   }
+ 
+   /**
+@@ -1139,6 +1143,7 @@ namespace platf {
+   }
+ 
+   void streaming_will_start() {
++#ifndef SUNSHINE_VN_PORTABLE_LAB
+     static std::once_flag load_wlanapi_once_flag;
+     std::call_once(load_wlanapi_once_flag, []() {
+       // wlanapi.dll is not installed by default on Windows Server, so we load it dynamically
+@@ -1224,9 +1229,11 @@ namespace platf {
+       }
+     }
+     enable_mouse_keys();
++#endif
+   }
+ 
+   void enable_mouse_keys() {
++#ifndef SUNSHINE_VN_PORTABLE_LAB
+     // If there is no mouse connected, enable Mouse Keys to force the cursor to appear
+     if (!GetSystemMetrics(SM_MOUSEPRESENT)) {
+       BOOST_LOG(info) << "A mouse was not detected. Sunshine will enable Mouse Keys while streaming to force the mouse cursor to appear.";
+@@ -1253,9 +1260,11 @@ namespace platf {
+         BOOST_LOG(warning) << "Unable to get current state of Mouse Keys: "sv << winerr;
+       }
+     }
++#endif
+   }
+ 
+   void streaming_will_stop() {
++#ifndef SUNSHINE_VN_PORTABLE_LAB
+     // Demote ourselves back to normal priority class
+     SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+ 
+@@ -1286,6 +1295,7 @@ namespace platf {
+         BOOST_LOG(warning) << "Unable to restore original state of Mouse Keys: "sv << winerr;
+       }
+     }
++#endif
+   }
+ 
+   void restart_on_exit() {
+@@ -1648,6 +1658,9 @@ namespace platf {
+    * @brief Enables QoS on the given socket for traffic to the specified destination.
+    */
+   std::unique_ptr<deinit_t> enable_socket_qos(uintptr_t native_socket, boost::asio::ip::address &address, uint16_t port, qos_data_type_e data_type, bool dscp_tagging) {
++#ifdef SUNSHINE_VN_PORTABLE_LAB
++    return nullptr;
++#else
+     SOCKADDR_IN saddr_v4;
+     SOCKADDR_IN6 saddr_v6;
+     PSOCKADDR dest_addr;
+@@ -1754,6 +1767,7 @@ namespace platf {
+     }
+ 
+     return std::make_unique<qos_t>(flow_id);
++#endif
+   }
+ 
+   /**
+diff --git a/src/windows_vn_lab.h b/src/windows_vn_lab.h
+new file mode 100644
+index 0000000..830d5e6
+--- /dev/null
++++ b/src/windows_vn_lab.h
+@@ -0,0 +1,182 @@
++/**
++ * @file src/windows_vn_lab.h
++ * @brief Scope checks for the disposable Windows visual novel stream host.
++ */
++#pragma once
++
++#if defined(_WIN32) && defined(SUNSHINE_VN_PORTABLE_LAB)
++  #include <algorithm>
++  #include <array>
++  #include <charconv>
++  #include <cstdint>
++  #include <filesystem>
++  #include <fstream>
++  #include <string>
++  #include <string_view>
++  #include <system_error>
++  #include <winsock2.h>
++  #include <windows.h>
++
++  #include "config.h"
++
++namespace vn_lab {
++  inline constexpr unsigned short port = 57889;  ///< Fixed local GameStream base port.
++
++  /** @brief Check a Windows path without case sensitivity. */
++  inline bool path_is(const std::filesystem::path &left, const std::filesystem::path &right) {
++    auto first = left.lexically_normal();
++    auto second = right.lexically_normal();
++    return CompareStringOrdinal(first.make_preferred().c_str(), -1, second.make_preferred().c_str(), -1, TRUE) == CSTR_EQUAL;
++  }
++
++  /** @brief Check the only supported config before Sunshine can apply any paths. */
++  inline bool accepts_config_file(const std::filesystem::path &profile) {
++    const auto root = profile / "config";
++    const auto path = root / "sunshine.conf";
++    std::error_code error;
++    if (std::filesystem::file_size(path, error) > 4096 || error) {
++      return false;
++    }
++    std::ifstream file(path);
++    constexpr std::array lines {
++      "address_family = ipv4", "bind_address = 127.0.0.1", "port = 57889", "upnp = disabled",
++      "system_tray = disabled", "origin_web_ui_allowed = pc", "sunshine_name = VN Windows Native Host",
++      "capture = wgc", "encoder = software", "hevc_mode = 1", "av1_mode = 1",
++      "dd_configuration_option = disabled", "stream_audio = disabled",
++      "install_steam_audio_drivers = disabled", "mouse = disabled", "keyboard = disabled",
++      "controller = disabled",
++    };
++    std::string line;
++    for (const auto expected : lines) {
++      if (!std::getline(file, line) || line != expected) {
++        return false;
++      }
++    }
++    const std::array mapped {
++      std::pair {"file_apps", "apps.json"}, std::pair {"file_state", "state.json"},
++      std::pair {"cert", "host-cert.pem"}, std::pair {"pkey", "host-key.pem"},
++      std::pair {"log_path", "sunshine.log"},
++    };
++    for (const auto &[name, leaf] : mapped) {
++      const auto expected = std::string(name) + " = " + (root / leaf).generic_string();
++      if (!std::getline(file, line) || line != expected) {
++        return false;
++      }
++    }
++    return !std::getline(file, line);
++  }
++
++  /** @brief Accept only the fresh E-drive host profile and a scoped command. */
++  inline bool accepts_command(int argc, char **argv) {
++    std::error_code error;
++    const auto profile = std::filesystem::current_path(error);
++    if (error || !path_is(profile.parent_path(), LR"(E:\VN-Upscaler\work)") ||
++        !profile.filename().native().starts_with(L"sunshine-host-profile-") ||
++        !std::filesystem::is_regular_file(profile / "vn-sunshine-host-profile.dat", error)) {
++      return false;
++    }
++    if (argc != 2 && !(argc == 5 && std::string_view(argv[2]) == "--creds" && std::string_view(argv[3]) == "vn-probe")) {
++      return false;
++    }
++    if (argc == 5) {
++      const std::string_view password = argv[4];
++      if (password.size() != 32 || !std::ranges::all_of(password, [](char ch) {
++            return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
++          })) {
++        return false;
++      }
++    }
++    if (!path_is(argv[1], profile / "config" / "sunshine.conf") || !accepts_config_file(profile)) {
++      return false;
++    }
++    std::wstring executable(32768, L'\0');
++    const DWORD length = GetModuleFileNameW(nullptr, executable.data(), DWORD(executable.size()));
++    if (length == 0 || length >= executable.size()) {
++      return false;
++    }
++    executable.resize(length);
++    return path_is(std::filesystem::path(executable), profile / "sunshine-vn-host-lab.exe");
++  }
++
++  /** @brief Reject configuration that would expand the scope of the host experiment. */
++  inline bool accepts_config() {
++    using config::video_t;
++    const auto profile = std::filesystem::current_path();
++    const auto config_root = profile / "config";
++    return config::sunshine.bind_address == "127.0.0.1" &&
++           config::sunshine.address_family == "ipv4" && config::sunshine.port == port &&
++           !config::sunshine.flags.test(config::flag::UPNP) && !config::sunshine.system_tray &&
++           config::sunshine.prep_cmds.empty() && config::nvhttp.origin_web_ui_allowed == "pc" &&
++           config::video.capture == "wgc" && config::video.encoder == "software" &&
++           config::video.dd.configuration_option == video_t::dd_t::config_option_e::disabled &&
++           !config::input.mouse && !config::input.keyboard && !config::input.controller &&
++           !config::audio.stream && !config::audio.install_steam_drivers &&
++           path_is(config::stream.file_apps, config_root / "apps.json") &&
++           path_is(config::nvhttp.file_state, config_root / "state.json") &&
++           path_is(config::nvhttp.cert, config_root / "host-cert.pem") &&
++           path_is(config::nvhttp.pkey, config_root / "host-key.pem") &&
++           path_is(config::sunshine.credentials_file, config_root / "state.json") &&
++           path_is(config::sunshine.log_file, config_root / "sunshine.log");
++  }
++
++  /** @brief Accept only the test scene, which has no application launch command. */
++  inline bool accepts_scene() {
++    const auto path = std::filesystem::current_path() / "config" / "apps.json";
++    std::error_code error;
++    if (std::filesystem::file_size(path, error) > 80 || error) {
++      return false;
++    }
++    std::ifstream file(path);
++    std::string first;
++    std::string other;
++    return std::getline(file, first) && !std::getline(file, other) &&
++           first == R"({"env":{},"apps":[{"name":"VN Loopback Fixture"}]})";
++  }
++
++  /** @brief Read one decimal identity belonging to the fixture launched by the harness. */
++  inline uint64_t identity(const wchar_t *name) {
++    wchar_t value[32] = {};
++    const DWORD length = GetEnvironmentVariableW(name, value, DWORD(std::size(value)));
++    if (!length || length >= std::size(value)) {
++      return 0;
++    }
++    std::string digits;
++    for (DWORD i = 0; i < length; ++i) {
++      if (value[i] < L'0' || value[i] > L'9') {
++        return 0;
++      }
++      digits.push_back(static_cast<char>(value[i]));
++    }
++    uint64_t parsed = 0;
++    const auto result = std::from_chars(digits.data(), digits.data() + digits.size(), parsed);
++    return result.ec == std::errc() ? parsed : 0;
++  }
++
++  /** @brief Identify the exact owned non-minimized fixture HWND. */
++  inline HWND owned_source() {
++    const auto value = identity(L"VN_SUNSHINE_SOURCE_HWND");
++    const auto expected_pid = identity(L"VN_SUNSHINE_SOURCE_PID");
++    const auto window = reinterpret_cast<HWND>(static_cast<UINT_PTR>(value));
++    DWORD pid = 0;
++    wchar_t kind[80] = {};
++    wchar_t title[80] = {};
++    if (!window || !expected_pid || GetAncestor(window, GA_ROOT) != window ||
++        !IsWindowVisible(window) || IsIconic(window) || !GetWindowThreadProcessId(window, &pid) ||
++        pid != expected_pid || !GetClassNameW(window, kind, std::size(kind)) ||
++        !GetWindowTextW(window, title, std::size(title)) ||
++        std::wstring_view(kind) != L"VnSunshineLabSource" || std::wstring_view(title) != L"VN Sunshine Lab Source") {
++      return nullptr;
++    }
++    const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
++    if (!process) {
++      return nullptr;
++    }
++    std::wstring image(32768, L'\0');
++    DWORD length = DWORD(image.size());
++    const bool loaded = QueryFullProcessImageNameW(process, 0, image.data(), &length) != FALSE;
++    CloseHandle(process);
++    image.resize(length);
++    return loaded && path_is(image, LR"(E:\VN-Upscaler\artifacts\sunshine-source\VnSunshineSource.exe)") ? window : nullptr;
++  }
++}  // namespace vn_lab
++#endif

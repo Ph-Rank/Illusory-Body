@@ -1,0 +1,142 @@
+﻿class TideStation extends Window
+{
+    var canvas;
+    var deadline;
+    var lineNumber = 0;
+    var scene = 0;
+    var activeTarget = 0;
+    var lines = [
+        "Mika | The last tide mark is still wet.",
+        "Ren | Then the boat will have time to return.",
+        "Mika | Leave the light in the eastern window."
+    ];
+
+    function TideStation()
+    {
+        super.Window();
+        caption = "VN Engine Fixture [KirikiriZ]";
+        setInnerSize(800, 600);
+        canvas = new Layer(this, null);
+        canvas.setSize(800, 600);
+        canvas.setImageSize(800, 600);
+        canvas.type = ltOpaque;
+        canvas.visible = true;
+        canvas.font.face = "MS Gothic";
+        redraw();
+        visible = true;
+
+        var duration = +System.getArgument("-fixture-duration");
+        if (duration > 0)
+        {
+            deadline = new Timer(this, "finish");
+            deadline.interval = duration * 1000;
+            deadline.enabled = true;
+        }
+        Debug.message("VN_FIXTURE ready width=800 height=600");
+    }
+
+    function text(x, y, value, size, color)
+    {
+        canvas.font.height = size;
+        canvas.drawText(x, y, value, color, 255, true);
+    }
+
+    function redraw()
+    {
+        canvas.fillRect(0, 0, 800, 600, 0xff17253c);
+        canvas.fillRect(0, 316, 800, 284, 0xff243f54);
+        canvas.fillRect(0, 386, 800, 3, 0xff7a9fa7);
+        canvas.fillRect(452, 270, 212, 115, 0xff1c2d3a);
+        canvas.fillRect(482, 233, 158, 40, 0xff1c2d3a);
+        canvas.fillRect(568, 301, 24, 31, 0xfff9ca86);
+        canvas.fillRect(18, 18, 763, 47, 0xff142037);
+        text(32, 29, "Tide Station | KirikiriZ 1.4.0r2", 25, 0xffe9e7dc);
+
+        for (var row = 0; row < 3; row++)
+        {
+            for (var column = 0; column < 3; column++)
+            {
+                var x = 160 + column * 240;
+                var y = 120 + row * 180;
+                var index = row * 3 + column + 1;
+                canvas.fillRect(x - 47, y - 22, 94, 44, index == activeTarget ? 0xff466d64 : 0xff244359);
+                text(x - 8, y - 12, "" + index, 24, 0xffedede0);
+            }
+        }
+
+        canvas.fillRect(18, 530, 764, 60, scene == 1 ? 0xff344b62 : (scene == 2 ? 0xff325456 : 0xff152136));
+        text(33, 543, scene == 1 ? "Menu | Continue reading" : (scene == 2 ? "Backlog | " + lines[0] : lines[lineNumber]), 21, 0xffedede0);
+        text(33, 570, "Left click: advance     Right click: menu     Wheel: backlog", 13, 0xffa7b8c4);
+        canvas.update();
+    }
+
+    function findTarget(x, y)
+    {
+        for (var row = 0; row < 3; row++)
+            for (var column = 0; column < 3; column++)
+                if (x >= 113 + column * 240 && x < 207 + column * 240 &&
+                    y >= 98 + row * 180 && y < 142 + row * 180)
+                    return row * 3 + column + 1;
+        return 0;
+    }
+
+    function onMouseDown(x, y, button, shift)
+    {
+        Debug.message("VN_FIXTURE down x=" + x + " y=" + y + " button=" + button + " target=" + findTarget(x, y));
+        super.onMouseDown(x, y, button, shift);
+    }
+
+    function onMouseUp(x, y, button, shift)
+    {
+        Debug.message("VN_FIXTURE up x=" + x + " y=" + y + " button=" + button + " target=" + findTarget(x, y));
+        if (button == mbLeft)
+        {
+            activeTarget = findTarget(x, y);
+            scene = 0;
+            lineNumber = (lineNumber + 1) % lines.count;
+        }
+        else if (button == mbRight)
+        {
+            scene = scene == 1 ? 0 : 1;
+            Debug.message("VN_FIXTURE panel name=" + (scene == 1 ? "menu" : "dialogue"));
+        }
+        redraw();
+        super.onMouseUp(x, y, button, shift);
+    }
+
+    function onMouseWheel(shift, delta, x, y)
+    {
+        Debug.message("VN_FIXTURE wheel x=" + x + " y=" + y + " delta=" + delta);
+        scene = delta > 0 ? 2 : 0;
+        Debug.message("VN_FIXTURE panel name=" + (scene == 2 ? "backlog" : "dialogue"));
+        redraw();
+        super.onMouseWheel(shift, delta, x, y);
+    }
+
+    function onKeyDown(key, shift)
+    {
+        Debug.message("VN_FIXTURE key code=" + key);
+        if (key == VK_SPACE)
+        {
+            scene = 0;
+            lineNumber = (lineNumber + 1) % lines.count;
+            redraw();
+        }
+        else if (key == VK_ESCAPE)
+        {
+            finish();
+        }
+        super.onKeyDown(key, shift);
+    }
+
+    function finish()
+    {
+        Debug.message("VN_FIXTURE exit");
+        if (deadline)
+            deadline.enabled = false;
+        System.exit(0);
+    }
+};
+
+Debug.startLogToFile(true);
+global.tideStationFixture = new TideStation();

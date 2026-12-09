@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{80324AA6-8A51-4B1F-9D58-B8C0AC3AA0FB}</ProjectGuid>
+    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <PlatformToolset>v145</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <TargetName>obs-nvenc</TargetName>
+    <OutDir>$(ObsLabArtifact)\</OutDir>
+    <IntDir>$(ObsLabWork)\obj\</IntDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <LanguageStandard_C>stdc17</LanguageStandard_C>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <PreprocessorDefinitions>_CRT_SECURE_NO_WARNINGS;ENABLE_HEVC;REGISTER_FFMPEG_IDS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(ObsLabWork)\sdk;$(ObsLabSource)\libobs;$(ObsLabSource)\deps\w32-pthreads;$(ObsLabSource)\shared\opts-parser;$(NvHeaders)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <WarningLevel>Level3</WarningLevel>
+      <Optimization>MaxSpeed</Optimization>
+      <RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary>
+    </ClCompile>
+    <Link>
+      <AdditionalLibraryDirectories>$(ObsLabWork)\sdk;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>obs.lib;w32-pthreads.lib;D3D11.lib;DXGI.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="$(ObsLabSource)\plugins\obs-nvenc\cuda-helpers.c" />
+    <ClCompile Include="$(ObsLabSource)\plugins\obs-nvenc\nvenc-compat.c" />
+    <ClCompile Include="$(ObsLabSource)\plugins\obs-nvenc\nvenc-cuda.c" />
+    <ClCompile Include="$(ObsLabSource)\plugins\obs-nvenc\nvenc-d3d11.c" />
+    <ClCompile Include="$(ObsLabSource)\plugins\obs-nvenc\nvenc-helpers.c" />
+    <ClCompile Include="$(ObsLabSource)\plugins\obs-nvenc\nvenc-opts-parser.c" />
+    <ClCompile Include="$(ObsLabSource)\plugins\obs-nvenc\nvenc-properties.c" />
+    <ClCompile Include="$(ObsLabSource)\plugins\obs-nvenc\nvenc.c" />
+    <ClCompile Include="$(ObsLabSource)\plugins\obs-nvenc\obs-nvenc.c" />
+    <ClCompile Include="$(ObsLabSource)\shared\opts-parser\opts-parser.c" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

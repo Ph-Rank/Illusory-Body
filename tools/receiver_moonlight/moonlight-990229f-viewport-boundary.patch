@@ -1,0 +1,28 @@
+diff --git a/app/streaming/input/mouse.cpp b/app/streaming/input/mouse.cpp
+index c5bd1fd..6d053db 100644
+--- a/app/streaming/input/mouse.cpp
++++ b/app/streaming/input/mouse.cpp
+@@ -139,9 +139,9 @@ void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
+ 
+         mouseInVideoRegion = isMouseInVideoRegion(x, y, windowWidth, windowHeight);
+ 
+-        // Clamp motion to the video region
+-        x = qMin(qMax(x - dst.x, 0), dst.w);
+-        y = qMin(qMax(y - dst.y, 0), dst.h);
++        // Clamp motion to the last video pixel, including while dragging outside.
++        x = qMin(qMax(x - dst.x, 0), qMax(dst.w - 1, 0));
++        y = qMin(qMax(y - dst.y, 0), qMax(dst.h - 1, 0));
+ 
+         // Send the mouse position update if one of the following is true:
+         // a) it is in the video region now
+@@ -278,8 +278,8 @@ bool SdlInputHandler::isMouseInVideoRegion(int mouseX, int mouseY, int windowWid
+     // Use the stream and window sizes to determine the video region
+     StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
+ 
+-    return (mouseX >= dst.x && mouseX <= dst.x + dst.w) &&
+-           (mouseY >= dst.y && mouseY <= dst.y + dst.h);
++    return (mouseX >= dst.x && mouseX < dst.x + dst.w) &&
++           (mouseY >= dst.y && mouseY < dst.y + dst.h);
+ }
+ 
+ void SdlInputHandler::updatePointerRegionLock()

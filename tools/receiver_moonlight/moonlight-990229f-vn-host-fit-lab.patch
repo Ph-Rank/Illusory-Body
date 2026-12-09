@@ -1,0 +1,50 @@
+--- a/app/loopbacklab.h
++++ b/app/loopbacklab.h
+@@ -38,8 +38,12 @@
+     if (std::strcmp(argv[1], "list") == 0) {
+         return argc == 3;
+     }
++    const bool hostFit = qEnvironmentVariableIntValue("VN_LAB_HOST_FIT") == 1;
++    if (hostFit && qEnvironmentVariableIntValue("VN_LAB_MOUSE") != 1) {
++        return false;
++    }
+     const char* expected[] = {
+-        "VN Loopback Fixture", "--resolution", "640x480", "--fps", "15", "--bitrate", "3000",
++        "VN Loopback Fixture", "--resolution", hostFit ? "1280x720" : "640x480", "--fps", "15", "--bitrate", "3000",
+         "--video-codec", "H.264", "--video-decoder", "software", "--display-mode", "windowed",
+         "--absolute-mouse", "--no-keep-awake", "--no-game-optimization", "--no-vsync",
+         "--capture-system-keys", "never"
+--- a/app/streaming/video/ffmpeg-renderers/pacer/pacer.cpp
++++ b/app/streaming/video/ffmpeg-renderers/pacer/pacer.cpp
+@@ -382,7 +382,10 @@
+ // The completion log follows the renderer call and does not read the compositor.
+ static char labFixtureColor(const AVFrame* frame, int (&rgb)[3][3])
+ {
+-    if (frame->width != 640 || frame->height != 480 ||
++    const bool hostFit = qEnvironmentVariableIntValue("VN_LAB_HOST_FIT") == 1;
++    const int width = hostFit ? 1280 : 640;
++    const int height = hostFit ? 720 : 480;
++    if (frame->width != width || frame->height != height ||
+             (frame->format != AV_PIX_FMT_YUV420P && frame->format != AV_PIX_FMT_YUVJ420P &&
+              frame->format != AV_PIX_FMT_NV12)) {
+         return 0;
+@@ -396,10 +399,18 @@
+     const int blueU = bt709 ? (fullRange ? 475 : 541) : (fullRange ? 454 : 516);
+     // Sunshine composites the guest's default cursor around the display center.
+     const SDL_Point positions[] = {{160, 120}, {400, 180}, {480, 360}};
++    const SDL_Point hostFitPositions[] = {{400, 180}, {640, 340}, {880, 540}};
++    if (hostFit) {
++        const int middle = (height / 2) * frame->linesize[0];
++        const int blackLimit = fullRange ? 5 : 23;
++        if (frame->data[0][middle + 80] > blackLimit || frame->data[0][middle + 1200] > blackLimit) {
++            return 0;
++        }
++    }
+     char result = 0;
+     bool consistent = true;
+     for (int i = 0; i < 3; ++i) {
+-        const auto [x, y] = positions[i];
++        const auto [x, y] = hostFit ? hostFitPositions[i] : positions[i];
+         const int luma = frame->data[0][y * frame->linesize[0] + x];
+         const int u = frame->data[1][(y / 2) * frame->linesize[1] + (interleaved ? x : x / 2)] - 128;
+         const int v = interleaved ? frame->data[1][(y / 2) * frame->linesize[1] + x + 1] - 128

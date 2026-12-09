@@ -1,0 +1,95 @@
+# CuNNy D3D11 shader checks
+
+This diagnostic builds the CuNNy 4x16 NVL passes with Windows SDK FXC
+and executes them with the same pass order, texture formats and thread
+group shape used by MagpieFX. It runs on the default hardware adapter
+or WARP with `--warp`. It exercises shader math and the 2× compute
+output without opening or capturing a window.
+
+From a Developer PowerShell configured for x64 at the root:
+
+```powershell
+New-Item -ItemType Directory work/shader_tests -Force
+Push-Location work/shader_tests
+cl.exe /nologo /std:c++20 /utf-8 /EHsc /O2 /W4 ../../tools/shader_tests/CunnyD3D11.cpp ../../tools/shader_tests/IndirectPlan.cpp /Fe:CunnyD3D11.exe /link d3d11.lib dxgi.lib
+Pop-Location
+```
+
+Run the verifier with Python, NumPy, and Pillow on the path, replacing
+the FXC path with your installed Windows SDK tool.
+
+```powershell
+python -B tools/shader_tests/verify_dialogue.py --fxc 'C:/Program Files (x86)/Windows Kits/10/bin/10.0.26100.0/x64/fxc.exe' --runner work/shader_tests/CunnyD3D11.exe --work work/shader_tests/fp32 --dataset work/visual_bench/dataset
+```
+
+The default uses full precision. Add `--min-precision` and a separate work
+directory to exercise the shader's min16float declarations. Actual precision
+depends on the hardware and driver.
+
+The verifier checks strength zero, invalid bounds, bilinear and local-range
+clamp endpoints, no changes outside the feather, and output alpha. It uses
+an odd-size synthetic signal to check padded thread edges. A fitted route
+runs the upstream Bicubic sampling function after CuNNy, then checks exact
+endpoint behavior and pixels away from its sampling footprint. The optional
+dataset also produces four actual shader output PNGs per fixture for the
+visual benchmark. The fit implementation validates the shader stages using
+standalone bindings. The application must independently validate its
+composition, scaling geometry and capture/input behavior.
+
+
+`time_variants.py` measures only GPU timestamp intervals after eight warmup
+dispatches for each order-rotated comparison. It records full samples,
+median, p95 and the actual adapter ID. Keep desktop scaling and stream tests
+idle for representative results and record the observed conditions with
+`--conditions`. Pass the FXC-built `cso` subfolder from the verifier as
+`--shader-root`. Use `--fit` to include the upstream Bicubic pass.
+
+`roi_planner.py` exercises the backward tile dependency planner with a
+controlled CPU graph. `verify_partial.py` confirms it on the actual FXC
+CuNNy passes. It takes the same SDK, runner and optional dataset arguments
+as `verify_dialogue.py` and writes to a separate work directory. It verifies
+both consecutive and coalesced frame updates and checks that omitting an
+earlier dirty rectangle produces stale bytes. See [DIRTY-REGIONS.md](DIRTY-REGIONS.md)
+for the application integration design and validation boundaries.
+
+The Windows SDK compiles the production tile comparison and pass planning shaders in
+`src/Magpie.Core/shaders` into the player at build time.
+`check_ink_regions.py` exercises its ten production passes, the four spatial
+regions, overlapping filter neighborhoods, repeated frames and sampled fade
+detection. It compares each complete RGBA image against a separately rendered
+full frame. The optional `--baseline-lab` records dispatch counts from an
+earlier executable on the same images.
+
+`verify_indirect.py` uses the frozen single-rectangle planner in
+`single_region_v1.hlsl` to test the original GPU-only calls. Stock and
+indirect results match byte-for-byte on sparse, identical, and dense input
+changes, including 3× outputs via the canonical Bicubic shader. Its diagnostic
+readback is after compute, never in the plan path. `time_indirect.py` tracks
+GPU timestamps for both paths. `live_compare.py` compares isolated copies of
+the local candidate with an original fixture; it needs a free foreground
+desktop, working WGC capture, and a candidate supporting `--measure`.
+
+Use `--stock-effect` to compile the original CuNNy kernel with the standalone
+FXC wrapper. For the exact application shader bytecode, build
+`CunnyEffectAbiTests.cpp` against the current `Magpie.Core.lib` and its native
+dependencies. Run the executable from a private `compiler-abi-test` directory
+marked by an empty `.vn-effect-abi-test-scratch` file. Its `effects` directory
+must contain copies of `CuNNy2/CuNNy-4x16-NVL.hlsl`,
+`VisualNovel/CuNNy-4x16-NVL-Dialogue.hlsl`, `Bicubic.hlsl`, and `StubDefs.hlsli`.
+The test modifies and restores those copies. It verifies resource slots,
+source identity, and cache behavior, then exports full and t15 bytecode in
+`emitted-fp32` and `emitted-min16`.
+
+Pass `--compiled-work` with the scratch directory to execute those compiled
+shaders. Set `VN_SHADER_TEST_BGRA8=1` to use the capture-style BGRA8 texture
+instead of the diagnostic's RGBA8 default. Set `VN_SHADER_TEST_VENDOR` to a
+DXGI vendor ID such as `0x10DE` or `0x8086` to require that hardware. For
+WARP, clear `VN_SHADER_TEST_VENDOR` and pass `--warp`.
+
+`multiregion_planner.py` compares one bounding rectangle with horizontal and
+vertical two-rectangle proposals, including the retained CuNNy and Bicubic
+footprints. `verify_multiregion.py` runs the candidate planner against the
+same Magpie bytecode. It takes the `--compiled-work` directory from the
+ABI test and the original fixtures via `--dataset`. Set `--timing-conditions`
+to record the GPU compute and CPU command submission intervals on a quiet
+hardware adapter.

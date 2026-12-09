@@ -1,0 +1,216 @@
+--- a/app/settings/streamingpreferences.h
++++ b/app/settings/streamingpreferences.h
+@@ -146,6 +146,7 @@
+     Q_PROPERTY(VideoDecoderSelection videoDecoderSelection MEMBER videoDecoderSelection NOTIFY videoDecoderSelectionChanged)
+     Q_PROPERTY(RendererSelection rendererSelection MEMBER rendererSelection NOTIFY rendererSelectionChanged)
+     Q_PROPERTY(bool receiverLanczos MEMBER receiverLanczos NOTIFY receiverLanczosChanged)
++    Q_PROPERTY(bool receiverArtCnn MEMBER receiverArtCnn NOTIFY receiverArtCnnChanged)
+     Q_PROPERTY(WindowMode windowMode MEMBER windowMode NOTIFY windowModeChanged)
+     Q_PROPERTY(WindowMode recommendedFullScreenMode MEMBER recommendedFullScreenMode CONSTANT)
+     Q_PROPERTY(UIDisplayMode uiDisplayMode MEMBER uiDisplayMode NOTIFY uiDisplayModeChanged)
+@@ -201,6 +202,7 @@
+     CaptureSysKeysMode captureSysKeysMode;
+     RendererSelection rendererSelection;
+     bool receiverLanczos;
++    bool receiverArtCnn;
+ 
+ signals:
+     void displayModeChanged();
+@@ -240,6 +242,7 @@
+     void languageChanged();
+     void rendererSelectionChanged();
+     void receiverLanczosChanged();
++    void receiverArtCnnChanged();
+ 
+ private:
+     explicit StreamingPreferences(QQmlEngine *qmlEngine);
+--- a/app/settings/streamingpreferences.cpp
++++ b/app/settings/streamingpreferences.cpp
+@@ -53,6 +53,7 @@
+ #define SER_LANGUAGE "language"
+ #define SER_RENDERER "renderer"
+ #define SER_RECEIVER_LANCZOS "receiverlanczos"
++#define SER_RECEIVER_ARTCNN "receiverartcnn"
+ 
+ #define CURRENT_DEFAULT_VER 2
+ 
+@@ -164,6 +165,7 @@
+     rendererSelection = static_cast<RendererSelection>(settings.value(SER_RENDERER,
+                                                   static_cast<int>(RendererSelection::RS_AUTO)).toInt());
+     receiverLanczos = settings.value(SER_RECEIVER_LANCZOS, false).toBool();
++    receiverArtCnn = settings.value(SER_RECEIVER_ARTCNN, false).toBool();
+     windowMode = static_cast<WindowMode>(settings.value(SER_WINDOWMODE,
+                                                         // Try to load from the old preference value too
+                                                         static_cast<int>(settings.value(SER_FULLSCREEN, true).toBool() ?
+@@ -354,6 +356,7 @@
+     settings.setValue(SER_VIDEODEC, static_cast<int>(videoDecoderSelection));
+     settings.setValue(SER_RENDERER, static_cast<int>(rendererSelection));
+     settings.setValue(SER_RECEIVER_LANCZOS, receiverLanczos);
++    settings.setValue(SER_RECEIVER_ARTCNN, receiverArtCnn);
+     settings.setValue(SER_WINDOWMODE, static_cast<int>(windowMode));
+     settings.setValue(SER_UIDISPLAYMODE, static_cast<int>(uiDisplayMode));
+     settings.setValue(SER_LANGUAGE, static_cast<int>(language));
+--- a/app/streaming/video/decoder.h
++++ b/app/streaming/video/decoder.h
+@@ -49,6 +49,7 @@
+     bool enableFramePacing;
+     bool testOnly;
+     bool receiverLanczos;
++    bool receiverArtCnn;
+     MouseVideoSizePublication* mouseVideoSize;
+ } DECODER_PARAMETERS, *PDECODER_PARAMETERS;
+ 
+--- a/app/streaming/session.h
++++ b/app/streaming/session.h
+@@ -191,6 +191,7 @@
+                        int frameRate, bool enableVsync, bool enableFramePacing,
+                        bool testOnly,
+                        IVideoDecoder*& chosenDecoder, bool receiverLanczos = false,
++                       bool receiverArtCnn = false,
+                        MouseVideoSizePublication* mouseVideoSize = nullptr);
+ 
+     static
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -286,7 +286,8 @@
+                             StreamingPreferences::RendererSelection renderer,
+                             SDL_Window* window, int videoFormat, int width, int height,
+                             int frameRate, bool enableVsync, bool enableFramePacing, bool testOnly,
+-                            IVideoDecoder*& chosenDecoder, bool receiverLanczos, MouseVideoSizePublication* mouseVideoSize)
++                            IVideoDecoder*& chosenDecoder, bool receiverLanczos, bool receiverArtCnn,
++                            MouseVideoSizePublication* mouseVideoSize)
+ {
+     DECODER_PARAMETERS params;
+ 
+@@ -306,6 +307,7 @@
+     params.vds = vds;
+     params.renderer = renderer;
+     params.receiverLanczos = receiverLanczos;
++    params.receiverArtCnn = receiverArtCnn;
+     params.mouseVideoSize = mouseVideoSize;
+ 
+     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+@@ -534,7 +536,7 @@
+                        m_StreamConfig.width,
+                        m_StreamConfig.height,
+                        m_StreamConfig.fps,
+-                       false, false, true, decoder, m_Preferences->receiverLanczos)) {
++                       false, false, true, decoder, m_Preferences->receiverLanczos, m_Preferences->receiverArtCnn)) {
+         return false;
+     }
+ 
+@@ -2290,6 +2292,7 @@
+                                    false,
+                                    s_ActiveSession->m_VideoDecoder,
+                                    m_Preferences->receiverLanczos,
++                                   m_Preferences->receiverArtCnn,
+                                    &m_MouseVideoSize)) {
+                     SDL_UnlockMutex(m_DecoderLock);
+                     SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+--- a/app/streaming/video/ffmpeg.cpp
++++ b/app/streaming/video/ffmpeg.cpp
+@@ -73,7 +73,7 @@
+     return !(params.videoFormat & VIDEO_FORMAT_MASK_10BIT) &&
+            (params.receiverLanczos || qEnvironmentVariableIntValue(VnUpscale::Environment) == 1
+ #if PL_API_VER >= 387
+-            || qEnvironmentVariableIntValue(VnUpscale::ArtCnnEnvironment) == 1
++            || params.receiverArtCnn || qEnvironmentVariableIntValue(VnUpscale::ArtCnnEnvironment) == 1
+ #endif
+            );
+ }
+--- a/app/streaming/video/ffmpeg-renderers/plvk.cpp
++++ b/app/streaming/video/ffmpeg-renderers/plvk.cpp
+@@ -587,7 +587,7 @@
+     m_VnUpscale = params->receiverLanczos || qEnvironmentVariableIntValue(VnUpscale::Environment) == 1;
+ #if defined(Q_OS_WIN32) && PL_API_VER >= 387
+     if (!(params->videoFormat & VIDEO_FORMAT_MASK_10BIT) &&
+-        qEnvironmentVariableIntValue(VnUpscale::ArtCnnEnvironment) == 1) {
++        (params->receiverArtCnn || qEnvironmentVariableIntValue(VnUpscale::ArtCnnEnvironment) == 1)) {
+         m_VnUpscale = true;
+         if (!m_VnArtCnn.initialize(m_Vulkan->gpu)) {
+             SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "VN ArtCNN could not load; using Lanczos when eligible");
+--- a/app/gui/SettingsView.qml
++++ b/app/gui/SettingsView.qml
+@@ -1712,22 +1712,38 @@
+                     }
+                 }
+ 
+-                CheckBox {
+-                    id: receiverLanczosCheck
+-                    objectName: "receiverLanczosCheck"
+-                    width: parent.width
+-                    text: qsTr("Upscale SDR video with Lanczos (Experimental)")
+-                    font.pointSize: 12
++                Column {
++                    width: parent.width
+                     visible: SystemProperties.hasVulkanRenderer
+-                    checked: StreamingPreferences.receiverLanczos
+-                    onToggled: StreamingPreferences.receiverLanczos = checked
+-
+-                    Accessible.name: text
+-                    Accessible.description: qsTr("Applies to the next stream when the Vulkan renderer enlarges SDR video. Other cases use the standard scaler.")
+-                    ToolTip.delay: 1000
+-                    ToolTip.timeout: 5000
+-                    ToolTip.visible: hovered || activeFocus
+-                    ToolTip.text: Accessible.description
++                    spacing: 4
++
++                    Label {
++                        text: qsTr("SDR video upscaling")
++                        font.pointSize: 12
++                    }
++
++                    ComboBox {
++                        id: receiverUpscaleChoice
++                        objectName: "receiverUpscaleChoice"
++                        width: parent.width
++                        font.pointSize: 12
++                        readonly property bool offersArtCnn: Qt.platform.os === "windows"
++                        model: offersArtCnn ? [qsTr("Standard"), qsTr("Lanczos"), qsTr("ArtCNN (Experimental)")]
++                                            : [qsTr("Standard"), qsTr("Lanczos")]
++                        currentIndex: offersArtCnn && StreamingPreferences.receiverArtCnn ? 2
++                                      : StreamingPreferences.receiverLanczos ? 1 : 0
++                        onActivated: function(index) {
++                            StreamingPreferences.receiverLanczos = index > 0
++                            StreamingPreferences.receiverArtCnn = index === 2
++                        }
++
++                        Accessible.name: qsTr("SDR video upscaling")
++                        Accessible.description: qsTr("Applies on the next Vulkan stream. ArtCNN uses more graphics processing and falls back to Lanczos when needed.")
++                        ToolTip.delay: 1000
++                        ToolTip.timeout: 5000
++                        ToolTip.visible: hovered || activeFocus
++                        ToolTip.text: Accessible.description
++                    }
+                 }
+ 
+                 CheckBox {
+--- a/app/languages/qml_zh_CN.ts
++++ b/app/languages/qml_zh_CN.ts
+@@ -667,6 +667,26 @@
+ <context>
+     <name>SettingsView</name>
+     <message>
++        <source>Standard</source>
++        <translation>标准</translation>
++    </message>
++    <message>
++        <source>Lanczos</source>
++        <translation>Lanczos</translation>
++    </message>
++    <message>
++        <source>ArtCNN (Experimental)</source>
++        <translation>ArtCNN（实验）</translation>
++    </message>
++    <message>
++        <source>SDR video upscaling</source>
++        <translation>SDR 视频超分</translation>
++    </message>
++    <message>
++        <source>Applies on the next Vulkan stream. ArtCNN uses more graphics processing and falls back to Lanczos when needed.</source>
++        <translation>用于下次 Vulkan 串流。ArtCNN 占用更多显卡资源，需要时会回退到 Lanczos。</translation>
++    </message>
++    <message>
+         <location filename="../gui/SettingsView.qml" line="13"/>
+         <source>Settings</source>
+         <translation>设置</translation>

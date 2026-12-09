@@ -1,0 +1,418 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include "pch.h"
+#include "BackendDescriptorStore.h"
+#include "DeviceResources.h"
+#include "EffectCompiler.h"
+#include "EffectDrawer.h"
+#include "EffectsProfiler.h"
+#include "Logger.h"
+#include "LabAdapter.h"
+#include "Presets.h"
+#include "StrHelper.h"
+#include "TextureHelper.h"
+#include "VnAutoDialogue.h"
+#include "VnIndirectState.h"
+#include <cmath>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+
+using namespace Magpie;
+namespace fs = std::filesystem;
+
+void Require(bool ok, const char* message) {
+    if (!ok) {
+        throw std::runtime_error(message);
+    }
+}
+
+Vn::Effect ReadPreset(std::wstring_view name) {
+    constexpr std::pair<std::wstring_view, Vn::Effect> presets[] = {
+        { L"cunny", Vn::Effect::CuNNy },
+        { L"cunny-fast", Vn::Effect::CuNNyFast },
+        { L"dialogue-clamp", Vn::Effect::DialogueClamp },
+        { L"dialogue-bilinear", Vn::Effect::DialogueBilinear },
+        { L"lanczos", Vn::Effect::Lanczos },
+        { L"pixel-art", Vn::Effect::PixelArt },
+        { L"fsrcnnx-lineart", Vn::Effect::FsrcnnxLineArt },
+        { L"anime4k-small", Vn::Effect::Anime4KSmall },
+        { L"anime4k-denoise", Vn::Effect::Anime4KDenoise },
+        { L"artcnn", Vn::Effect::ArtCnn },
+    };
+    for (const auto& [token, preset] : presets) {
+        if (name == token) {
+            return preset;
+        }
+    }
+    throw std::runtime_error("Unknown preset");
+}
+
+std::string_view Restoration(std::wstring_view name) noexcept {
+    if (name == L"restore" || name == L"restore-cunny") {
+        return R"(Anime4K\Anime4K_Restore_S)";
+    }
+    if (name == L"restore-soft" || name == L"restore-soft-cunny") {
+        return R"(Anime4K\Anime4K_Restore_Soft_S)";
+    }
+    return {};
+}
+
+unsigned ReadUnsigned(const wchar_t* value, unsigned limit) {
+    wchar_t* end = nullptr;
+    const unsigned long result = std::wcstoul(value, &end, 10);
+    Require(value != end && !*end && *value != L'-' && result <= limit, "Invalid integer argument");
+    return unsigned(result);
+}
+
+winrt::com_ptr<ID3D11Query> Query(ID3D11Device* device, D3D11_QUERY type) {
+    const D3D11_QUERY_DESC desc{ .Query = type };
+    winrt::com_ptr<ID3D11Query> query;
+    winrt::check_hresult(device->CreateQuery(&desc, query.put()));
+    return query;
+}
+
+template<class T>
+T ReadQuery(ID3D11DeviceContext* context, ID3D11Query* query) {
+    using namespace std::chrono;
+    const auto timeout = steady_clock::now() + seconds(10);
+    T value{};
+    for (;;) {
+        const HRESULT hr = context->GetData(query, &value, UINT(sizeof(value)), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (hr == S_OK) {
+            return value;
+        }
+        winrt::check_hresult(hr);
+        Require(steady_clock::now() < timeout, "GPU timestamp query timed out");
+        Sleep(0);
+    }
+}
+
+std::vector<double> Render(ID3D11Device* device, ID3D11DeviceContext* context,
+    const std::vector<EffectDrawer>& graph, unsigned sampleCount, const VnAutoDialogue* dialogue,
+    std::vector<double>* ordinary = nullptr) {
+    EffectsProfiler unused;
+    const auto draw = [&](bool protect) {
+        for (const auto& effect : graph) {
+            effect.Draw(unused);
+        }
+        if (protect && dialogue) dialogue->Draw();
+    };
+
+    std::vector<double> samples;
+    if (!sampleCount) {
+        draw(true);
+        return samples;
+    }
+    for (unsigned index = 0; index < 8; ++index) {
+        draw(true);
+        if (ordinary) draw(false);
+    }
+    const auto disjoint = Query(device, D3D11_QUERY_TIMESTAMP_DISJOINT);
+    const auto before = Query(device, D3D11_QUERY_TIMESTAMP);
+    const auto after = Query(device, D3D11_QUERY_TIMESTAMP);
+    samples.reserve(sampleCount);
+    const auto measure = [&](bool protect, std::vector<double>& result) {
+        context->Begin(disjoint.get());
+        context->End(before.get());
+        draw(protect);
+        context->End(after.get());
+        context->End(disjoint.get());
+        context->Flush();
+        const auto clock = ReadQuery<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>(context, disjoint.get());
+        if (!clock.Disjoint && clock.Frequency) {
+            const auto start = ReadQuery<uint64_t>(context, before.get());
+            const auto end = ReadQuery<uint64_t>(context, after.get());
+            if (end >= start) {
+                result.push_back(double(end - start) * 1000.0 / double(clock.Frequency));
+            }
+        }
+    };
+    for (unsigned index = 0; index < sampleCount; ++index) {
+        if (ordinary && index % 2 == 0) measure(false, *ordinary);
+        measure(true, samples);
+        if (ordinary && index % 2 != 0) measure(false, *ordinary);
+    }
+    return samples;
+}
+
+void SavePng(DeviceResources& resources, ID3D11Texture2D* output, const fs::path& outputFile) {
+    D3D11_TEXTURE2D_DESC desc{};
+    output->GetDesc(&desc);
+    Require(desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM, "Unexpected effect graph output format");
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.MiscFlags = 0;
+    winrt::com_ptr<ID3D11Texture2D> staging;
+    winrt::check_hresult(resources.GetD3DDevice()->CreateTexture2D(&desc, nullptr, staging.put()));
+    auto* context = resources.GetD3DDC();
+    context->CopyResource(staging.get(), output);
+    D3D11_MAPPED_SUBRESOURCE map{};
+    winrt::check_hresult(context->Map(staging.get(), 0, D3D11_MAP_READ, 0, &map));
+    auto unmap = wil::scope_exit([&] { context->Unmap(staging.get(), 0); });
+    Require(TextureHelper::SaveTexture(outputFile.c_str(), desc.Width, desc.Height,
+        EffectIntermediateTextureFormat::R8G8B8A8_UNORM,
+        { static_cast<uint8_t*>(map.pData), size_t(map.RowPitch) * desc.Height }, map.RowPitch),
+        "Cannot save effect PNG");
+}
+
+// Each sequence is rendered by one persistent graph, just like a running game.
+// A separate invocation with ordinary shaders produces independent reference frames.
+void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& frames, const fs::path& folder,
+    ID3D11Texture2D* source, const std::vector<EffectDrawer>& graph, const VnAutoDialogue& ink,
+    VnIndirectState* changes, const DXGI_ADAPTER_DESC3& adapter, bool noFp16) {
+    auto* device = resources.GetD3DDevice();
+    auto* context = resources.GetD3DDC();
+    D3D11_TEXTURE2D_DESC original{};
+    source->GetDesc(&original);
+    const auto clock = Query(device, D3D11_QUERY_TIMESTAMP_DISJOINT);
+    const auto begin = Query(device, D3D11_QUERY_TIMESTAMP);
+    const auto end = Query(device, D3D11_QUERY_TIMESTAMP);
+    winrt::com_ptr<ID3D11Buffer> arguments, compareArguments;
+    if (changes) {
+        auto stagingFor = [&](ID3D11Buffer* plan) {
+            D3D11_BUFFER_DESC staging{};
+            plan->GetDesc(&staging);
+            staging.Usage = D3D11_USAGE_STAGING;
+            staging.BindFlags = staging.MiscFlags = 0;
+            staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            winrt::com_ptr<ID3D11Buffer> result;
+            winrt::check_hresult(device->CreateBuffer(&staging, nullptr, result.put()));
+            return result;
+        };
+        arguments = stagingFor(changes->Arguments());
+        compareArguments = stagingFor(changes->CompareArguments());
+    }
+    Require(fs::create_directory(folder), "Sequence output directory must be new");
+    std::cout << fmt::format(R"({{"adapter_vendor":{},"adapter_device":{},"no_fp16":{},"frames":[)",
+                             adapter.VendorId, adapter.DeviceId, noFp16);
+    for (size_t i = 0; i < frames.size(); ++i) {
+        auto frame = TextureHelper::LoadTexture(frames[i].c_str(), device);
+        Require(bool(frame), "Cannot load authored sequence frame");
+        D3D11_TEXTURE2D_DESC input{};
+        frame->GetDesc(&input);
+        Require(input.Width == original.Width && input.Height == original.Height && input.Format == original.Format,
+            "All sequence frames must have the same extent and format");
+        context->ClearState();
+        context->CopyResource(source, frame.get());
+        context->Begin(clock.get());
+        context->End(begin.get());
+        if (changes) {
+            Require(changes->Plan() && graph[0].DrawIndirect(changes->Arguments(), changes->Origins(), 0) &&
+                graph[1].DrawIndirect(changes->Arguments(), changes->Origins(), 6), "Verified effect graph did not dispatch");
+        } else {
+            EffectsProfiler unused;
+            for (const auto& effect : graph) effect.Draw(unused);
+        }
+        auto* output = ink.Draw(changes);
+        if (changes) changes->Commit();
+        context->End(end.get());
+        context->End(clock.get());
+        if (arguments) context->CopyResource(arguments.get(), changes->Arguments());
+        if (i && compareArguments) context->CopyResource(compareArguments.get(), changes->CompareArguments());
+        context->Flush();
+        const auto stamp = ReadQuery<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>(context, clock.get());
+        const uint64_t start = ReadQuery<uint64_t>(context, begin.get()), finish = ReadQuery<uint64_t>(context, end.get());
+        const auto elapsed = stamp.Frequency && !stamp.Disjoint && finish >= start ?
+            fmt::format("{:.6f}", double(finish - start) * 1000.0 / double(stamp.Frequency)) : "null";
+        std::cout << (i ? "," : "") << fmt::format(R"({{"i":{},"gpu_ms":{})", i, elapsed);
+        if (arguments) {
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            winrt::check_hresult(context->Map(arguments.get(), 0, D3D11_MAP_READ, 0, &mapped));
+            const auto* numbers = static_cast<const UINT*>(mapped.pData);
+            std::cout << ",\"groups\":[";
+            for (UINT pass = 0; pass < VnIndirectState::DialogueFirstPass + 3; ++pass) {
+                std::cout << (pass ? "," : "") << fmt::format("[{},{},{}]", numbers[pass * 3], numbers[pass * 3 + 1], numbers[pass * 3 + 2]);
+            }
+            std::cout << ']';
+            context->Unmap(arguments.get(), 0);
+            if (i) {
+                winrt::check_hresult(context->Map(compareArguments.get(), 0, D3D11_MAP_READ, 0, &mapped));
+                const auto* tiles = static_cast<const UINT*>(mapped.pData);
+                std::cout << fmt::format(",\"compared_tiles\":[{},{}]", tiles[0], tiles[1]);
+                context->Unmap(compareArguments.get(), 0);
+            }
+        }
+        std::cout << '}';
+        SavePng(resources, output, folder / frames[i].filename());
+    }
+    std::cout << "]}\n";
+}
+
+}
+
+int wmain(int argc, wchar_t** argv) {
+    std::wstring_view adapterName = L"auto";
+    if (argc > 2 && std::wstring_view(argv[1]) == L"--adapter") {
+        adapterName = argv[2];
+        argv += 2;
+        argc -= 2;
+    }
+    const std::wstring_view tail = argc > 1 ? std::wstring_view(argv[argc - 1]) : std::wstring_view{};
+    const bool partialSequence = tail == L"--sequence-regions";
+    const bool sequence = partialSequence || tail == L"--sequence-full";
+    if (sequence) --argc;
+    const bool fitted = argc > 3 && std::wstring_view(argv[argc - 3]) == L"--fitted-from";
+    if (fitted) argc -= 3;
+    const auto fitArgs = argv + argc;
+    const auto dialogueOption = argc > 1 ? std::wstring_view(argv[argc - 1]) : std::wstring_view{};
+    const bool paired = dialogueOption == L"--compare-dialogue";
+    const bool singleProtected = paired || dialogueOption == L"--auto-dialogue";
+    const bool protect = singleProtected || sequence;
+    if (singleProtected) --argc;
+    if (argc != 9 && argc != 13) {
+        std::cerr << "Usage: EffectLab [--adapter auto|intel|nvidia|amd|warp] <scratch directory containing effects> <preset> "
+                     "<input.png> <new output.png> <width or 0> <height or 0> <samples> <native|fp32> "
+                     "[dialogue left top right bottom] [--auto-dialogue|--compare-dialogue] [--fitted-from width height]\n"
+                     "For a directory of PNG frames and a new output directory, append --sequence-full or --sequence-regions.\n";
+        return 2;
+    }
+    try {
+        const fs::path inputFile = fs::absolute(argv[3]);
+        const fs::path outputFile = fs::absolute(argv[4]);
+        Require(!fs::exists(outputFile) && (sequence || outputFile.extension() == L".png"), "Output must be new");
+        std::vector<fs::path> frames;
+        if (sequence) {
+            for (const auto& entry : fs::directory_iterator(inputFile)) {
+                if (entry.is_regular_file() && entry.path().extension() == L".png") frames.push_back(entry.path());
+            }
+            std::ranges::sort(frames);
+            Require(!frames.empty() && frames.size() <= 128, "Expected a short PNG sequence");
+        }
+        fs::current_path(fs::absolute(argv[1]));
+        Require(fs::exists(".vn-effect-lab") && fs::is_directory("effects"), "Expected a marked scratch effects directory");
+        fs::create_directory("logs");
+        Logger::Get().Initialize(spdlog::level::info, LR"(logs\effect-lab.log)", 1000000, 1);
+
+        winrt::init_apartment(winrt::apartment_type::single_threaded);
+        auto apartment = wil::scope_exit([] { winrt::uninit_apartment(); });
+        DeviceResources resources;
+        const auto adapter = Vn::Lab::InitializeAdapter(resources, adapterName);
+        auto* device = resources.GetD3DDevice();
+        auto input = TextureHelper::LoadTexture(sequence ? frames.front().c_str() : inputFile.c_str(), device);
+        Require(bool(input), "Could not load the source image");
+        D3D11_TEXTURE2D_DESC size{};
+        input->GetDesc(&size);
+        if (sequence) {
+            size.Usage = D3D11_USAGE_DEFAULT;
+            input = nullptr;
+            winrt::check_hresult(device->CreateTexture2D(&size, nullptr, input.put()));
+        }
+        constexpr unsigned limit = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+        const unsigned width = ReadUnsigned(argv[5], limit);
+        const unsigned height = ReadUnsigned(argv[6], limit);
+        Require((width == 0) == (height == 0), "Specify both output dimensions, or both zero for native 2x");
+        const unsigned samples = ReadUnsigned(argv[7], 200);
+        if (paired) Require(samples && !sequence, "Paired dialogue timings require a still image and nonzero samples");
+        const std::wstring_view precision = argv[8];
+        Require(precision == L"fp32" || precision == L"native", "Unknown precision");
+
+        Vn::Profile profile;
+        const std::wstring_view preset = argv[2];
+        if (sequence) Require(preset == L"cunny" && !samples && !fitted && argc == 9, "Sequence requires stock CuNNy and zero repeat samples");
+        const std::string_view restoration = Restoration(preset);
+        const bool bilinear = preset == L"bilinear" || (!restoration.empty() && !preset.ends_with(L"-cunny"));
+        if (!bilinear && restoration.empty()) {
+            profile.effect = ReadPreset(preset);
+        }
+        if (argc == 13) {
+            Require(profile.effect == Vn::Effect::DialogueClamp || profile.effect == Vn::Effect::DialogueBilinear,
+                "Dialogue bounds require a dialogue preset");
+            auto& bounds = profile.dialogue.bounds;
+            for (size_t index = 0; index < bounds.size(); ++index) {
+                const wchar_t* argument = argv[index + 9];
+                wchar_t* end = nullptr;
+                const float value = std::wcstof(argument, &end);
+                Require(end != argument && !*end && std::isfinite(value) && value >= 0 && value <= 1,
+                    "Dialogue bounds must be finite and in [0,1]");
+                bounds[index] = value;
+            }
+            Require(bounds[0] < bounds[2] && bounds[1] < bounds[3], "Dialogue bounds must be ordered");
+        }
+        auto chain = bilinear ? std::vector<EffectOption>{ EffectOption{.name = "Bilinear"} }
+                              : Vn::MakeEffects(profile);
+        if (!restoration.empty()) {
+            chain.insert(chain.begin(), EffectOption{.name = std::string(restoration)});
+        }
+        if (!bilinear && profile.effect == Vn::Effect::Anime4KDenoise && width &&
+            (width != size.Width * 2 || height != size.Height * 2)) {
+            chain.emplace_back().name = "Bicubic";
+        }
+        chain.back().scalingType = ScalingType::Absolute;
+        chain.back().scale = { float(width ? width : size.Width * 2), float(height ? height : size.Height * 2) };
+        if (fitted) {
+            const auto w = ReadUnsigned(fitArgs[1], limit), h = ReadUnsigned(fitArgs[2], limit);
+            Require(protect && w && h && w < size.Width && h < size.Height, "Invalid original game size");
+            chain.insert(chain.begin(), EffectOption{.name = "Bicubic", .scalingType = ScalingType::Absolute,
+                .scale = {float(w), float(h)}});
+        }
+        const auto flags = precision == L"fp32" || !resources.IsFP16Supported()
+            ? EffectCompilerFlags::NoFP16 : EffectCompilerFlags::None;
+        BackendDescriptorStore descriptors;
+        descriptors.Initialize(device);
+        ID3D11Texture2D* output = input.get();
+        ID3D11Texture2D* working = nullptr;
+        std::vector<EffectDrawer> graph;
+        graph.reserve(chain.size());
+        std::array<std::string_view, 2> digests{};
+        for (const auto& option : chain) {
+            EffectDesc desc;
+            desc.name = option.name;
+            Require(EffectCompiler::Compile(desc, partialSequence ? flags | EffectCompilerFlags::VnIndirectDispatch : flags,
+                nullptr, partialSequence ? &digests[graph.size()] : nullptr) == 0, "Magpie effect compile failed");
+            Require((desc.flags & EffectFlags::UseDynamic) == 0, "EffectLab requires static effect constants");
+            Require(graph.emplace_back().Initialize(desc, option, resources, descriptors, &output),
+                "Magpie effect drawer initialization failed");
+            if (fitted && graph.size() == 1) working = output;
+        }
+
+        VnAutoDialogue dialogue;
+        if (protect) {
+            winrt::check_hresult(dialogue.Initialize(resources.GetD3DDC(), input.get(), output, working, partialSequence));
+            if (dialogue.Output()) output = dialogue.Output();
+        }
+        if (sequence) {
+            Require(dialogue.Output() && graph.size() == 2, "Sequence requires both effects and automatic ink");
+            VnIndirectState changes;
+            if (partialSequence) {
+                D3D11_TEXTURE2D_DESC target{};
+                output->GetDesc(&target);
+                const VnDirtyGraph geometry{
+                    .cunnySourceSha256 = digests[0], .bicubicSourceSha256 = digests[1], .magpieFxVersion = 4,
+                    .source = {int(size.Width), int(size.Height)}, .cunnyOutput = {2 * int(size.Width), 2 * int(size.Height)},
+                    .finalOutput = {int(target.Width), int(target.Height)}, .indirectDispatchABI = VnDirtyGraph::IndirectDispatchABI
+                };
+                Require(dialogue.SupportsRegions() && changes.Initialize(resources.GetD3DDC(), input.get(), geometry, true) && changes.PlansDialogue(),
+                    "Cannot plan verified artwork and ink changes");
+            }
+            RenderSequence(resources, frames, outputFile, input.get(), graph, dialogue, partialSequence ? &changes : nullptr,
+                           adapter, flags == EffectCompilerFlags::NoFP16);
+            return 0;
+        }
+        if (paired) Require(bool(dialogue.Output()), "Expected the automatic dialogue pass for paired timing");
+        std::vector<double> ordinary;
+        const auto elapsed = Render(device, resources.GetD3DDC(), graph, samples, dialogue.Output() ? &dialogue : nullptr,
+                                    paired ? &ordinary : nullptr);
+        SavePng(resources, output, outputFile);
+        std::cout << fmt::format(R"({{"adapter_vendor":{},"adapter_device":{},"no_fp16":{},)"
+                                R"("requested_samples":{},"gpu_ms":[)",
+            adapter.VendorId, adapter.DeviceId, flags == EffectCompilerFlags::NoFP16, samples);
+        const auto printTimings = [](const std::vector<double>& timings) {
+            for (size_t index = 0; index < timings.size(); ++index) std::cout << (index ? "," : "") << timings[index];
+            std::cout << ']';
+        };
+        printTimings(elapsed);
+        if (paired) {
+            std::cout << ",\"ordinary_gpu_ms\":[";
+            printTimings(ordinary);
+        }
+        std::cout << "}\n";
+        return 0;
+    } catch (const winrt::hresult_error& error) {
+        std::cerr << winrt::to_string(error.message()) << '\n';
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+    }
+    return 1;
+}

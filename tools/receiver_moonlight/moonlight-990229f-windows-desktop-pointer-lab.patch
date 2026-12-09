@@ -1,0 +1,104 @@
+--- a/app/streaming/input/loopbackmouse.h
++++ b/app/streaming/input/loopbackmouse.h
+@@ -15,6 +15,11 @@
+ inline bool enabled()
+ {
+     return qEnvironmentVariableIntValue("VN_LAB_MOUSE") == 1;
++}
++
++inline bool desktopPointer()
++{
++    return enabled() && qEnvironmentVariableIntValue("VN_LAB_DESKTOP_POINTER") == 1;
+ }
+ 
+ class Replay
+@@ -54,6 +59,12 @@
+             SDL_Event quit = {};
+             quit.type = SDL_QUIT;
+             push(quit);
++            complete();
++            return;
++        }
++        if (desktopPointer()) {
++            // Windows delivered the action through the normal SDL window.
++            // The command file only acknowledges the host driver's step.
+             complete();
+             return;
+         }
+@@ -157,7 +168,8 @@
+     {
+         if (!m_Failed) {
+             const SDL_Point point = startPoint(m_Active);
+-            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "VN_LOOPBACK:input-dispatched:%d:%d:%d",
++            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, desktopPointer() ? "VN_LOOPBACK:os-step:%d:%d:%d" :
++                        "VN_LOOPBACK:input-dispatched:%d:%d:%d",
+                         m_Active, point.x, point.y);
+         }
+         m_Completed = m_Active;
+--- a/app/streaming/input/input.cpp
++++ b/app/streaming/input/input.cpp
+@@ -1,5 +1,6 @@
+ #include <Limelight.h>
+ #include "SDL_compat.h"
++#include "loopbackmouse.h"
+ #include "streaming/session.h"
+ #include "settings/mappingmanager.h"
+ #include "path.h"
+@@ -354,7 +355,8 @@
+ void SdlInputHandler::setCaptureActive(bool active)
+ {
+ #ifdef MOONLIGHT_VN_LOOPBACK_LAB
+-    if (active) {
++    if (active && (!VnLoopbackMouse::desktopPointer() || !m_Window || !m_AbsoluteMouseMode ||
++                   SDL_GetKeyboardFocus() != m_Window || !QFile::exists(QStringLiteral("vn-loopback-os-pointer-ready")))) {
+         return;
+     }
+ #endif
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -1831,6 +1831,8 @@
+ #ifdef MOONLIGHT_VN_LOOPBACK_LAB
+     const bool replayMouse = VnLoopbackMouse::enabled();
+     VnLoopbackMouse::Replay mouseReplay;
++    const bool desktopPointer = VnLoopbackMouse::desktopPointer();
++    bool desktopCaptureReady = false;
+ #endif
+     // If the connection failed, clean up and abort the connection.
+     if (!m_AsyncConnectionSuccess) {
+@@ -2026,6 +2028,12 @@
+     for (;;) {
+ #ifdef MOONLIGHT_VN_LOOPBACK_LAB
+         if (replayMouse) {
++            if (desktopPointer && !desktopCaptureReady && SDL_GetKeyboardFocus() == m_Window &&
++                QFile::exists(QStringLiteral("vn-loopback-os-pointer-ready"))) {
++                m_InputHandler->setCaptureActive(true);
++                desktopCaptureReady = m_InputHandler->isCaptureActive();
++                if (desktopCaptureReady) SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "VN_LOOPBACK:os-pointer-active");
++            }
+             mouseReplay.pump(m_Window);
+         }
+         const int waitMs = replayMouse ? 20 : 1000;
+@@ -2061,6 +2069,23 @@
+ #endif
+             presence.runCallbacks();
+             continue;
++        }
++#endif
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++        if (desktopPointer) {
++            // The private test has no keyboard, touch or controller actions.
++            if ((event.type >= SDL_KEYDOWN && event.type <= SDL_TEXTINPUT) ||
++                (event.type >= SDL_JOYAXISMOTION && event.type <= SDL_MULTIGESTURE)) continue;
++            if (event.type == SDL_MOUSEBUTTONDOWN || event.type == SDL_MOUSEBUTTONUP) {
++                if (event.button.windowID != SDL_GetWindowID(m_Window) || event.button.which == VnLoopbackMouse::DeviceId) continue;
++                if (desktopCaptureReady) SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "VN_LOOPBACK:os-button:%u:%d:%d:%d",
++                    event.button.which, event.button.state, event.button.x, event.button.y);
++            }
++            if (event.type == SDL_MOUSEWHEEL && desktopCaptureReady) {
++                int x, y;
++                SDL_GetMouseState(&x, &y);
++                SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "VN_LOOPBACK:os-wheel:%u:%d:%d:%d", event.wheel.which, event.wheel.y, x, y);
++            }
+         }
+ #endif
+         switch (event.type) {

@@ -1,0 +1,391 @@
+--- a/app/app.pro
++++ b/app/app.pro
+@@ -23,7 +23,7 @@
+ }
+ 
+ TEMPLATE = app
+-HEADERS += loopbacklab.h
++HEADERS += loopbacklab.h streaming/input/loopbackmouse.h
+ 
+ # The following define makes your compiler emit warnings if you use
+ # any feature of Qt which has been marked as deprecated (the exact warnings
+--- /dev/null
++++ b/app/streaming/input/loopbackmouse.h
+@@ -0,0 +1,175 @@
++#pragma once
++
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++#include "SDL_compat.h"
++
++#include <QFile>
++
++namespace VnLoopbackMouse {
++
++inline constexpr Uint32 DeviceId = 0x7FFE564E;
++inline constexpr int WindowWidth = 1280;
++inline constexpr int WindowHeight = 720;
++inline constexpr int FinishStep = 16;
++
++inline bool enabled()
++{
++    return qEnvironmentVariableIntValue("VN_LAB_MOUSE") == 1;
++}
++
++class Replay
++{
++public:
++    void pump(SDL_Window* window)
++    {
++        if (m_Failed || m_Completed == FinishStep) {
++            return;
++        }
++        if (m_Active == 0) {
++            QFile command(QStringLiteral("vn-loopback-input-step"));
++            if (!command.open(QIODevice::ReadOnly) || command.size() > 4) {
++                return;
++            }
++            bool ok = false;
++            const int step = command.readAll().trimmed().toInt(&ok);
++            if (!ok || step != m_Completed + 1) {
++                return;
++            }
++            int width, height;
++            SDL_GetWindowSize(window, &width, &height);
++            if (width != WindowWidth || height != WindowHeight) {
++                SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "VN_LOOPBACK:input-window-mismatch:%dx%d", width, height);
++                m_Failed = true;
++                return;
++            }
++            m_Active = step;
++            m_Start = SDL_GetTicks64();
++            m_Phase = 0;
++        }
++
++        const Uint64 elapsed = SDL_GetTicks64() - m_Start;
++        const auto id = SDL_GetWindowID(window);
++        const SDL_Point point = startPoint(m_Active);
++        if (m_Active == FinishStep) {
++            SDL_Event quit = {};
++            quit.type = SDL_QUIT;
++            push(quit);
++            complete();
++            return;
++        }
++        if (m_Phase == 0) {
++            motion(id, point, 0);
++            m_Phase = 1;
++        }
++        if (m_Phase == 1 && elapsed >= 130) {
++            if (m_Active == 14 || m_Active == 15) {
++                wheel(id, point, m_Active == 14 ? 1 : -1);
++                complete();
++                return;
++            }
++            button(id, point, SDL_PRESSED);
++            m_Phase = 2;
++        }
++        if (m_Active == 13) {
++            const SDL_Point outside = {80, 360};
++            if (m_Phase == 2 && elapsed >= 290) {
++                motion(id, outside, SDL_BUTTON_LMASK);
++                m_Phase = 3;
++            }
++            if (m_Phase == 3 && elapsed >= 480) {
++                button(id, outside, SDL_RELEASED);
++                complete();
++            }
++        }
++        else if (m_Phase == 2 && elapsed >= 220) {
++            button(id, point, SDL_RELEASED);
++            complete();
++        }
++    }
++
++private:
++    static SDL_Point startPoint(int step)
++    {
++        if (step <= 9) {
++            const int index = step - 1;
++            return {160 + 240 * (index % 3 + 1), 180 * (index / 3 + 1)};
++        }
++        if (step == 10) {
++            return {80, 360};
++        }
++        if (step == 11) {
++            return {1200, 360};
++        }
++        if (step == 12) {
++            return {1120, 360};
++        }
++        return {640, 360};
++    }
++
++    void push(SDL_Event& event)
++    {
++        if (SDL_PushEvent(&event) != 1) {
++            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "VN_LOOPBACK:input-queue-failed:%d", m_Active);
++            m_Failed = true;
++        }
++    }
++
++    void motion(Uint32 id, SDL_Point point, Uint32 state)
++    {
++        SDL_Event event = {};
++        event.type = SDL_MOUSEMOTION;
++        event.motion.windowID = id;
++        event.motion.which = DeviceId;
++        event.motion.state = state;
++        event.motion.x = point.x;
++        event.motion.y = point.y;
++        push(event);
++    }
++
++    void button(Uint32 id, SDL_Point point, Uint8 state)
++    {
++        SDL_Event event = {};
++        event.type = state == SDL_PRESSED ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
++        event.button.windowID = id;
++        event.button.which = DeviceId;
++        event.button.button = SDL_BUTTON_LEFT;
++        event.button.state = state;
++        event.button.clicks = 1;
++        event.button.x = point.x;
++        event.button.y = point.y;
++        push(event);
++    }
++
++    void wheel(Uint32 id, SDL_Point point, int direction)
++    {
++        SDL_Event event = {};
++        event.type = SDL_MOUSEWHEEL;
++        event.wheel.windowID = id;
++        event.wheel.which = DeviceId;
++        event.wheel.y = direction;
++        event.wheel.preciseY = float(direction);
++        event.wheel.mouseX = point.x;
++        event.wheel.mouseY = point.y;
++        push(event);
++    }
++
++    void complete()
++    {
++        if (!m_Failed) {
++            const SDL_Point point = startPoint(m_Active);
++            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "VN_LOOPBACK:input-dispatched:%d:%d:%d",
++                        m_Active, point.x, point.y);
++        }
++        m_Completed = m_Active;
++        m_Active = 0;
++    }
++
++    int m_Active = 0;
++    int m_Completed = 0;
++    int m_Phase = 0;
++    Uint64 m_Start = 0;
++    bool m_Failed = false;
++};
++
++}
++#endif
+--- a/app/streaming/input/mouse.cpp
++++ b/app/streaming/input/mouse.cpp
+@@ -1,8 +1,19 @@
+ #include "input.h"
++#include "loopbackmouse.h"
+ 
+ #include <Limelight.h>
+ #include "SDL_compat.h"
+ #include "streaming/streamutils.h"
++
++static bool isLoopbackMouse(Uint32 deviceId)
++{
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    return deviceId == VnLoopbackMouse::DeviceId && VnLoopbackMouse::enabled();
++#else
++    Q_UNUSED(deviceId);
++    return false;
++#endif
++}
+ 
+ void SdlInputHandler::setMouseVideoSizePublication(const MouseVideoSizePublication* publication)
+ {
+@@ -57,13 +68,14 @@
+ void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
+ {
+     int button;
++    const bool synthetic = isLoopbackMouse(event->which);
+     refreshMouseVideoSize();
+ 
+     if (event->which == SDL_TOUCH_MOUSEID) {
+         // Ignore synthetic mouse events
+         return;
+     }
+-    else if (!isCaptureActive()) {
++    else if (!synthetic && !isCaptureActive()) {
+         if (event->button == SDL_BUTTON_LEFT && event->state == SDL_RELEASED &&
+                 isMouseInVideoRegion(event->x, event->y)) {
+             // Capture the mouse again if clicked when unbound.
+@@ -131,7 +143,8 @@
+ 
+ void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
+ {
+-    if (!isCaptureActive()) {
++    const bool synthetic = isLoopbackMouse(event->which);
++    if (!synthetic && !isCaptureActive()) {
+         // Not capturing
+         return;
+     }
+@@ -142,8 +155,9 @@
+ 
+     // Batch all pending mouse motion events to save CPU time
+     Sint32 x = event->x, y = event->y, xrel = event->xrel, yrel = event->yrel;
++    const Uint32 syntheticButtonState = event->state;
+     SDL_Event nextEvent;
+-    while (SDL_PeepEvents(&nextEvent, 1, SDL_GETEVENT, SDL_MOUSEMOTION, SDL_MOUSEMOTION) > 0) {
++    while (!synthetic && SDL_PeepEvents(&nextEvent, 1, SDL_GETEVENT, SDL_MOUSEMOTION, SDL_MOUSEMOTION) > 0) {
+         event = &nextEvent.motion;
+ 
+         // Ignore synthetic mouse events
+@@ -188,10 +202,10 @@
+         // a) it is in the video region now
+         // b) it just left the video region (to ensure the mouse is clamped to the video boundary)
+         // c) a mouse button is still down from before the cursor left the video region (to allow smooth dragging)
+-        Uint32 buttonState = SDL_GetMouseState(nullptr, nullptr);
++        const Uint32 buttonState = synthetic ? syntheticButtonState : SDL_GetMouseState(nullptr, nullptr);
+         if (buttonState == 0) {
+             if (m_PendingMouseButtonsAllUpOnVideoRegionLeave) {
+-                if (m_NeedsManualCaptureOnLeave) {
++                if (!synthetic && m_NeedsManualCaptureOnLeave) {
+                     // Stop capturing the mouse now
+                     SDL_CaptureMouse(SDL_FALSE);
+                 }
+@@ -204,7 +218,9 @@
+ 
+         // Adjust the cursor visibility if applicable
+         if (mouseInVideoRegion ^ m_MouseWasInVideoRegion) {
+-            SDL_ShowCursor((mouseInVideoRegion && m_MouseCursorCapturedVisibilityState == SDL_DISABLE) ? SDL_DISABLE : SDL_ENABLE);
++            if (!synthetic) {
++                SDL_ShowCursor((mouseInVideoRegion && m_MouseCursorCapturedVisibilityState == SDL_DISABLE) ? SDL_DISABLE : SDL_ENABLE);
++            }
+             if (!mouseInVideoRegion && buttonState != 0) {
+                 // If we still have a button pressed on leave, wait for that to come up
+                 // before we stop sending mouse position events.
+@@ -221,7 +237,8 @@
+ 
+ void SdlInputHandler::handleMouseWheelEvent(SDL_MouseWheelEvent* event)
+ {
+-    if (!isCaptureActive()) {
++    const bool synthetic = isLoopbackMouse(event->which);
++    if (!synthetic && !isCaptureActive()) {
+         // Not capturing
+         return;
+     }
+@@ -233,7 +250,16 @@
+     if (m_AbsoluteMouseMode) {
+         refreshMouseVideoSize();
+         int mouseX, mouseY;
+-        SDL_GetMouseState(&mouseX, &mouseY);
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++        if (synthetic) {
++            mouseX = event->mouseX;
++            mouseY = event->mouseY;
++        }
++        else
++#endif
++        {
++            SDL_GetMouseState(&mouseX, &mouseY);
++        }
+         if (!isMouseInVideoRegion(mouseX, mouseY)) {
+             // Ignore scroll events outside the video region
+             return;
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -2,6 +2,7 @@
+ #include "settings/streamingpreferences.h"
+ #include "streaming/streamutils.h"
+ #include "backend/richpresencemanager.h"
++#include "input/loopbackmouse.h"
+ 
+ #include <Limelight.h>
+ #include "SDL_compat.h"
+@@ -1827,6 +1828,10 @@
+ 
+ void Session::exec()
+ {
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    const bool replayMouse = VnLoopbackMouse::enabled();
++    VnLoopbackMouse::Replay mouseReplay;
++#endif
+     // If the connection failed, clean up and abort the connection.
+     if (!m_AsyncConnectionSuccess) {
+         delete m_InputHandler;
+@@ -1844,6 +1849,12 @@
+ 
+     int x, y, width, height;
+     getWindowDimensions(m_StreamConfig.width, m_StreamConfig.height, false, x, y, width, height);
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++    if (replayMouse) {
++        width = VnLoopbackMouse::WindowWidth;
++        height = VnLoopbackMouse::WindowHeight;
++    }
++#endif
+     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Initial window dimensions: %dx%d", width, height);
+ 
+ #ifdef STEAM_LINK
+@@ -2013,6 +2024,14 @@
+     // because we want to suspend all Qt processing until the stream is over.
+     SDL_Event event;
+     for (;;) {
++#ifdef MOONLIGHT_VN_LOOPBACK_LAB
++        if (replayMouse) {
++            mouseReplay.pump(m_Window);
++        }
++        const int waitMs = replayMouse ? 20 : 1000;
++#else
++        constexpr int waitMs = 1000;
++#endif
+ #if SDL_VERSION_ATLEAST(2, 0, 18) && !defined(STEAM_LINK)
+         // SDL 2.0.18 has a proper wait event implementation that uses platform
+         // support to block on events rather than polling on Windows, macOS, X11,
+@@ -2023,7 +2042,7 @@
+         // NB: This behavior was introduced in SDL 2.0.16, but had a few critical
+         // issues that could cause indefinite timeouts, delayed joystick detection,
+         // and other problems.
+-        if (!SDL_WaitEventTimeout(&event, 1000)) {
++        if (!SDL_WaitEventTimeout(&event, waitMs)) {
+             presence.runCallbacks();
+             continue;
+         }
+--- a/app/streaming/video/ffmpeg-renderers/pacer/pacer.cpp
++++ b/app/streaming/video/ffmpeg-renderers/pacer/pacer.cpp
+@@ -1,6 +1,7 @@
+ #include "pacer.h"
+ #include "streaming/streamutils.h"
+ #include "streaming/session.h"
++#include "streaming/input/loopbackmouse.h"
+ 
+ #include <algorithm>
+ #include <utility>
+@@ -451,9 +452,11 @@
+         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "VN_LOOPBACK:pacer-render-return:%d", m_LabRenderCalls);
+     }
+     if (labColor && labColor != m_LastLabColor) {
+-        const char expected[] = "RGBR";
++        const bool replayMouse = VnLoopbackMouse::enabled();
++        const char* expected = replayMouse ? "RGBRGBRGBR" : "RGBR";
++        const int expectedCount = replayMouse ? 10 : 4;
+         m_LastLabColor = labColor;
+-        if (m_LabColorTransitions < 4 && labColor == expected[m_LabColorTransitions]) {
++        if (m_LabColorTransitions < expectedCount && labColor == expected[m_LabColorTransitions]) {
+             ++m_LabColorTransitions;
+             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "VN_LOOPBACK:decoded-and-rendered:%d:%c",
+                         m_LabColorTransitions, labColor);
+@@ -461,7 +464,7 @@
+                         "VN_LOOPBACK:color-samples:%d:%d,%d,%d:%d,%d,%d:%d,%d,%d",
+                         m_LabColorTransitions, labRgb[0][0], labRgb[0][1], labRgb[0][2],
+                         labRgb[1][0], labRgb[1][1], labRgb[1][2], labRgb[2][0], labRgb[2][1], labRgb[2][2]);
+-            if (m_LabColorTransitions == 4) {
++            if (!replayMouse && m_LabColorTransitions == expectedCount) {
+                 SDL_Event quit = {};
+                 quit.type = SDL_QUIT;
+                 SDL_PushEvent(&quit);

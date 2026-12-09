@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{FB0D0E1D-51D8-479B-B2E7-8387594EB7E4}</ProjectGuid>
+    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+    <UseSolutionDir>false</UseSolutionDir>
+    <OutDir>$(MSBuildThisFileDirectory)..\..\artifacts\input-tests\</OutDir>
+    <IntDir>$(MSBuildThisFileDirectory)..\..\work\input-tests\</IntDir>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <PlatformToolset>v145</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <PreprocessorDefinitions>WIN32_LEAN_AND_MEAN;NOMINMAX;MAGPIE_STREAMING_INPUT_STANDALONE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory)..\..\src\Magpie.Core;$(MSBuildThisFileDirectory)..\..\src\VnUpscaler;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <AdditionalDependencies>Advapi32.lib;D3D11.lib;Gdi32.lib;User32.lib;WindowsApp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="main.cpp" />
+    <ClCompile Include="MouseMotionTests.cpp" />
+    <ClCompile Include="AxmolButtonProbe.cpp" />
+    <ClCompile Include="RpgMakerMvButtonProbe.cpp" />
+    <ClCompile Include="ReparentedInputTests.cpp" />
+    <ClCompile Include="UipiProbe.cpp" />
+    <ClCompile Include="UipiVisualCapture.cpp" />
+    <ClCompile Include="..\..\src\Magpie.Core\StreamingInput.cpp" />
+    <ClCompile Include="..\..\src\VnUpscaler\BlackBorders.cpp" />
+    <ClCompile Include="..\..\src\VnUpscaler\OutputDisplays.cpp" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

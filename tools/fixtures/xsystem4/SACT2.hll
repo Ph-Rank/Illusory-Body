@@ -1,0 +1,11 @@
+int Init(imain_system context, int cache);
+int Update(void);
+int SP_SetCGFromFile(int sprite, string name);
+int SP_SetPos(int sprite, int x, int y);
+int SP_SetZ(int sprite, int z);
+int SP_SetShow(int sprite, int visible);
+int Mouse_GetPos(ref int x, ref int y);
+void Mouse_GetWheel(ref int forward, ref int back);
+void Mouse_ClearWheel(void);
+int Key_IsDown(int key);
+int Timer_Get(void);

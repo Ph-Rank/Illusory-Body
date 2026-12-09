@@ -1,0 +1,13 @@
+{
+  "name": "vn-upscaler-tyrano-fixture",
+  "main": "index.html",
+  "chromium-args": "--disable-background-networking --disable-component-update --disable-sync --no-first-run --no-default-browser-check",
+  "window": {
+    "title": "VN Engine Fixture [TyranoScript]",
+    "position": "center",
+    "width": 800,
+    "height": 600,
+    "frame": false,
+    "show": false
+  }
+}
