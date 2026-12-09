@@ -5,6 +5,7 @@
 #include "ChildViewportMonitor.h"
 #include "LocalizationService.h"
 #include "DialoguePicker.h"
+#include "DirectXHelper.h"
 #include "Logger.h"
 #include "PanelLayout.h"
 #include "PlayerIsolation.h"
@@ -119,7 +120,10 @@ struct LaunchOptions {
 	Vn::Profile ApplyTo(Vn::Profile saved) const {
 		if (Has(ProfileField::Effect)) saved.effect = profile.effect;
 		if (Has(ProfileField::Capture)) saved.capture = profile.capture;
-		if (Has(ProfileField::Gpu)) saved.gpu = profile.gpu;
+		if (Has(ProfileField::Gpu)) {
+			saved.gpu = profile.gpu;
+			saved.gpuDevice.reset();
+		}
 		if (Has(ProfileField::Rate)) saved.maxEffectRate = profile.maxEffectRate;
 		if (Has(ProfileField::Input)) {
 			saved.alignedInput = profile.alignedInput;
@@ -450,28 +454,96 @@ std::optional<LaunchOptions> ParseLaunchOptions() {
 	return options;
 }
 
-HRESULT WriteGpuInventory(const std::filesystem::path& path) {
-	winrt::com_ptr<IDXGIFactory1> factory;
-	HRESULT result = CreateDXGIFactory1(IID_PPV_ARGS(factory.put()));
-	if (FAILED(result)) {
-		return result;
+struct GpuAdapter {
+	uint32_t index;
+	DXGI_ADAPTER_DESC1 description;
+
+	Vn::GpuDevice Device() const noexcept { return { index, description.VendorId, description.DeviceId }; }
+	std::string Id() const {
+		return fmt::format("{}:{:x}:{:x}", index, description.VendorId, description.DeviceId);
 	}
-	std::string report = "LUID\tDXGI index\tVendor\tDevice\tType\tName\n";
+};
+
+HRESULT EnumerateGpuAdapters(std::vector<GpuAdapter>& result) {
+	winrt::com_ptr<IDXGIFactory1> factory;
+	HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(factory.put()));
+	if (FAILED(hr)) return hr;
 	for (UINT index = 0; ; ++index) {
 		winrt::com_ptr<IDXGIAdapter1> adapter;
-		result = factory->EnumAdapters1(index, adapter.put());
-		if (result == DXGI_ERROR_NOT_FOUND) {
-			break;
-		}
+		hr = factory->EnumAdapters1(index, adapter.put());
+		if (hr == DXGI_ERROR_NOT_FOUND) return S_OK;
 		DXGI_ADAPTER_DESC1 desc{};
-		if (FAILED(result) || FAILED(result = adapter->GetDesc1(&desc))) {
-			return result;
-		}
+		if (FAILED(hr) || FAILED(hr = adapter->GetDesc1(&desc))) return hr;
+		result.push_back({ index, desc });
+	}
+}
+
+bool IsSoftwareGraphicsAdapter(const DXGI_ADAPTER_DESC1& desc) noexcept {
+	return (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) || DirectXHelper::IsWARP(desc);
+}
+
+std::vector<GpuAdapter> HardwareGpuAdapters() {
+	std::vector<GpuAdapter> result;
+	if (FAILED(EnumerateGpuAdapters(result))) return {};
+	std::erase_if(result, [](const GpuAdapter& adapter) {
+		return IsSoftwareGraphicsAdapter(adapter.description) || !adapter.Device().IsValid();
+	});
+	return result;
+}
+
+size_t SelectedGpuIndex(const Vn::Profile& profile, const std::vector<GpuAdapter>& adapters) {
+	if (const auto& saved = profile.gpuDevice) {
+		const auto exact = std::ranges::find(adapters, *saved, &GpuAdapter::Device);
+		if (exact != adapters.end()) return size_t(exact - adapters.begin()) + 1;
+		const auto sameModel = std::ranges::find_if(adapters, [&](const GpuAdapter& candidate) {
+			return candidate.description.VendorId == saved->vendor && candidate.description.DeviceId == saved->device;
+		});
+		return sameModel == adapters.end() ? 0 : size_t(sameModel - adapters.begin()) + 1;
+	}
+	if (profile.gpu == Vn::Gpu::Automatic || adapters.empty()) return 0;
+
+	// Preserve the visible choice for profiles saved before named adapters.
+	winrt::com_ptr<IDXGIFactory6> factory;
+	if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.put())))) return 0;
+	const auto preference = profile.gpu == Vn::Gpu::MinimumPower
+		? DXGI_GPU_PREFERENCE_MINIMUM_POWER : DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE;
+	for (UINT index = 0; ; ++index) {
+		winrt::com_ptr<IDXGIAdapter1> adapter;
+		if (FAILED(factory->EnumAdapterByGpuPreference(index, preference, IID_PPV_ARGS(adapter.put())))) return 0;
+		DXGI_ADAPTER_DESC1 desc{};
+		if (FAILED(adapter->GetDesc1(&desc))) continue;
+		const auto match = std::ranges::find_if(adapters, [&](const GpuAdapter& candidate) {
+			const auto luid = candidate.description.AdapterLuid;
+			return luid.LowPart == desc.AdapterLuid.LowPart && luid.HighPart == desc.AdapterLuid.HighPart;
+		});
+		if (match != adapters.end()) return size_t(match - adapters.begin()) + 1;
+	}
+}
+
+std::wstring GpuAdapterLabel(const GpuAdapter& adapter, const std::vector<GpuAdapter>& adapters) {
+	const std::wstring_view name = adapter.description.Description;
+	const auto matching = std::ranges::count_if(adapters, [&](const GpuAdapter& other) {
+		return name == other.description.Description;
+	});
+	return matching > 1 ? fmt::format(L"{} ({})", name, adapter.index + 1) : std::wstring(name);
+}
+
+void SetGpuDevice(Vn::Profile& profile, const GpuAdapter* adapter) noexcept {
+	profile.gpu = Vn::Gpu::Automatic;
+	profile.gpuDevice = adapter ? std::optional(adapter->Device()) : std::nullopt;
+}
+
+HRESULT WriteGpuInventory(const std::filesystem::path& path) {
+	std::vector<GpuAdapter> adapters;
+	const HRESULT result = EnumerateGpuAdapters(adapters);
+	if (FAILED(result)) return result;
+	std::string report = "LUID\tDXGI index\tVendor\tDevice\tType\tName\n";
+	for (const auto& [index, desc] : adapters) {
 		std::string label = StrHelper::UTF16ToUTF8(desc.Description);
 		std::replace_if(label.begin(), label.end(), [](char c) { return c == '\t' || c == '\n' || c == '\r'; }, ' ');
 		report += fmt::format("{},{}\t{}\t{:04x}\t{:04x}\t{}\t{}\n", desc.AdapterLuid.LowPart,
 			desc.AdapterLuid.HighPart, index, desc.VendorId, desc.DeviceId,
-			(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ? "software" : "hardware", label);
+			IsSoftwareGraphicsAdapter(desc) ? "software" : "hardware", label);
 	}
 
 	wil::unique_hfile file(CreateFileW(path.c_str(), GENERIC_WRITE | DELETE, FILE_SHARE_READ,
@@ -555,6 +627,7 @@ struct Controls {
 	HWND effect = nullptr;
 	HWND capture = nullptr;
 	HWND gpu = nullptr;
+	std::vector<GpuAdapter> gpuAdapters;
 	HWND effectRate = nullptr;
 	HWND exactPartial = nullptr;
 	std::vector<uint32_t> rates;
@@ -959,7 +1032,14 @@ void LoadControls(Vn::Profile profile) {
 	ApplyPlayDefaults(profile);
 	SendMessageW(controls.effect, CB_SETCURSEL, WPARAM(profile.effect), 0);
 	SendMessageW(controls.capture, CB_SETCURSEL, WPARAM(profile.capture), 0);
-	SendMessageW(controls.gpu, CB_SETCURSEL, WPARAM(profile.gpu), 0);
+	controls.gpuAdapters = HardwareGpuAdapters();
+	SendMessageW(controls.gpu, CB_RESETCONTENT, 0, 0);
+	SendMessageW(controls.gpu, CB_ADDSTRING, 0, LPARAM(UiText(L"Automatic", L"自动", L"自動", L"自動")));
+	for (const auto& adapter : controls.gpuAdapters) {
+		const auto label = GpuAdapterLabel(adapter, controls.gpuAdapters);
+		SendMessageW(controls.gpu, CB_ADDSTRING, 0, LPARAM(label.c_str()));
+	}
+	SendMessageW(controls.gpu, CB_SETCURSEL, SelectedGpuIndex(profile, controls.gpuAdapters), 0);
 	LoadEffectRates(profile.maxEffectRate);
 	SendMessageW(controls.inputMode, CB_SETCURSEL, profile.alignedInput ? 2 : profile.streaming ? 1 : 0, 0);
 	SendMessageW(controls.windowed, BM_SETCHECK, profile.windowed ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -1102,10 +1182,14 @@ ScalingOptions MakeOptions(const Vn::Profile& profile, std::optional<bool> windo
 		options.scRgbMapping = scRgbMapping;
 		options.captureSecondaryWindows = captureSecondaryWindows;
 	}
-	switch (profile.gpu) {
-	case Vn::Gpu::MinimumPower: options.graphicsPreference = GraphicsPreference::MinimumPower; break;
-	case Vn::Gpu::HighPerformance: options.graphicsPreference = GraphicsPreference::HighPerformance; break;
-	default: break;
+	if (const auto& adapter = profile.gpuDevice) {
+		options.graphicsCardId = { int(adapter->index), adapter->vendor, adapter->device };
+	} else {
+		switch (profile.gpu) {
+		case Vn::Gpu::MinimumPower: options.graphicsPreference = GraphicsPreference::MinimumPower; break;
+		case Vn::Gpu::HighPerformance: options.graphicsPreference = GraphicsPreference::HighPerformance; break;
+		default: break;
+		}
 	}
 	options.requiredGraphicsAdapter = requiredGraphicsAdapter;
 	if (profile.maxEffectRate) {
@@ -1228,12 +1312,14 @@ std::optional<Vn::Profile> ReadControls() {
 	const auto gpu = SendMessageW(controls.gpu, CB_GETCURSEL, 0, 0);
 	const auto effectRate = SendMessageW(controls.effectRate, CB_GETCURSEL, 0, 0);
 	if (effect < 0 || effect >= int(Vn::Effect::Count) || capture < 0 || capture >= int(Vn::Capture::Count)
-		|| gpu < 0 || gpu >= int(Vn::Gpu::Count) || effectRate < 0 || size_t(effectRate) >= controls.rates.size()) {
+		|| gpu < 0 || size_t(gpu) > controls.gpuAdapters.size() || effectRate < 0 || size_t(effectRate) >= controls.rates.size()) {
 		return std::nullopt;
 	}
 	profile.effect = Vn::Effect(effect);
 	profile.capture = Vn::Capture(capture);
-	profile.gpu = Vn::Gpu(gpu);
+	if (size_t(gpu) != SelectedGpuIndex(profile, controls.gpuAdapters)) {
+		SetGpuDevice(profile, gpu == 0 ? nullptr : &controls.gpuAdapters[size_t(gpu - 1)]);
+	}
 	profile.maxEffectRate = controls.rates[size_t(effectRate)];
 	profile.indirectRegions = CheckBox(controls.exactPartial);
 	profile.alignedInput = AlignedSelected();
@@ -1273,7 +1359,7 @@ DWORD SourcePid(HWND source) noexcept {
 
 bool PreferFastPlayerAdapter(const Vn::Profile& profile, const ScalingOptions& options) noexcept {
 	if (!options.isolatedCapture || options.playerView == VnPlayerView::None || options.requiredGraphicsAdapter ||
-		options.graphicsPreference != GraphicsPreference::Automatic || profile.effect == Vn::Effect::Lanczos ||
+		profile.gpuDevice || options.graphicsPreference != GraphicsPreference::Automatic || profile.effect == Vn::Effect::Lanczos ||
 		profile.effect == Vn::Effect::PixelArt ||
 		profile.effect == Vn::Effect::CuNNyFast || profile.effect == Vn::Effect::Anime4KSmall ||
 		profile.effect == Vn::Effect::RavuLite) return false;
@@ -2144,10 +2230,6 @@ void MakeControls(HWND panel) {
 
 	AddControl(panel, L"STATIC", UiText(L"Scaling GPU", L"缩放显卡", L"放大用顯示卡", L"拡大用グラフィックスカード"), 0, 18, 338, 135, 24);
 	controls.gpu = AddControl(panel, L"COMBOBOX", nullptr, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 155, 334, 365, 130);
-	for (const auto label : { UiText(L"Automatic", L"自动", L"自動", L"自動"), UiText(L"Prefer low power", L"优先低功耗", L"省電優先", L"省電力を優先"),
-		UiText(L"Prefer high performance", L"优先高性能", L"高效能優先", L"パフォーマンスを優先") }) {
-		SendMessageW(controls.gpu, CB_ADDSTRING, 0, LPARAM(label));
-	}
 
 	AddControl(panel, L"STATIC", UiText(L"Effect update limit", L"效果刷新上限", L"畫質處理更新率上限", L"拡大処理の更新頻度の上限"), 0, 18, 378, 135, 24);
 	controls.effectRate = AddControl(panel, L"COMBOBOX", nullptr, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
@@ -2249,11 +2331,22 @@ void WriteUiState(UiWriter& writer, bool full) {
 	writer.Key("rates"); writer.StartArray();
 	for (auto rate : controls.rates) writer.Uint(rate);
 	writer.EndArray();
+	const auto adapters = HardwareGpuAdapters();
+	writer.Key("gpuAdapters"); writer.StartArray();
+	for (const auto& adapter : adapters) {
+		const auto id = adapter.Id();
+		writer.StartObject();
+		writer.Key("id"); writer.String(id.c_str());
+		writer.Key("name"); WriteUiText(writer, GpuAdapterLabel(adapter, adapters));
+		writer.EndObject();
+	}
+	writer.EndArray();
 	const auto profile = GlobalPlayerProfile();
 	const auto rate = std::ranges::find(controls.rates, profile.maxEffectRate);
 	writer.Key("settings"); writer.StartObject();
 	writer.Key("effect"); writer.Int(int(profile.effect));
 	writer.Key("gpu"); writer.Int(int(profile.gpu));
+	writer.Key("gpuSelection"); writer.Uint(unsigned(SelectedGpuIndex(profile, adapters)));
 	writer.Key("rate"); writer.Int(int(std::distance(controls.rates.begin(), rate)));
 	writer.Key("windowed"); writer.Bool(profile.windowed);
 	writer.Key("partial"); writer.Bool(profile.indirectRegions);
@@ -2265,12 +2358,23 @@ enum class UiEditResult { Invalid, Saved, WriteFailed };
 
 UiEditResult ApplyUiEdit(std::string_view key, const rapidjson::Value& value) {
 	auto profile = GlobalPlayerProfile();
-	if (value.IsUint()) {
+	if (key == "gpuDevice" && value.IsString()) {
+		const std::string_view id(value.GetString(), value.GetStringLength());
+		if (id.empty()) {
+			SetGpuDevice(profile, nullptr);
+		} else {
+			const auto adapters = HardwareGpuAdapters();
+			const auto match = std::ranges::find(adapters, id, &GpuAdapter::Id);
+			if (match == adapters.end()) return UiEditResult::Invalid;
+			SetGpuDevice(profile, &*match);
+		}
+	} else if (value.IsUint()) {
 		const auto index = value.GetUint();
 		if (key == "effect" && index < unsigned(Vn::Effect::Count) && PlayerEffect(Vn::Effect(index)) == Vn::Effect(index)) {
 			profile.effect = Vn::Effect(index);
 		} else if (key == "gpu" && index < unsigned(Vn::Gpu::Count)) {
 			profile.gpu = Vn::Gpu(index);
+			profile.gpuDevice.reset();
 		} else if (key == "rate" && index < controls.rates.size()) {
 			profile.maxEffectRate = controls.rates[index];
 		} else {

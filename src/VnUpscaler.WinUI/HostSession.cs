@@ -18,10 +18,12 @@ internal sealed record HostRuntime(ulong Revision = 0, string Status = "", strin
     bool WindowedShortcut = false, bool FullscreenShortcut = false, bool ComparisonShortcut = false,
     int WindowedShortcutKey = 0x79, int FullscreenShortcutKey = 0x78);
 
+internal sealed record HostGpuAdapter(string Id = "", string Name = "");
+
 internal sealed record HostSettings
 {
     public int Effect { get; init; }
-    public int Gpu { get; init; }
+    public int GpuSelection { get; init; }
     public int Rate { get; init; }
     public bool Windowed { get; init; }
     public bool Partial { get; init; }
@@ -35,6 +37,7 @@ internal sealed record HostReply
     public HostRuntime Runtime { get; init; } = new();
     public ulong Selected { get; init; }
     public HostWindow[] Windows { get; init; } = [];
+    public HostGpuAdapter[] GpuAdapters { get; init; } = [];
     public int[] Rates { get; init; } = [];
     public HostSettings Settings { get; init; } = new();
 }

@@ -363,6 +363,9 @@
     <CopyFileToFolders Include="VisualNovel\PixelCoverage.hlsl">
       <FileType>Document</FileType>
     </CopyFileToFolders>
+    <CopyFileToFolders Include="VisualNovel\VnOutputFit.hlsl">
+      <FileType>Document</FileType>
+    </CopyFileToFolders>
     <CopyFileToFolders Include="Nearest.hlsl">
       <FileType>Document</FileType>
     </CopyFileToFolders>

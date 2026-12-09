@@ -355,6 +355,7 @@
     <CopyFileToFolders Include="Nearest.hlsl" />
     <CopyFileToFolders Include="VisualNovel\CuNNy-4x16-NVL-Dialogue.hlsl" />
     <CopyFileToFolders Include="VisualNovel\PixelCoverage.hlsl" />
+    <CopyFileToFolders Include="VisualNovel\VnOutputFit.hlsl" />
     <CopyFileToFolders Include="Bilinear.hlsl" />
     <CopyFileToFolders Include="Anime4K\Anime4K_Upscale_GAN_x3_L.hlsl">
       <Filter>Anime4K</Filter>

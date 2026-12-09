@@ -39,7 +39,7 @@ VN Upscaler 是面向视觉小说的 Windows 放大原型。它沿用 Magpie v0.
 - 程序可在整数倍放大时自动保留点阵字的方形笔画。普通抗锯齿字和非整数倍放大沿用所选算法。按原尺寸增强时，只在同一行反复出现相近墨色的笔画上优先保留原像素。[对白处理的画质对照](DIALOGUE-BENEFIT.md)
 - 除默认模型，还提供 CuNNy Fast、FSRCNNX LineArt、Anime4K CNN Small 与 Lanczos。在同一目标尺寸下用 F8 对比。《兼容记录》和合成场景的对照数据分别记录。[CuNNy](https://github.com/funnyplanter/CuNNy) · [FSRCNNX](https://github.com/igv/FSRCNN-TensorFlow) · [Anime4K](https://github.com/bloc97/Anime4K)
 - ArtCNN C4F16 是偏向立绘的折中预设，RAVU Lite-AR R3 可用于减少 GPU 开销。集显上的离屏对照显示 ArtCNN 的立绘得分接近 CuNNy，文字略低，RAVU 更快但损失更多细节。默认仍采用 CuNNy。[画质和耗时对照](../tools/upscale_research/README.md)
-- 混合显卡机型可在作品配置中选择优先低功耗或优先高性能。效果刷新上限控制缩放处理节奏。录制和串流软件各自设置编码帧率。
+- 在「设置 → 性能」中可按名称选择放大用的显卡，也可以使用「自动」。下次开始放大时应用所选显卡。效果刷新上限控制图像处理节奏。录制和串流软件各自设置编码帧率。
 - 默认按比例调大游戏窗口，观察实际画布有没有跟着变大。如果游戏只放大外窗，原尺寸画布留在左上角或中央，程序连续两次确认边界后会恢复原窗，继续增强。固定大小的窗口也采用原位增强。停止或关闭时会还原程序调整过的窗口，玩家手动移动过的位置会保留。
 
 ## 用于串流

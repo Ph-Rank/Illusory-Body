@@ -112,6 +112,14 @@ Profile ReadProfile(const rapidjson::Value& object) {
 	profile.effect = ReadEnum(object, "effect", profile.effect);
 	profile.capture = ReadEnum(object, "capture", profile.capture);
 	profile.gpu = ReadEnum(object, "gpu", profile.gpu);
+	const auto adapter = object.FindMember("gpuDevice");
+	if (adapter != object.MemberEnd() && adapter->value.IsArray() && adapter->value.Size() == 3) {
+		const auto values = adapter->value.GetArray();
+		if (values[0].IsUint() && values[1].IsUint() && values[2].IsUint()) {
+			const GpuDevice device{ values[0].GetUint(), values[1].GetUint(), values[2].GetUint() };
+			if (device.IsValid()) profile.gpuDevice = device;
+		}
+	}
 	const auto maxRate = object.FindMember("maxEffectRate");
 	if (maxRate != object.MemberEnd() && maxRate->value.IsUint() && maxRate->value.GetUint() <= 1000) {
 		profile.maxEffectRate = maxRate->value.GetUint();
@@ -181,6 +189,14 @@ void WriteProfile(Writer& writer, const std::wstring& exe, const Profile& profil
 	writer.Uint(unsigned(profile.capture));
 	writer.Key("gpu");
 	writer.Uint(unsigned(profile.gpu));
+	if (const auto& adapter = profile.gpuDevice; adapter && adapter->IsValid()) {
+		writer.Key("gpuDevice");
+		writer.StartArray();
+		writer.Uint(adapter->index);
+		writer.Uint(adapter->vendor);
+		writer.Uint(adapter->device);
+		writer.EndArray();
+	}
 	writer.Key("maxEffectRate");
 	writer.Uint(profile.maxEffectRate);
 	writer.Key("streaming");

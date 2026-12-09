@@ -48,6 +48,7 @@ enum class TakeScreenshotResult {
 // Cache the two filters that can fit the last effect to the viewport.
 static EffectDesc bicubicDesc;
 static EffectDesc lanczosFitDesc;
+static EffectDesc vnOutputFitDesc;
 static constexpr DWORD SharedTextureWaitMilliseconds = 1500;
 static constexpr DWORD RenderFenceWaitMilliseconds = 5000;
 
@@ -1097,10 +1098,17 @@ bool Renderer::_FitOutput(ID3D11Texture2D** inOutTexture) noexcept {
 	}
 
 	const auto scalingType = options.IsWindowedMode() ? ScalingType::Fill : ScalingType::Fit;
-	// Resample an enhanced 2x result at fractional magnification. Leave exact
-	// model output, presentation above 2x and the ordinary path as before.
-	if (!_enhancedEffects.empty() && source.cx > target.cx && source.cy > target.cy &&
-		int64_t(target.cx) * 2 > source.cx && int64_t(target.cy) * 2 > source.cy) {
+	const bool reducedToFractional =
+		source.cx > target.cx && source.cy > target.cy &&
+		int64_t(target.cx) * 2 > source.cx && int64_t(target.cy) * 2 > source.cy;
+	const bool beyondModelSize = source.cx < target.cx && source.cy < target.cy;
+	if (!_enhancedEffects.empty() && (reducedToFractional || beyondModelSize)) {
+		const EffectOption fit{ .name = "VisualNovel\\VnOutputFit", .scalingType = scalingType };
+		if (_ApplyOutputFit(vnOutputFitDesc, fit, inOutTexture)) return true;
+		Logger::Get().Warn("VN output fitting unavailable; using the standard filter");
+	}
+
+	if (!_enhancedEffects.empty() && reducedToFractional) {
 		const EffectOption fit{ .name = "Lanczos", .scalingType = scalingType };
 		if (_ApplyOutputFit(lanczosFitDesc, fit, inOutTexture)) return true;
 		Logger::Get().Warn("Lanczos output fitting unavailable; using Bicubic");

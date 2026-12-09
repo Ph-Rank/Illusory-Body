@@ -53,11 +53,13 @@ void ExpectStoredCount(const std::filesystem::path& path, unsigned defaults, uns
 }
 
 void TestMigration(const std::filesystem::path& path) {
-	Write(path, R"({"version":1,"games":[{"executable":"E:\\Original Fixture\\nw.exe","effect":3,"maxEffectRate":28,
+	Write(path, R"({"version":1,"games":[{"executable":"E:\\Original Fixture\\nw.exe","effect":3,"gpu":2,"maxEffectRate":28,
 		"captureBounds":[0.1,0.2,0.9,0.8],"childViewport":{"version":1,"path":[{"class":"FixtureRender","controlId":7}]}}]})");
 	Vn::Profiles profiles(path);
 	Require(profiles.Load(), "load an existing v1 executable default");
 	const auto fallback = profiles.Find(runtimeAlias);
+	Require(fallback.gpu == Vn::Gpu::HighPerformance && !fallback.gpuDevice,
+		"legacy GPU preferences load before a named device is selected");
 	Vn::Profile artwork;
 	artwork.effect = Vn::Effect::Anime4KDenoise;
 	Require(profiles.Find(L"new game", tyrano, artwork).effect == Vn::Effect::Anime4KDenoise &&
@@ -71,6 +73,8 @@ void TestMigration(const std::filesystem::path& path) {
 
 	Vn::Profile first = fallback;
 	first.maxEffectRate = 40;
+	first.gpu = Vn::Gpu::Automatic;
+	first.gpuDevice = Vn::GpuDevice{ 1, 0x10de, 0x2d18 };
 	first.childViewport->path.front().controlId = 498;
 	Require(profiles.Save(runtimeAlias, first, tyrano), "save a first title for the same executable");
 	Vn::Profile second = fallback;
@@ -92,6 +96,9 @@ void TestMigration(const std::filesystem::path& path) {
 
 	Vn::Profiles reloaded(path);
 	Require(reloaded.Load(), "reopen scoped v1 profile data");
+	Require(reloaded.Find(runtime, tyrano).gpuDevice == first.gpuDevice &&
+		reloaded.Find(runtime, mv).gpu == Vn::Gpu::HighPerformance && !reloaded.Find(runtime, mv).gpuDevice,
+		"the named GPU round trips without overwriting the inherited GPU preference");
 	const auto scopedTyrano = reloaded.Find(runtime, tyrano).childViewport;
 	const auto scopedMv = reloaded.Find(runtimeAlias, padded).childViewport;
 	Require(scopedTyrano && scopedTyrano->path.front().controlId == 498 &&

@@ -25,7 +25,8 @@ int wmain(int argc, wchar_t** argv) {
 			"Anime4K\\Anime4K_Upscale_Denoise_UL",
 			"Anime4K\\Anime4K_Upscale_S",
 			"Bicubic",
-			"Lanczos"
+			"Lanczos",
+			"VisualNovel\\VnOutputFit"
 		}) {
 			for (const auto flags : { EffectCompilerFlags::None, EffectCompilerFlags::NoFP16 }) {
 				EffectDesc effect{ .name = name };

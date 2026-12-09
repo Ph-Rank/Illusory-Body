@@ -243,7 +243,10 @@ public sealed partial class MainWindow
         var partial = Toggle("partial.title", "partial.toggle", "partial", () => _snapshot.Settings.Partial, () => _snapshot.Settings.CanPartial);
         page.Children.Add(Group(
             SettingRow("\uE950", "gpu.title", () => T("gpu.description"),
-                Choice("gpu.title", "gpu.select", "gpu", () => Choices("gpu", 3), () => _snapshot.Settings.Gpu)),
+                Choice("gpu.title", "gpu.select", "gpuDevice",
+                    () => [T("gpu.0"), .. _snapshot.GpuAdapters.Select(adapter => adapter.Name)],
+                    () => _snapshot.Settings.GpuSelection,
+                    index => index == 0 ? "" : _snapshot.GpuAdapters[index - 1].Id)),
             SettingRow("\uEC4A", "rate.title", () => T("rate.description"),
                 Choice("rate.title", "rate.select", "rate",
                     () => _snapshot.Rates.Select(value => value == 0 ? T("rate.unlimited") : $"{value} FPS").ToArray(),

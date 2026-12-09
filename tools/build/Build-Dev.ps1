@@ -96,6 +96,7 @@ try {
         'RAVU\ravu_lite_lut3_f16.dds',
         'VisualNovel\CuNNy-4x16-NVL-Dialogue.hlsl',
         'VisualNovel\PixelCoverage.hlsl',
+        'VisualNovel\VnOutputFit.hlsl',
         'VisualNovel\ArtCNN_C4F16.hlsl'
     )
     foreach ($relative in $effects) {

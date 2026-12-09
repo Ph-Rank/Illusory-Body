@@ -19,6 +19,17 @@ enum class Effect {
 enum class Capture { Graphics, Gdi, Dwm, Automatic, Count };
 enum class Gpu { Automatic, MinimumPower, HighPerformance, Count };
 
+struct GpuDevice {
+	uint32_t index = 0;
+	uint32_t vendor = 0;
+	uint32_t device = 0;
+
+	bool IsValid() const noexcept {
+		return index <= 0x7fffffffu && vendor > 0 && vendor <= 0xffffu && device > 0 && device <= 0xffffu;
+	}
+	bool operator==(const GpuDevice&) const = default;
+};
+
 struct Dialogue {
 	std::array<float, 4> bounds = { 0.04f, 0.72f, 0.96f, 0.96f };
 	float feather = 8.0f;
@@ -29,6 +40,7 @@ struct Profile {
 	Effect effect = Effect::CuNNy;
 	Capture capture = Capture::Automatic;
 	Gpu gpu = Gpu::Automatic;
+	std::optional<GpuDevice> gpuDevice;
 	uint32_t maxEffectRate = 0;
 	bool streaming = false;
 	bool alignedInput = false;
