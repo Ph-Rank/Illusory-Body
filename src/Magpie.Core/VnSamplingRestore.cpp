@@ -18,6 +18,11 @@ struct Sample {
 	float fraction;
 };
 
+struct GridFit {
+	float confidence;
+	bool matchesStrongEdges;
+};
+
 // For a bilinear resample B, B^T B is tridiagonal. Factor it once for
 // each possible resolution, then solve each sampled row or column.
 class BilinearGrid {
@@ -47,8 +52,9 @@ public:
 		for (size_t i = row.size() - 1; i > 0; --i) row[i - 1] = (row[i - 1] - _upper[i - 1] * row[i]) / _diagonal[i - 1];
 	}
 
-	float FitQuality(std::span<const float> lines) const {
-		unsigned edges = 0, predicted = 0;
+	GridFit FitQuality(std::span<const float> lines) const {
+		unsigned edges = 0, predicted = 0, strongEdges = 0;
+		float strongErrorSquared = 0;
 		std::vector<float> solution(_diagonal.size());
 		const size_t length = _samples.size();
 		for (size_t start = 0; start < lines.size(); start += length) {
@@ -65,11 +71,19 @@ public:
 				if (edge <= 5.0f) continue;
 				const auto [left, right, fraction] = _samples[i];
 				const float value = std::lerp(solution[left], solution[right], fraction);
+				const float error = value - line[i];
 				++edges;
-				predicted += std::abs(value - line[i]) < 1.25f;
+				predicted += std::abs(error) < 1.25f;
+				if (edge > 12.0f) {
+					++strongEdges;
+					strongErrorSquared += error * error;
+				}
 			}
 		}
-		return edges >= 200 ? float(predicted) / float(edges) : 0;
+		// Smooth regions also fit bicubic captures. The strongest edges must
+		// agree within the rounding error of a bilinear 8-bit capture.
+		const bool matchesStrongEdges = strongEdges >= 100 && strongErrorSquared <= float(strongEdges) * (0.2f * 0.2f);
+		return { edges >= 200 ? float(predicted) / float(edges) : 0, matchesStrongEdges };
 	}
 
 	template<class Row>
@@ -125,25 +139,27 @@ SIZE EstimateGrid(UINT width, UINT height, std::span<const float> rows, std::spa
 	constexpr std::array ratios{std::pair{2u, 1u}, std::pair{5u, 3u}, std::pair{3u, 2u},
 		std::pair{4u, 3u}, std::pair{5u, 4u}, std::pair{6u, 5u}};
 	float best = 0, second = 0;
+	bool matchesStrongEdges = false;
 	SIZE size{};
 	for (const auto [numerator, denominator] : ratios) {
 		const UINT originalHeight = (height * denominator + numerator / 2) / numerator;
-		const float confidenceY = BilinearGrid(originalHeight, height).FitQuality(columns);
-		if (confidenceY < 0.80f) continue;
+		const GridFit fitY = BilinearGrid(originalHeight, height).FitQuality(columns);
+		if (fitY.confidence < 0.80f) continue;
 		const UINT widthFloor = width * denominator / numerator;
 		for (UINT originalWidth = widthFloor; originalWidth <= widthFloor + 1; ++originalWidth) {
-			const float confidenceX = BilinearGrid(originalWidth, width).FitQuality(rows);
-			const float quality = std::min(confidenceX, confidenceY);
+			const GridFit fitX = BilinearGrid(originalWidth, width).FitQuality(rows);
+			const float quality = std::min(fitX.confidence, fitY.confidence);
 			if (quality > best) {
 				second = best;
 				best = quality;
+				matchesStrongEdges = fitX.matchesStrongEdges && fitY.matchesStrongEdges;
 				size = {LONG(originalWidth), LONG(originalHeight)};
 			} else if (quality > second) {
 				second = quality;
 			}
 		}
 	}
-	if (best < .89f || best - second < .055f) return {};
+	if (best < .89f || best - second < .055f || !matchesStrongEdges) return {};
 	return size;
 }
 
