@@ -495,11 +495,11 @@ private:
 		}
 		bool inserted = false;
 		if (valid) {
-			auto pointer = job.request && job.request->nativePress && job.request->unroutedHardwareSequence ?
+			auto pointer = job.request && job.request->unroutedHardwareSequence ?
 				PointerPacket(job.request->position) : std::nullopt;
 			if (pointer) {
 				// Games may use the last mouse move as their click location.
-				// Put the exact source pixel ahead of the press in the native queue.
+				// Put the exact source pixel ahead of each edge in the native queue.
 				pointer->mi.dwExtraInfo = job.packet.mi.dwExtraInfo;
 				INPUT packets[] = {*pointer, job.packet};
 				inserted = SendInput(ARRAYSIZE(packets), packets, sizeof(INPUT)) == ARRAYSIZE(packets);
@@ -1366,8 +1366,12 @@ struct Broker {
 		}
 		if (pendingRelease && mouse.dwExtraInfo == pendingRelease->tag) {
 			const auto* button = TrackedButton(pendingRelease->activity);
-			return button && GetAsyncKeyState(button->virtualKey) < 0 &&
-				AcceptScopedButton(pendingRelease->request, pendingRelease->activity, pendingRelease->passedHook, message, mouse);
+			if (!button || GetAsyncKeyState(button->virtualKey) >= 0) return false;
+			const auto& request = pendingRelease->request;
+			if (message == WM_MOUSEMOVE)
+				return request.unroutedHardwareSequence && !pendingRelease->passedHook &&
+					ScopedButtonTargetCurrent(request, pendingRelease->activity, mouse.pt);
+			return AcceptScopedButton(request, pendingRelease->activity, pendingRelease->passedHook, message, mouse);
 		}
 		if (cleanupRelease && mouse.dwExtraInfo == cleanupRelease->tag &&
 			state.buttonToRelease == cleanupRelease->activity &&
