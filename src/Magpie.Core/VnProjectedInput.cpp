@@ -1208,8 +1208,8 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 						!SamePoint(actual, lastVisual) && hardware == relay->HardwareSequence()) {
 						const POINT delta{ actual.x - lastNative.x, actual.y - lastNative.y };
 						const POINT displayDelta{ actual.x - lastVisual.x, actual.y - lastVisual.y };
-						const auto size = [](POINT p) { return std::max(std::abs(int64_t(p.x)), std::abs(int64_t(p.y))); };
-						if (size(delta) <= 32 && size(delta) < size(displayDelta) && MatchesRelativeMotion(delta, mouse))
+						const auto maximumDisplacement = [](POINT p) { return std::max(std::abs(int64_t(p.x)), std::abs(int64_t(p.y))); };
+						if (maximumDisplacement(delta) <= 32 && maximumDisplacement(delta) < maximumDisplacement(displayDelta) && MatchesRelativeMotion(delta, mouse))
 							unroutedLocalMotion = UnroutedLocalMotion{lastNative, actual, hardware};
 					}
 				}
