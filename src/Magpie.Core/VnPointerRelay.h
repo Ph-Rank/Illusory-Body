@@ -44,6 +44,7 @@ public:
 		HWND cursorSampleWindow{};
 		HWND localPositionGuard{};
 		DWORD physicalSequence = 0;
+		bool restoreDisplayedCursor = false;
 	};
 
 	struct ParkedPosition {
@@ -90,6 +91,7 @@ public:
 	DWORD HardwareSequence() const noexcept;
 	ULONGLONG LastHardwareTime() const noexcept;
 	bool LocalGameCursorMasked() const noexcept;
+	void HoldLocalCursorMask(ULONGLONG deadline) noexcept;
 	DWORD Layout() const noexcept;
 	bool Ready() const noexcept;
 	DWORD PhysicalSequence() const noexcept;

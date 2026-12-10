@@ -14,7 +14,7 @@
 
 namespace Magpie {
 namespace {
-constexpr uint32_t Protocol = 0x56524C5E;
+constexpr uint32_t Protocol = 0x56524C5F;
 constexpr size_t Capacity = 64;
 constexpr size_t ButtonReserve = 4;
 constexpr size_t EchoCapacity = 16;
@@ -112,6 +112,7 @@ struct Shared {
 	std::atomic<DWORD> hardwareSequence = 0, unroutedHardwareSequence = 0, returnSent = 0, returnSeen = 0;
 	std::atomic<ULONGLONG> lastHardwareTime = 0;
 	std::atomic<bool> localGameCursorMasked = false;
+	std::atomic<ULONGLONG> localCursorMaskHold = 0;
 	std::atomic<uint64_t> latestCursorPlacement = 0, previousCursorPlacement = 0;
 	std::atomic<ULONGLONG> cursorPlacementTime = 0;
 	std::atomic<DWORD> cursorPlacementLayout = 0;
@@ -701,7 +702,8 @@ struct Broker {
 				(!localTransition && view && known && !InPicture(cursor.ptScreenPos, *view));
 			const bool suppressed = !localTransition && now >= localCursorMaskUntil && known &&
 				(cursor.flags & CURSOR_SUPPRESSED) && !held && !state.buttonToRelease;
-			if (outside || (view && !view->active) || suppressed) {
+			const bool returningToPicture = now < state.localCursorMaskHold && GetForegroundWindow() == state.game;
+			if (!returningToPicture && (outside || (view && !view->active) || suppressed)) {
 				CloseDesktopCursor();
 				if (outside) {
 					desktopCursorRefreshFromLocalSample = true;
@@ -1212,6 +1214,25 @@ struct Broker {
 		using Result = VnPointerRelay::DeliveryResult;
 		const auto view = ReadView();
 		const auto now = GetTickCount64();
+		if (request.restoreDisplayedCursor) {
+			// The input opening may have closed already. Accept only the local
+			// cursor's previous native pixel and the visible projection target.
+			const HWND hit = WindowFromPoint(request.target);
+			RECT picture{};
+			if (state.stop || now > request.deadline || lastRemote || remoteDesktopCursorHidden ||
+				GetForegroundWindow() != state.game ||
+				!IsWindowVisible(state.picture) || !GetWindowRect(state.picture, &picture) ||
+				!PtInRect(&picture, request.target) || !hit || (hit != state.picture && hit != request.localPositionGuard) ||
+				request.physicalSequence != state.physical || request.hardwareSequence != state.hardwareSequence ||
+				!AtPoint(request.observed)) return Result::Outside;
+			localPlacement = recentLocalPlacement = request.target;
+			localPlacementTime = now;
+			const auto clear = wil::scope_exit([this] { localPlacement.reset(); });
+			if (!SetPhysicalCursorPos(request.target.x, request.target.y) || !AtPoint(request.target))
+				return Result::Rejected;
+			if (localCursorMaskUntil) CloseDesktopCursor();
+			return Result::Delivered;
+		}
 		if (!view || !view->active || view->layout != request.layout || state.stop ||
 			now - view->time > Lease || now > request.deadline ||
 			GetForegroundWindow() != state.game || !AtPoint(request.observed)) return Result::Outside;
@@ -2242,6 +2263,10 @@ VnPointerRelay::DeliveryResult VnPointerRelay::CheckPointerReturn() const noexce
 DWORD VnPointerRelay::HardwareSequence() const noexcept { return _state->shared->hardwareSequence; }
 ULONGLONG VnPointerRelay::LastHardwareTime() const noexcept { return _state->shared->lastHardwareTime; }
 bool VnPointerRelay::LocalGameCursorMasked() const noexcept { return _state->shared->localGameCursorMasked; }
+void VnPointerRelay::HoldLocalCursorMask(ULONGLONG deadline) noexcept {
+	_state->shared->localCursorMaskHold.store(deadline, std::memory_order_release);
+	SetEvent(_state->hoverEvent.get());
+}
 DWORD VnPointerRelay::Layout() const noexcept { return _state->shared->layout; }
 bool VnPointerRelay::Ready() const noexcept { return _state->shared->ready; }
 DWORD VnPointerRelay::PhysicalSequence() const noexcept { return _state->shared->physical; }

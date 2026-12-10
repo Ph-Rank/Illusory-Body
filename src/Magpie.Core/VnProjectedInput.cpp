@@ -251,6 +251,11 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	wil::unique_any<HCURSOR, decltype(&DestroyCursor), DestroyCursor> transparentCursor;
 	bool cursorKnown = false;
 	VnPointerImage displayedPointer;
+	struct LocalCursorRecovery {
+		VnPointerRelay::PointerReturn request;
+		bool submitted = false;
+	};
+	std::optional<LocalCursorRecovery> localCursorRecovery;
 	bool touchAvailable = false, touchInRange = false, parkedTouch = false;
 	bool rawMouse = false;
 	std::optional<POINT> relativeAt;
@@ -547,6 +552,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		if (hasDisplayPointer) displayedPointer.Move(lastVisual);
 	}
 	void HideDisplayPointer() noexcept {
+		if (std::exchange(localCursorRecovery, std::nullopt) && relay) relay->HoldLocalCursorMask(0);
 		pendingLocalCursor.reset();
 		localCursorAnchor.reset();
 		displayedPointer.Hide();
@@ -1396,6 +1402,51 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		Schedule(16);
 		return true;
 	}
+	void PrepareLocalCursorRecovery() noexcept {
+		if (localCursorRecovery || !relayLocalMouse || detached || !relay || !relay->Ready() ||
+			GetForegroundWindow() != source || !IsWindowVisible(window)) return;
+		const auto& renderer = ScalingWindow::Get().Renderer();
+		const auto displayed = displayedPointer.Position();
+		if (!displayed) return;
+		const auto mapped = StreamingGeometry::MapPoint(*displayed, renderer.DestRect(), renderer.SrcRect());
+		if (!mapped || SamePoint(*displayed, *mapped)) return;
+
+		const DWORD hardware = relay->HardwareSequence();
+		POINT actual{};
+		if (!GetPhysicalCursorPos(&actual) || !SamePoint(actual, *mapped) ||
+			hardware != relay->HardwareSequence()) return;
+
+		// The game pixel is still under the system cursor. Retiring the
+		// projection must show the cursor at the displayed point instead.
+		const auto deadline = GetTickCount64() + 65;
+		localCursorRecovery = LocalCursorRecovery{
+			{.target=*displayed, .observed=actual, .hardwareSequence=hardware, .layout=relay->Layout(),
+				.deadline=deadline, .localPositionGuard=guard.get(), .physicalSequence=relay->PhysicalSequence(),
+				.restoreDisplayedCursor=true}};
+		relay->HoldLocalCursorMask(deadline);
+	}
+	bool AdvanceLocalCursorRecovery() noexcept {
+		if (!localCursorRecovery) return false;
+		auto& recovery = *localCursorRecovery;
+		const auto& request = recovery.request;
+		POINT actual{};
+		const bool current = !detached && IsWindowVisible(window) && GetForegroundWindow() == source &&
+			GetPhysicalCursorPos(&actual);
+		if (current && GetTickCount64() < request.deadline && relay->HardwareSequence() == request.hardwareSequence) {
+			const bool pendingAtDisplay = SamePoint(actual, request.target) && recovery.submitted &&
+				relay->CheckPointerReturn() == VnPointerRelay::DeliveryResult::Pending;
+			if (pendingAtDisplay || SamePoint(actual, request.observed)) {
+				if (!recovery.submitted && !MouseButtonHeld())
+					recovery.submitted = relay->QueuePointerReturn(request);
+				Schedule(2);
+				return true;
+			}
+		}
+		if (current && SamePoint(actual, request.target) && WindowFromPoint(actual) == window)
+			SetCursor(pictureCursor ? pictureCursor.get() : LoadCursorW(nullptr, IDC_ARROW));
+		HideDisplayPointer();
+		return false;
+	}
 	bool CloseGuard(bool keepPointer = false) noexcept {
 		const auto before = cancellation;
 		// Hiding the target of a physical pointer-down cancels Windows capture.
@@ -1413,7 +1464,8 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		cursorHandoffStarted = 0;
 		relativeAt.reset();
 		absoluteAt.reset();
-		if (!keepPointer) displayedPointer.Hide();
+		if (!keepPointer) PrepareLocalCursorRecovery();
+		if (!keepPointer && !localCursorRecovery) displayedPointer.Hide();
 		if (pictureInputFlags) SetPicturePassThrough(false);
 		gamePointerLocked = false;
 		opened = false;
@@ -1597,12 +1649,14 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		hasDisplayPointer = false;
 		previousMouseSample.reset();
 		outsideWindow = nullptr;
+		if (localCursorRecovery) { Schedule(2); return; }
 		CheckDisplayPointer();
 		if (hover && pending.empty() && !tracking) SetTimer(window,HoverTimerId,1,nullptr);
 	}
 	void Cancel(bool preserveCursor = false) noexcept {
 		if (canceling) return;
 		canceling = true;
+		PrepareLocalCursorRecovery();
 		if (relay) relay->Publish({}, {}, {}, nullptr, nullptr, nullptr, false, std::nullopt);
 		relayedInput.clear();
 		relayDelivery.reset();
@@ -1622,7 +1676,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		KillTimer(window,HoverTimerId);
 		try {
 			POINT display{};
-			if (!preserveCursor && returning && (touchInRange || hasDisplayPointer) && !nativeButton && !tracking &&
+			if (!localCursorRecovery && !preserveCursor && returning && (touchInRange || hasDisplayPointer) && !nativeButton && !tracking &&
 				Current() && GetCursorPos(&display)) {
 				const HWND surface = WindowFromPoint(display);
 				if (!SamePoint(display,lastNative) && (surface==window || surface==guard.get())) {
@@ -1640,7 +1694,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 					}
 				}
 			}
-			if (!preserveCursor && !returning && touchInRange && Current() && GetCursorPos(&display) &&
+			if (!localCursorRecovery && !preserveCursor && !returning && touchInRange && Current() && GetCursorPos(&display) &&
 				WindowFromPoint(display)==window) ReturnPointer(display);
 			if (nativeButton && !releasingNativeButton && (!heldByRelay || (relay && relay->RelayedButtonIsDown()))) {
 				POINT here{};
@@ -1694,6 +1748,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		pending.clear();
 		next = 0;
 		CloseGuard();
+		if (localCursorRecovery) Schedule(2);
 	}
 	bool Handle(HWND receiver, UINT msg, WPARAM wp, LPARAM lp) noexcept {
 		if (canceling || detached || gamePointerLocked) return false;
@@ -1997,7 +2052,8 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		return true;
 	}
 	bool RelayAllowed() const noexcept {
-		return touchAvailable && !moonlightReceiver && !gamePointerLocked && !canceling && !detached && Current();
+		return touchAvailable && !moonlightReceiver && !gamePointerLocked && !canceling && !detached &&
+			!localCursorRecovery && Current();
 	}
 
 	void PublishRelay() noexcept {
@@ -2688,6 +2744,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		advancing=true;
 		const auto finished=wil::scope_exit([this]{advancing=false;});
 		StopTimer();
+		if (AdvanceLocalCursorRecovery()) return;
 		if (!Current()) { Cancel(); return; }
 		if (relay) {
 			PublishRelay();
@@ -3396,7 +3453,7 @@ void VnProjectedInput::UpdateRelay() noexcept {
 void VnProjectedInput::ReadRelay() noexcept {
 	if (const auto active = _session) {
 		active->PublishRelay();
-		if (active->CollectRelay()) Tick();
+		if (active->localCursorRecovery || active->CollectRelay()) Tick();
 	}
 }
 void VnProjectedInput::WindowTimer() noexcept {

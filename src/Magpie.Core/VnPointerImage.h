@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
+#include <optional>
 #include <utility>
 #include <windows.h>
 
@@ -46,6 +47,12 @@ public:
 	}
 	void Hide() noexcept {
 		if (_window && IsWindowVisible(_window.get())) ShowWindow(_window.get(),SW_HIDE);
+	}
+	std::optional<POINT> Position() const noexcept {
+		RECT rect{};
+		if (!_window || !IsWindowVisible(_window.get()) || !GetWindowRect(_window.get(), &rect))
+			return std::nullopt;
+		return POINT{rect.left + _hot.x, rect.top + _hot.y};
 	}
 
 private:
