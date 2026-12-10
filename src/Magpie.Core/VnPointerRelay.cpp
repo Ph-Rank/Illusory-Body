@@ -1900,8 +1900,16 @@ struct Broker {
 			return QueueLogicalInput(message, mouse.mouseData, *lastLocal, mouse.pt, view, now, true, sameHover);
 		}
 		if (!lastLocal) {
-			if (!InPicture(mouse.pt, view)) return std::nullopt;
-			return QueueLogicalInput(message, 0, mouse.pt, mouse.pt, view, now, true);
+			const auto& parked = view.parked;
+			if (origin && localCursorMaskUntil && parked && SamePoint(*origin, parked->native) &&
+				InPicture(parked->visual, view)) {
+				// Rebuild local history at the displayed point before
+				// classifying this physical report as relative or absolute.
+				lastLocal = parked->visual;
+			} else {
+				if (!InPicture(mouse.pt, view)) return std::nullopt;
+				return QueueLogicalInput(message, 0, mouse.pt, mouse.pt, view, now, true);
+			}
 		}
 		if (!origin) return std::nullopt;
 		const auto motion = RecordHardwareMotion(mouse.pt, *origin, view.layout);

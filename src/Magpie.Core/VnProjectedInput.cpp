@@ -256,6 +256,8 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		bool submitted = false;
 	};
 	std::optional<LocalCursorRecovery> localCursorRecovery;
+	struct UnroutedLocalMotion { POINT native, actual; DWORD hardwareSequence; };
+	std::optional<UnroutedLocalMotion> unroutedLocalMotion;
 	bool touchAvailable = false, touchInRange = false, parkedTouch = false;
 	bool rawMouse = false;
 	std::optional<POINT> relativeAt;
@@ -491,7 +493,13 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		return outsideWindow && outsideThread && SamePoint(at,lastVisual) && WindowFromPoint(at) == outsideWindow &&
 			GetWindowThreadProcessId(outsideWindow,nullptr) == outsideThread;
 	}
+	bool OwnsParkedLocalCursor() const noexcept {
+		return relayLocalMouse && nativeHoverParked && relay && relay->Ready();
+	}
 	bool IsNewPicturePoint(POINT at) const noexcept {
+		// The native input aperture can sit inside the picture. Its moves
+		// do not become picture coordinates until the local relay maps them.
+		if (!restoring && OwnsParkedLocalCursor()) return false;
 		if (SamePoint(at,lastNative) || SamePoint(at,touchPoint) || (issuedReturn && SamePoint(at,*issuedReturn)) ||
 			(relativeAt && SamePoint(at,*relativeAt))) return false;
 		const auto& picture = ScalingWindow::Get().Renderer().DestRect();
@@ -1013,7 +1021,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	}
 
 	void ObservePointerBetweenPackets() {
-		if (!opened || !returning || restoring) return;
+		if (!opened || !returning || restoring || OwnsParkedLocalCursor()) return;
 		POINT now{};
 		if (!GetCursorPos(&now) || ResumeHoverMovement(now, false) || SamePoint(now,lastNative) || SamePoint(now,lastVisual) ||
 			(relativeAt && SamePoint(now,*relativeAt))) return;
@@ -1171,6 +1179,12 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			active->Handle(h,msg,wp,lp)) return 0;
 		return DefWindowProcW(h,msg,wp,lp);
 	}
+	static bool MatchesRelativeMotion(POINT delta, const RAWMOUSE& mouse) noexcept {
+		const auto matches = [](LONG pixels, LONG counts) {
+			return std::abs(int64_t(pixels)) <= 1 || (counts && (pixels > 0) == (counts > 0));
+		};
+		return matches(delta.x, mouse.lLastX) && matches(delta.y, mouse.lLastY);
+	}
 	void RawMovement(HRAWINPUT input) noexcept {
 		if (!opened || !returning || restoring || !Current()) return;
 		RAWINPUT raw{};
@@ -1182,9 +1196,25 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		if (raw.header.hDevice) {
 			if (mouse.usButtonFlags & (RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL))
 				lastHardwareWheelArrival = std::chrono::steady_clock::now();
-			// The broker has already accounted for this physical motion in
-			// display coordinates. Its parked Windows point is for the game.
-			if (relayLocalMouse && relay && relay->Ready()) return;
+			// Keep the projected position under the broker's control. If
+			// Windows applied a raw relative report while the native point
+			// was parked, record it for a possible handoff at the guard.
+			if (relayLocalMouse && relay && relay->Ready()) {
+				if (!OwnsParkedLocalCursor() || (mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) return;
+				const DWORD hardware = relay->HardwareSequence();
+				if ((mouse.lLastX || mouse.lLastY) && GetTickCount64() - relay->LastHardwareTime() <= 40) {
+					POINT actual{};
+					if (GetPhysicalCursorPos(&actual) && !SamePoint(actual, lastNative) &&
+						!SamePoint(actual, lastVisual) && hardware == relay->HardwareSequence()) {
+						const POINT delta{ actual.x - lastNative.x, actual.y - lastNative.y };
+						const POINT displayDelta{ actual.x - lastVisual.x, actual.y - lastVisual.y };
+						const auto size = [](POINT p) { return std::max(std::abs(int64_t(p.x)), std::abs(int64_t(p.y))); };
+						if (size(delta) <= 32 && size(delta) < size(displayDelta) && MatchesRelativeMotion(delta, mouse))
+							unroutedLocalMotion = UnroutedLocalMotion{lastNative, actual, hardware};
+					}
+				}
+				return;
+			}
 		}
 		POINT at{};
 		if (!GetCursorPos(&at) || SamePoint(at,lastVisual) || SamePoint(at,lastNative)) return;
@@ -1211,12 +1241,9 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		if (!mouse.lLastX && !mouse.lLastY) return;
 		const POINT prev=relativeAt.value_or(lastNative);
 		if (SamePoint(at,prev)) return;
-		const LONG dx=at.x-prev.x, dy=at.y-prev.y;
-		const auto consistent = [](LONG delta, LONG rawDelta) {
-			return std::abs(int64_t(delta)) <= 1 || (rawDelta && (delta > 0) == (rawDelta > 0));
-		};
-		if (!consistent(dx,mouse.lLastX) || !consistent(dy,mouse.lLastY)) return;
-		const POINT logical{lastVisual.x+dx,lastVisual.y+dy};
+		const POINT delta{at.x-prev.x,at.y-prev.y};
+		if (!MatchesRelativeMotion(delta,mouse)) return;
+		const POINT logical{lastVisual.x+delta.x,lastVisual.y+delta.y};
 		if (!PtInRect(&ScalingWindow::Get().Renderer().DestRect(),logical)) return;
 		absoluteAt.reset();
 		relativeAt=at;
@@ -1413,14 +1440,23 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 
 		const DWORD hardware = relay->HardwareSequence();
 		POINT actual{};
-		if (!GetPhysicalCursorPos(&actual) || !SamePoint(actual, *mapped) ||
-			hardware != relay->HardwareSequence()) return;
+		if (!GetPhysicalCursorPos(&actual) || hardware != relay->HardwareSequence()) return;
+		POINT target = *displayed;
+		if (!SamePoint(actual, *mapped)) {
+			if (!unroutedLocalMotion || unroutedLocalMotion->hardwareSequence != hardware ||
+				!SamePoint(unroutedLocalMotion->native, *mapped) || !SamePoint(unroutedLocalMotion->actual, actual)) return;
+			target.x += actual.x - mapped->x;
+			target.y += actual.y - mapped->y;
+			const HWND hit = WindowFromPoint(target);
+			if (!PtInRect(&renderer.DestRect(), target) || (hit != window && hit != guard.get())) return;
+			displayedPointer.Move(target);
+		}
 
-		// The game pixel is still under the system cursor. Retiring the
-		// projection must show the cursor at the displayed point instead.
+		// Restore the displayed cursor, including any verified relative
+		// displacement that Windows applied at the native input point.
 		const auto deadline = GetTickCount64() + 65;
 		localCursorRecovery = LocalCursorRecovery{
-			{.target=*displayed, .observed=actual, .hardwareSequence=hardware, .layout=relay->Layout(),
+			{.target=target, .observed=actual, .hardwareSequence=hardware, .layout=relay->Layout(),
 				.deadline=deadline, .localPositionGuard=guard.get(), .physicalSequence=relay->PhysicalSequence(),
 				.restoreDisplayedCursor=true}};
 		relay->HoldLocalCursorMask(deadline);
@@ -1465,6 +1501,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		relativeAt.reset();
 		absoluteAt.reset();
 		if (!keepPointer) PrepareLocalCursorRecovery();
+		unroutedLocalMotion.reset();
 		if (!keepPointer && !localCursorRecovery) displayedPointer.Hide();
 		if (pictureInputFlags) SetPicturePassThrough(false);
 		gamePointerLocked = false;
