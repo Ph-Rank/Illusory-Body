@@ -566,6 +566,7 @@ struct Broker {
 		DWORD time, layout;
 		ULONGLONG deadline;
 		HardwareMotion latest;
+		std::optional<bool> absolute;
 	};
 	std::optional<LocalMotion> localMotion;
 	struct LocalRelease {
@@ -574,6 +575,7 @@ struct Broker {
 		POINT physical;
 		DWORD inputTime, layout, physicalSequence, unroutedSequence;
 		ULONGLONG deadline;
+		bool fromRaw = false;
 	};
 	std::optional<LocalRelease> localRelease;
 	struct LocalDesktopExit {
@@ -871,7 +873,8 @@ struct Broker {
 	}
 
 	void ObserveRawMove(HRAWINPUT input) noexcept {
-		if (!localMotion && !localRelease && !deferredMove && !remoteDesktopCursorHidden) return;
+		if (!localMotion && !localRelease && !deferredMove && !remoteDesktopCursorHidden && !(lastLocal && held))
+			return;
 
 		RAWINPUT raw{};
 		UINT size = sizeof(raw);
@@ -882,17 +885,23 @@ struct Broker {
 		RequestDesktopCursorRestore();
 
 		const bool absolute = (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) != 0;
-		const bool confirmsRelease = MatchesLocalRelease(mouse.usButtonFlags, DWORD(GetMessageTime()));
-		if (confirmsRelease && !absolute && !mouse.lLastX && !mouse.lLastY) {
-			// The raw release precedes the buffered motion even when the
-			// low-level hook reported the two in the opposite order.
-			FlushLocalRelease(false);
-			return;
-		}
+		const bool moved = absolute || mouse.lLastX || mouse.lLastY;
+		const auto inputTime = DWORD(GetMessageTime());
+		const auto* released = RawLocalRelease(mouse.usButtonFlags);
+		const bool confirmsRelease = localRelease && !localRelease->fromRaw && released &&
+			MatchesLocalRelease(released->up, released->data, inputTime);
 		const auto finishRelease = wil::scope_exit([&] {
-			// Motion and release in one device report belong to the moved point.
-			if (confirmsRelease) FlushLocalRelease(true);
+			if (confirmsRelease) {
+				FlushLocalRelease(moved);
+			} else if (!localRelease && released && lastLocal && (held & ButtonBit(*released))) {
+				// WM_INPUT can reach this thread before the low-level release.
+				// Keep later motion buffered until that release has been queued.
+				localRelease = LocalRelease{released->up, DWORD(MAKELONG(0, released->data)), {}, inputTime, currentLayout,
+					state.physical.load(std::memory_order_relaxed), state.unroutedHardwareSequence.load(std::memory_order_relaxed),
+					GetTickCount64() + LocalReleaseWait, true};
+			}
 		});
+		if (released && !moved) return;
 		const POINT absolutePoint = absolute ? Win32Helper::AbsoluteRawMousePoint(mouse) : POINT{};
 		const auto matchesAbsolute = [&](POINT proposed) {
 			return !absolute || (std::abs(int64_t(absolutePoint.x) - proposed.x) <= 2 &&
@@ -903,7 +912,8 @@ struct Broker {
 			matchesAbsolute(localMotion->latest.proposed)) {
 			lastLocalAbsolute = absolute;
 			if (!absolute) ConfirmRelativeDelta(localMotion->delta, localMotion->latest, {mouse.lLastX, mouse.lLastY});
-			CommitLocalMotion(absolute);
+			if (localRelease && localRelease->fromRaw) localMotion->absolute = absolute;
+			else CommitLocalMotion(absolute);
 			return;
 		}
 		if ((!absolute && !mouse.lLastX && !mouse.lLastY) || !deferredMove ||
@@ -1783,13 +1793,25 @@ struct Broker {
 		return !originalButton;
 	}
 
-	bool MatchesLocalRelease(USHORT flags, DWORD inputTime) const noexcept {
-		if (!localRelease) return false;
+	const TrackableButton* RawLocalRelease(USHORT flags) const noexcept {
+		if (!lastLocal || !held || !flags) return nullptr;
+		for (const auto& button : TrackableButtons) {
+			const auto releaseFlag = uint32_t(RI_MOUSE_LEFT_BUTTON_UP) << (2 * (&button - TrackableButtons));
+			if ((held & ButtonBit(button)) && (flags & releaseFlag)) return &button;
+		}
+		return nullptr;
+	}
+
+	bool MatchesLocalRelease(UINT message, WORD data, DWORD inputTime) const noexcept {
 		const auto& release = *localRelease;
-		const auto* button = FindButtonTransition(release.message, HIWORD(release.data));
 		const auto elapsed = LONG(inputTime - release.inputTime);
-		return button && elapsed >= 0 && elapsed <= 32 &&
-			(flags & (uint32_t(RI_MOUSE_LEFT_BUTTON_UP) << (2 * (button - TrackableButtons))));
+		return message == release.message && data == HIWORD(release.data) && elapsed >= -16 && elapsed <= 32;
+	}
+
+	bool LocalReleaseCurrent(const LocalRelease& release, const View& view, ULONGLONG now) const noexcept {
+		return view.active && view.IsFresh(now) && view.layout == release.layout && lastLocal &&
+			!state.stop && state.physical == release.physicalSequence &&
+			state.unroutedHardwareSequence == release.unroutedSequence && GetForegroundWindow() == state.game;
 	}
 
 	void FlushLocalRelease(bool finishMotion) noexcept {
@@ -1797,11 +1819,10 @@ struct Broker {
 		const auto release = *std::exchange(localRelease, std::nullopt);
 		const auto now = GetTickCount64();
 		const auto view = ReadViewForInput(now, true);
-		if (!view || !view->active || !view->IsFresh(now) || view->layout != release.layout || !lastLocal ||
-			state.stop || state.physical != release.physicalSequence ||
-			state.unroutedHardwareSequence != release.unroutedSequence || GetForegroundWindow() != state.game) return;
+		if (!view || !LocalReleaseCurrent(release, *view, now)) return;
 		if (finishMotion) CommitUnverifiedLocalMotion();
-		if (lastLocal) QueueLogicalInput(release.message, release.data, *lastLocal, release.physical, *view, now, true);
+		if (lastLocal && !release.fromRaw)
+			QueueLogicalInput(release.message, release.data, *lastLocal, release.physical, *view, now, true);
 	}
 
 	void AdvanceLocalMotion() noexcept {
@@ -1819,7 +1840,7 @@ struct Broker {
 		// Without the matching device packet, small movement around the
 		// parked game point should continue from the displayed cursor.
 		const bool nearOrigin = std::abs(int64_t(delta.x)) <= 32 && std::abs(int64_t(delta.y)) <= 32;
-		CommitLocalMotion(lastLocalAbsolute && !nearOrigin);
+		CommitLocalMotion(localMotion->absolute.value_or(lastLocalAbsolute && !nearOrigin));
 	}
 
 	void CommitLocalMotion(bool absolute) noexcept {
@@ -1990,6 +2011,11 @@ struct Broker {
 		if (!rawMouse || lastRemote || now < localAllowedAt || remoteDesktopCursorHidden ||
 			(desktopCursorRefreshAt && !desktopCursorRefreshFromLocalSample) || deferredMove || pendingReturn) return std::nullopt;
 		if (message != WM_MOUSEMOVE) {
+			if (localRelease && localRelease->fromRaw && MatchesLocalRelease(message, HIWORD(mouse.mouseData), mouse.time) &&
+				LocalReleaseCurrent(*localRelease, view, now)) {
+				localRelease.reset();
+				return QueueLogicalInput(message, mouse.mouseData, *lastLocal, mouse.pt, view, now, true);
+			}
 			FlushLocalRelease(true);
 			const auto* button = FindButtonTransition(message, HIWORD(mouse.mouseData));
 			if (button && message == button->up && localMotion && lastLocal && (held & ButtonBit(*button))) {
@@ -2035,10 +2061,11 @@ struct Broker {
 		if (localMotion) {
 			localMotion->latest = motion;
 			localMotion->time = mouse.time;
+			localMotion->absolute.reset();
 			localMotion->delta.x += delta.x;
 			localMotion->delta.y += delta.y;
 		} else {
-			localMotion = LocalMotion{delta, mouse.time, view.layout, now + 8, motion};
+			localMotion = LocalMotion{delta, mouse.time, view.layout, now + 8, motion, std::nullopt};
 		}
 		return true;
 	}
