@@ -1227,7 +1227,7 @@ struct Broker {
 			if (state.stop || now > request.deadline || lastRemote || remoteDesktopCursorHidden ||
 				GetForegroundWindow() != state.game ||
 				!IsWindowVisible(state.picture) || !GetWindowRect(state.picture, &picture) ||
-				!PtInRect(&picture, request.target) || !hit || (hit != state.picture && hit != request.localPositionGuard) ||
+				!PtInRect(&picture, request.target) || !hit || (hit != state.picture && hit != request.localPositionTarget) ||
 				request.physicalSequence != state.physical || request.hardwareSequence != state.hardwareSequence ||
 				!AtPoint(request.observed)) return Result::Outside;
 			localPlacement = recentLocalPlacement = request.target;
@@ -1242,9 +1242,9 @@ struct Broker {
 			!view->IsFresh(now) || now > request.deadline ||
 			GetForegroundWindow() != state.game || !AtPoint(request.observed)) return Result::Outside;
 
-		if (request.localPositionGuard) {
+		if (const auto target = request.localPositionTarget) {
 			if (!lastLocal || !state.localGameCursorMasked || request.physicalSequence != state.physical ||
-				view->guard != request.localPositionGuard || WindowFromPoint(request.target) != view->guard)
+				(target != view->guard && !OwnsGameWindow(target)) || WindowFromPoint(request.target) != target)
 				return Result::Outside;
 			localPlacement = recentLocalPlacement = request.target;
 			localPlacementTime = now;

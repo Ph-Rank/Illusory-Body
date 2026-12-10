@@ -22,6 +22,8 @@ constexpr size_t MaxPath = 32;
 constexpr size_t MaxPending = 16;
 constexpr ULONGLONG PositionTimeout = 100;
 constexpr ULONGLONG RelayDeliveryTimeout = 35;
+constexpr ULONGLONG PressHitLifetime = 2 * VnPointerRelay::MaxPressAge;
+constexpr size_t MaxPressHits = 8;
 constexpr ULONGLONG LocalCursorQuietTime = 64;
 constexpr ULONGLONG GameCursorQuietTime = 24;
 constexpr DWORD SoftwareHoverGap = 150;
@@ -193,8 +195,18 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	bool relayAdvertised = false, relayPress = false, relayHoverActive = false, relayLocalMouse = false;
 	bool relayNativeMouse = false;
 	wil::unique_hwnd guard;
-	struct GuardRegion { RECT picture; POINT point; HWND toolbar; LONG padding; bool split, cutout; };
+	struct GuardRegion {
+		RECT picture;
+		POINT point;
+		HWND toolbar;
+		LONG padding;
+		bool split, cutout;
+		uint64_t pressHitRevision;
+	};
 	std::optional<GuardRegion> guardRegion;
+	struct PressHit { POINT point; ULONGLONG expires; };
+	std::deque<PressHit> localPressHits;
+	uint64_t pressHitRevision = 0;
 	std::optional<Gesture> tracking;
 	std::optional<Gesture> hover;
 	std::optional<POINT> deliveredHover;
@@ -1313,7 +1325,20 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		else SetPicturePassThrough(false);
 		return gamePointerLocked;
 	}
-	bool OpenAt(POINT at, bool guardEntireWindow = false, bool includeAdjacent = false) {
+	void RetainLocalPressHit(POINT point) {
+		std::erase_if(localPressHits, [&](const PressHit& hit) { return SamePoint(hit.point, point); });
+		if (localPressHits.size() == MaxPressHits) localPressHits.pop_front();
+		localPressHits.push_back({point, GetTickCount64() + PressHitLifetime});
+		++pressHitRevision;
+	}
+
+	void ClearLocalPressHits() noexcept {
+		localPressHits.clear();
+		++pressHitRevision;
+	}
+
+	bool OpenAt(POINT at, bool guardEntireWindow = false, bool includeAdjacent = false,
+		bool keepPressHits = false) {
 		const auto before = cancellation;
 		if (!EnsureGuard()) return false;
 		RECT frame{};
@@ -1324,10 +1349,15 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		const bool cutout = !guardEntireWindow && contains;
 		const LONG padding = cutout && (!touchInRange || includeAdjacent) ? 1 : 0;
 		const HWND toolbar = ScalingWindow::Get().VisiblePlayerToolbar();
-		const GuardRegion region{picture, split || cutout ? at : POINT{}, toolbar, padding, split, cutout};
+		const auto now = GetTickCount64();
+		if (std::erase_if(localPressHits, [&](const PressHit& hit) { return hit.expires <= now; }))
+			++pressHitRevision;
+		const GuardRegion region{picture, split || cutout ? at : POINT{}, toolbar, padding, split, cutout,
+			keepPressHits && !localPressHits.empty() ? pressHitRevision : 0};
 		if (opened && guardRegion && IsWindowVisible(guard.get()) && EqualRect(&guardRegion->picture,&picture) &&
 			SamePoint(guardRegion->point,region.point) && guardRegion->padding == padding &&
-			guardRegion->split == split && guardRegion->cutout == cutout && guardRegion->toolbar == toolbar) return true;
+			guardRegion->split == split && guardRegion->cutout == cutout && guardRegion->toolbar == toolbar &&
+			guardRegion->pressHitRevision == region.pressHitRevision) return true;
 		const RECT cursor{at.x-2,at.y-2,at.x+3,at.y+3};
 		if (split) UnionRect(&frame,&picture,&cursor);
 		const LONG w = frame.right-frame.left, h = frame.bottom-frame.top;
@@ -1339,10 +1369,18 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 				cursor.right-frame.left,cursor.bottom-frame.top));
 			if (!cap || CombineRgn(area.get(),area.get(),cap.get(),RGN_OR) == ERROR) return false;
 		}
-		if (cutout) {
-			const LONG x = at.x-frame.left, y = at.y-frame.top;
-			wil::unique_hrgn hole(CreateRectRgn(x-padding,y-padding,x+padding+1,y+padding+1));
-			if (!hole || CombineRgn(area.get(),area.get(),hole.get(),RGN_DIFF) == ERROR) return false;
+		const auto openPixel = [&](POINT point, LONG radius) {
+			const LONG x = point.x - frame.left, y = point.y - frame.top;
+			wil::unique_hrgn hole(CreateRectRgn(x - radius, y - radius, x + radius + 1, y + radius + 1));
+			return hole && CombineRgn(area.get(), area.get(), hole.get(), RGN_DIFF) != ERROR;
+		};
+		if (cutout && !openPixel(at, padding)) return false;
+		if (region.pressHitRevision) {
+			// The game can still be waiting for an accepted press in its input
+			// queue while the relay updates the hit region for the next move.
+			for (const auto& hit : localPressHits)
+				if (PtInRect(&picture, hit.point) && !(cutout && SamePoint(at, hit.point)) &&
+					!openPixel(hit.point, 0)) return false;
 		}
 		if (!SetWindowRgn(guard.get(),area.get(),FALSE)) return false;
 		area.release();
@@ -1457,7 +1495,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		const auto deadline = GetTickCount64() + 65;
 		localCursorRecovery = LocalCursorRecovery{
 			{.target=target, .observed=actual, .hardwareSequence=hardware, .layout=relay->Layout(),
-				.deadline=deadline, .localPositionGuard=guard.get(), .physicalSequence=relay->PhysicalSequence(),
+				.deadline=deadline, .localPositionTarget=guard.get(), .physicalSequence=relay->PhysicalSequence(),
 				.restoreDisplayedCursor=true}};
 		relay->HoldLocalCursorMask(deadline);
 	}
@@ -1507,6 +1545,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		gamePointerLocked = false;
 		opened = false;
 		guardRegion.reset();
+		ClearLocalPressHits();
 		if (guard && IsWindowVisible(guard.get())) ShowWindow(guard.get(),SW_HIDE);
 		CURSORINFO visible{sizeof(visible)};
 		if (GetCursorInfo(&visible) && (touchCursorHidden || (transparentCursor && visible.hCursor == transparentCursor.get())) &&
@@ -1693,6 +1732,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	void Cancel(bool preserveCursor = false) noexcept {
 		if (canceling) return;
 		canceling = true;
+		ClearLocalPressHits();
 		PrepareLocalCursorRecovery();
 		if (relay) relay->Publish({}, {}, {}, nullptr, nullptr, nullptr, false, std::nullopt);
 		relayedInput.clear();
@@ -1906,7 +1946,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		if (relayLocalMouse && relay && relay->Ready() && info.ButtonChangeType == POINTER_CHANGE_NONE &&
 			(message == WM_POINTERUPDATE || message == WM_POINTERENTER) &&
 			(origin.originId == IMO_HARDWARE || (relayNativeMouse && receiver == guard.get() &&
-				((relayPointerReturn && relayPointerReturn->localPositionGuard &&
+				((relayPointerReturn && relayPointerReturn->localPositionTarget &&
 					SamePoint(info.ptPixelLocation, relayPointerReturn->target)) || SamePoint(info.ptPixelLocation, lastNative)))))
 			return true;
 		if (relay && origin.originId == IMO_HARDWARE && info.ButtonChangeType == POINTER_CHANGE_NONE &&
@@ -2129,6 +2169,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 				relay->PhysicalEvent() == WM_MOUSEMOVE;
 			relayPhysical = revision;
 			relayLayout = layout;
+			ClearLocalPressHits();
 			localDesktopPresentAfter = 0;
 			relayedInput.clear();
 			gameCursorHover.reset();
@@ -2478,7 +2519,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			const bool stillOwnsPoint = RelayAllowed() && request.layout == relay->Layout() &&
 				request.hardwareSequence == relay->HardwareSequence() && GetPhysicalCursorPos(&actual) &&
 				SamePoint(actual, request.observed);
-			if (request.localPositionGuard) {
+			if (request.localPositionTarget) {
 				if (result == Result::Rejected && request.physicalSequence == relay->PhysicalSequence() &&
 					request.layout == relay->Layout()) { Cancel(true); return true; }
 			} else if (request.stationary) {
@@ -2601,6 +2642,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			}
 		} else if (std::exchange(relayLocalMouse, false)) {
 			relayNativeMouse = false;
+			ClearLocalPressHits();
 			HideTouchCursor();
 		}
 		if (report.localMouse && !relayNativeMouse && relay->LocalGameCursorMasked()) {
@@ -2647,10 +2689,13 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		const bool settledPress = down && sameNativePoint && (touchInRange || relayNativeMouse) && !parkedTouch && GameAt(at);
 		const auto before = cancellation;
 		if (relayNativeMouse && !originalRelease && !SamePoint(at, current)) {
-			if (!OpenAt(at, true) || WindowFromPoint(at) != guard.get() || !RelayAllowed()) { Cancel(true); return true; }
+			if (!OpenAt(at, true, false, report.localMouse) || !RelayAllowed()) { Cancel(true); return true; }
+			const HWND target = WindowFromPoint(at);
+			// Revisiting a retained press point leaves it open to the game.
+			if (target != guard.get() && !player.SrcTracker().OwnsInputWindow(target)) { Cancel(true); return true; }
 			PublishRelay();
 			const VnPointerRelay::PointerReturn request{.target=at, .observed=current, .layout=report.layout,
-				.deadline=GetTickCount64() + RelayDeliveryTimeout, .localPositionGuard=guard.get(),
+				.deadline=GetTickCount64() + RelayDeliveryTimeout, .localPositionTarget=target,
 				.physicalSequence=report.physicalSequence};
 			if (relay->QueuePointerReturn(request)) relayPointerReturn = request;
 			Schedule(1);
@@ -2698,7 +2743,8 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 				return PtInRect(&sourceRect, pixel) && StreamingInput::ClientTargetAt(source, pixel) == control;
 			});
 		}
-		if (!originalRelease && ((!settledRelease && !OpenAt(at, false, adjacent)) || !Current())) { Cancel(); return true; }
+		if (!originalRelease && ((!settledRelease && !OpenAt(at, false, adjacent, report.localMouse && relayNativeMouse)) ||
+			!Current())) { Cancel(); return true; }
 		const HWND hit = WindowFromPoint(at);
 		if (!originalRelease && !player.SrcTracker().OwnsInputWindow(hit) &&
 			!(settledRelease && hit == guard.get())) { Cancel(); return true; }
@@ -2757,6 +2803,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 				if (report.localMouse && !originalRelease && (relayedPress || relayedRelease))
 					request.unroutedHardwareSequence = report.unroutedHardwareSequence;
 				if (relay->QueueDelivery(request)) {
+					if (relayedPress && report.localMouse && relayNativeMouse) RetainLocalPressHit(at);
 					relayDelivery = request;
 				} else if (relayedPress || relayedRelease) {
 					// One desktop helper owns each relayed button transition.

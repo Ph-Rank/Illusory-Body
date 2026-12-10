@@ -42,7 +42,7 @@ public:
 		ULONGLONG deadline = 0;
 		bool stationary = false;
 		HWND cursorSampleWindow{};
-		HWND localPositionGuard{};
+		HWND localPositionTarget{};
 		DWORD physicalSequence = 0;
 		bool restoreDisplayedCursor = false;
 	};
