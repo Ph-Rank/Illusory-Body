@@ -54,6 +54,11 @@ struct View {
 	DWORD layout = 0;
 	bool active = false;
 	std::optional<VnPointerRelay::ParkedPosition> parked;
+
+	bool IsFresh(ULONGLONG now) const noexcept {
+		// The renderer can refresh the view after the hook samples its clock.
+		return now <= time || now - time <= Lease;
+	}
 };
 
 struct SharedView {
@@ -564,7 +569,7 @@ struct Broker {
 	ULONGLONG localAllowedAt = 0;
 	std::optional<View> lastCompleteView;
 	std::optional<VnPointerRelay::DeliveryRequest> lastHoverDelivery;
-	uint32_t held = 0, skippedPresses = 0, bufferedLocalButtons = 0;
+	uint32_t held = 0, skippedPresses = 0;
 	ULONGLONG mostRecentPress = 0;
 	DWORD currentLayout = 0;
 	struct ObservedMove {
@@ -695,7 +700,7 @@ struct Broker {
 			const DWORD desktop = state.desktopMove.load(std::memory_order_acquire);
 			const bool awaitingPresentation = desktop && state.deferredPhysical == desktop &&
 				state.physical == desktop && state.presentedDesktopMove != desktop &&
-				view && view->active && now - view->time <= Lease;
+				view && view->active && view->IsFresh(now);
 			const bool localTransition = lastLocal || (deferredMove && deferredMove->retireTouch) ||
 				(pendingReturn && pendingReturn->desktopMotionSequence) || awaitingPresentation;
 			const bool outside = GetForegroundWindow() != state.game ||
@@ -861,7 +866,7 @@ struct Broker {
 		const auto move = *deferredMove;
 		const auto view = ReadView();
 		const auto now = GetTickCount64();
-		if (!view || !view->active || now - view->time > Lease || now >= move.deadline ||
+		if (!view || !view->active || !view->IsFresh(now) || now >= move.deadline ||
 			view->layout != move.layout || state.stop || (!move.followsReturn && !InPicture(move.visual, *view))) return;
 
 		if (move.retireTouch) lastLocalAbsolute = absolute;
@@ -944,7 +949,7 @@ struct Broker {
 		if (view) {
 			lastCompleteView = view;
 		} else if (allowPrevious && lastCompleteView && lastCompleteView->active && state.active &&
-			lastCompleteView->layout == state.layout && now - lastCompleteView->time <= Lease) {
+			lastCompleteView->layout == state.layout && lastCompleteView->IsFresh(now)) {
 			// Publication can overlap a physical report. The last view is
 			// usable for that same active layout.
 			view = lastCompleteView;
@@ -1107,7 +1112,7 @@ struct Broker {
 		const auto view = ReadView();
 		const auto now = GetTickCount64();
 		if (!view && !state.stop && now <= move.deadline) return;
-		if (!view || !view->active || view->layout != move.layout || now - view->time > Lease || state.stop ||
+		if (!view || !view->active || view->layout != move.layout || !view->IsFresh(now) || state.stop ||
 			state.physical.load(std::memory_order_acquire) != move.sequence ||
 			GetForegroundWindow() != state.game) {
 			pendingReturn.reset();
@@ -1192,7 +1197,7 @@ struct Broker {
 			(move.followsReturn && AtPoint(move.visual)))) {
 			// Retain the motion validated by WM_INPUT even if the first attempt
 			// to release the remote drag failed to reach the game.
-			if (!waitingForTouch && move.observed && view && view->active && !state.stop && GetTickCount64() - view->time <= Lease &&
+			if (!waitingForTouch && move.observed && view && view->active && !state.stop && view->IsFresh(GetTickCount64()) &&
 				view->layout == move.layout && (move.followsReturn || InPicture(move.visual, *view)) &&
 				state.physical.load(std::memory_order_acquire) == move.sequence &&
 				SubmitDeferredReturn(move, *move.observed)) return;
@@ -1234,7 +1239,7 @@ struct Broker {
 			return Result::Delivered;
 		}
 		if (!view || !view->active || view->layout != request.layout || state.stop ||
-			now - view->time > Lease || now > request.deadline ||
+			!view->IsFresh(now) || now > request.deadline ||
 			GetForegroundWindow() != state.game || !AtPoint(request.observed)) return Result::Outside;
 
 		if (request.localPositionGuard) {
@@ -1407,7 +1412,7 @@ struct Broker {
 		const auto view = ReadView();
 		const auto now = GetTickCount64();
 		if (!view || !view->active || view->layout != request.layout ||
-			now - view->time > Lease || now > request.deadline ||
+			!view->IsFresh(now) || now > request.deadline ||
 			request.physicalSequence != state.physical.load(std::memory_order_acquire) ||
 			GetForegroundWindow() != state.game) return Result::Outside;
 
@@ -1507,7 +1512,7 @@ struct Broker {
 		lastLocal.reset();
 		localMotion.reset();
 		lastHoverDelivery.reset();
-		held = skippedPresses = bufferedLocalButtons = 0;
+		held = skippedPresses = 0;
 		state.physicalEvent.store(message, std::memory_order_relaxed);
 		state.physical.fetch_add(1, std::memory_order_release);
 		SetEvent(notify);
@@ -1606,7 +1611,7 @@ struct Broker {
 	}
 
 	bool QueueLogicalInput(UINT message, DWORD data, POINT proposed, POINT physical,
-		const View& view, ULONGLONG now, bool local, bool originalAllowed = true) noexcept {
+		const View& view, ULONGLONG now, bool local) noexcept {
 		const WORD mouseData = HIWORD(data);
 		auto& pointer = local ? lastLocal : lastRemote;
 
@@ -1649,7 +1654,7 @@ struct Broker {
 		const auto next = state.written.load(std::memory_order_relaxed);
 		const auto waiting = next - state.seen.load(std::memory_order_acquire);
 		if (down && !waiting && !state.buttonToRelease && now - mostRecentPress > VnPointerRelay::MaxPressAge)
-			held = bufferedLocalButtons = 0;
+			held = 0;
 		if (message == WM_MOUSEMOVE && !waiting && !held && pointer && SamePoint(*pointer, logical)) {
 			// Absolute button packets can begin with a redundant move. Keep the
 			// verified native point available to Windows for the following press.
@@ -1663,16 +1668,15 @@ struct Broker {
 				// A release cannot be lost after the corresponding press reached
 				// the renderer. Cancel the outstanding relay if even its slots fill.
 				held &= ~bit;
-				bufferedLocalButtons &= ~bit;
 				state.queueOverflow.fetch_add(1, std::memory_order_release);
 				SetEvent(notify);
 			}
 			return true;
 		}
-		// Keep an original button transition when Windows already targets the
-		// verified game pixel. A queued older report still requires remapping.
-		const bool pairedRelease = local && up && (bufferedLocalButtons & bit);
-		const bool originalButton = originalAllowed && !pairedRelease && !waiting &&
+		// Keep local transitions in the same queue as movement. Passing a
+		// physical button here would let the next motion change the game hit
+		// region before Windows finishes dispatching the button.
+		const bool originalButton = !local && !waiting &&
 			((down && !held && !state.buttonToRelease) || up) && CanPassOriginalButton(message, mouseData, physical, logical, view, up);
 		if (originalButton && down) {
 			state.buttonToRelease.store(MAKELONG(message, mouseData), std::memory_order_release);
@@ -1688,13 +1692,10 @@ struct Broker {
 		SetEvent(notify);
 		if (down) {
 			held |= bit;
-			if (local && !originalButton) bufferedLocalButtons |= bit;
-			else bufferedLocalButtons &= ~bit;
 			mostRecentPress = now;
 		}
 		if (up) {
 			held &= ~bit;
-			bufferedLocalButtons &= ~bit;
 		}
 		return !originalButton;
 	}
@@ -1713,7 +1714,7 @@ struct Broker {
 		const auto motion = *std::exchange(localMotion, std::nullopt);
 		const auto now = GetTickCount64();
 		const auto view = ReadViewForInput(now, true);
-		if (!view || !view->active || now - view->time > Lease || view->layout != motion.layout ||
+		if (!view || !view->active || !view->IsFresh(now) || view->layout != motion.layout ||
 			state.stop || GetForegroundWindow() != state.game) {
 			lastLocal.reset();
 			return;
@@ -1876,7 +1877,6 @@ struct Broker {
 		if (!rawMouse || lastRemote || now < localAllowedAt || remoteDesktopCursorHidden ||
 			(desktopCursorRefreshAt && !desktopCursorRefreshFromLocalSample) || deferredMove || pendingReturn) return std::nullopt;
 		if (message != WM_MOUSEMOVE) {
-			const auto previous = lastLocal;
 			CommitUnverifiedLocalMotion();
 			if (HoldDesktopButton(message, mouse.mouseData)) return true;
 			if (deferredMove) return std::nullopt;
@@ -1894,10 +1894,7 @@ struct Broker {
 				QueueLogicalInput(WM_MOUSEMOVE, 0, mouse.pt, mouse.pt, view, now, true);
 			}
 			if (!lastLocal) return std::nullopt;
-			// A redundant absolute report preceding a button can leave the
-			// confirmed native point unchanged. Windows can keep that button.
-			const bool sameHover = recovered || (previous && SamePoint(*previous, *lastLocal));
-			return QueueLogicalInput(message, mouse.mouseData, *lastLocal, mouse.pt, view, now, true, sameHover);
+			return QueueLogicalInput(message, mouse.mouseData, *lastLocal, mouse.pt, view, now, true);
 		}
 		if (!lastLocal) {
 			const auto& parked = view.parked;
@@ -1994,18 +1991,18 @@ struct Broker {
 			desktopRelease.reset();
 			if (message == WM_MOUSEMOVE) FollowRemoteDesktopMove(mouse.pt, foreground, now);
 		}
-		if ((!view || !view->active || viewTime - view->time > Lease || foreground != state.game) &&
+		if ((!view || !view->active || !view->IsFresh(viewTime) || foreground != state.game) &&
 			externalMouse && IsWindow(state.picture) && !IsIconic(state.game))
 			HideDesktopCursor();
 		if (!view && foreground == state.game) {
 			if (hardware && lastRemote) ReportPhysicalInput(message);
 			return false;
 		}
-		if (!view || !view->active || viewTime - view->time > Lease || foreground != state.game) {
+		if (!view || !view->active || !view->IsFresh(viewTime) || foreground != state.game) {
 			lastRemote.reset();
 			lastLocal.reset();
 			localMotion.reset();
-			held = skippedPresses = bufferedLocalButtons = 0;
+			held = skippedPresses = 0;
 			return false;
 		}
 		if (currentLayout != view->layout) {
@@ -2013,7 +2010,7 @@ struct Broker {
 			lastRemote.reset();
 			lastLocal.reset();
 			localMotion.reset();
-			held = skippedPresses = bufferedLocalButtons = 0;
+			held = skippedPresses = 0;
 		}
 		if (!(mouse.flags & LLMHF_INJECTED)) {
 			if (hardware) {
