@@ -33,6 +33,7 @@ public:
 		bool nativePress = false;
 		DWORD hardwareSequence = 0;
 		bool originalRelease = false;
+		std::optional<DWORD> unroutedHardwareSequence;
 	};
 
 	struct PointerReturn {
@@ -63,6 +64,7 @@ public:
 		bool originalButton = false;
 		ULONGLONG enqueuedAt = 0;
 		bool localMouse = false;
+		DWORD unroutedHardwareSequence = 0;
 	};
 
 	static std::unique_ptr<VnPointerRelay> Start(HWND picture, HWND game, DWORD gamePid, bool receiverLeaveOnly = false) noexcept;

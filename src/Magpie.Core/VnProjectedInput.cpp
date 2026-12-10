@@ -2657,10 +2657,12 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 				// A button-up that owns native capture can wait behind the broker hook.
 				const auto deliveryDeadline = GetTickCount64() +
 					(relayedRelease ? VnPointerRelay::MaxPressAge : RelayDeliveryTimeout);
-				const VnPointerRelay::DeliveryRequest request{at, hit, report.physicalSequence, report.layout,
+				auto request = VnPointerRelay::DeliveryRequest{at, hit, report.physicalSequence, report.layout,
 					relayedPress ? pressDeadline : deliveryDeadline,
 					report.message, LOWORD(data), report.position,
 					relayedPress, relay->HardwareSequence(), originalRelease};
+				if (report.localMouse && !originalRelease && (relayedPress || relayedRelease))
+					request.unroutedHardwareSequence = report.unroutedHardwareSequence;
 				if (relay->QueueDelivery(request)) {
 					relayDelivery = request;
 				} else if (relayedPress || relayedRelease) {

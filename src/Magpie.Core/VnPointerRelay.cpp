@@ -14,7 +14,7 @@
 
 namespace Magpie {
 namespace {
-constexpr uint32_t Protocol = 0x56524C5D;
+constexpr uint32_t Protocol = 0x56524C5E;
 constexpr size_t Capacity = 64;
 constexpr size_t ButtonReserve = 4;
 constexpr size_t EchoCapacity = 16;
@@ -109,7 +109,7 @@ struct Shared {
 	std::atomic<DWORD> deliverySent = 0, deliverySeen = 0;
 	VnPointerRelay::DeliveryRequest delivery{};
 	VnPointerRelay::DeliveryResult deliveryResult = VnPointerRelay::DeliveryResult::Outside;
-	std::atomic<DWORD> hardwareSequence = 0, returnSent = 0, returnSeen = 0;
+	std::atomic<DWORD> hardwareSequence = 0, unroutedHardwareSequence = 0, returnSent = 0, returnSeen = 0;
 	std::atomic<ULONGLONG> lastHardwareTime = 0;
 	std::atomic<bool> localGameCursorMasked = false;
 	std::atomic<uint64_t> latestCursorPlacement = 0, previousCursorPlacement = 0;
@@ -369,13 +369,18 @@ const TrackableButton* FindButtonTransition(UINT message, WORD data) noexcept {
 	return nullptr;
 }
 
-uint32_t ButtonBit(const TrackableButton* button) noexcept {
-	return 1u << (button - TrackableButtons);
+uint32_t ButtonBit(const TrackableButton& button) noexcept {
+	return 1u << (&button - TrackableButtons);
 }
 
 bool MatchesNativeInput(const Shared& state, DWORD hardware, DWORD deferred) noexcept {
 	return deferred ? state.physical == deferred && state.deferredPhysical == deferred :
 		state.hardwareSequence == hardware;
+}
+
+bool MatchesDeliveryInput(const Shared& state, const VnPointerRelay::DeliveryRequest& request) noexcept {
+	return request.unroutedHardwareSequence ? state.unroutedHardwareSequence == *request.unroutedHardwareSequence :
+		MatchesNativeInput(state, request.hardwareSequence, 0);
 }
 
 // Sending a mouse button event can wait for the low-level hook installed
@@ -455,7 +460,8 @@ private:
 			valid = valid && !state.stop && state.physical == target.sequence && GetPhysicalCursorPos(&cursor) &&
 				cursor.x == target.point.x && cursor.y == target.point.y && WindowFromPoint(cursor) == target.hit;
 		} else {
-			valid = valid && MatchesNativeInput(state, job.hardware, job.deferred) && state.buttonToRelease == job.activity;
+			valid = valid && state.buttonToRelease == job.activity &&
+				(job.request ? MatchesDeliveryInput(state, *job.request) : MatchesNativeInput(state, job.hardware, job.deferred));
 		}
 		if (valid && job.request) {
 			const auto& request = *job.request;
@@ -1246,7 +1252,7 @@ struct Broker {
 		using Result = VnPointerRelay::DeliveryResult;
 		const DWORD activity = MAKELONG(request.message, request.buttonData);
 		const auto* button = TrackedButton(activity);
-		if (!button || request.hardwareSequence != state.hardwareSequence.load(std::memory_order_acquire))
+		if (!button || !MatchesDeliveryInput(state, request))
 			return Result::Outside;
 
 		if (pendingPress) {
@@ -1282,7 +1288,7 @@ struct Broker {
 		if (seen || message != request.message || HIWORD(mouse.mouseData) != request.buttonData ||
 			!SamePoint(mouse.pt, request.position) || GetTickCount64() > request.deadline ||
 			state.stop || !state.active || state.layout != request.layout || state.buttonToRelease != activity ||
-			state.hardwareSequence != request.hardwareSequence || state.physical != request.physicalSequence ||
+			!MatchesDeliveryInput(state, request) || state.physical != request.physicalSequence ||
 			GetForegroundWindow() != state.game || !AtPoint(request.position) || WindowFromPoint(request.position) != request.hit)
 			return false;
 		seen = true;
@@ -1332,9 +1338,7 @@ struct Broker {
 		if (!button || button->data != request.buttonData || request.message != button->up)
 			return Result::Outside;
 
-		const DWORD hardware = state.hardwareSequence.load(std::memory_order_acquire);
-		if (hardware != request.hardwareSequence ||
-			(pendingRelease && armed != pendingRelease->activity))
+		if (!MatchesDeliveryInput(state, request) || (pendingRelease && armed != pendingRelease->activity))
 			return Result::Outside;
 		if (GetAsyncKeyState(button->virtualKey) >= 0) {
 			state.buttonToRelease.compare_exchange_strong(armed, 0, std::memory_order_acq_rel);
@@ -1368,10 +1372,10 @@ struct Broker {
 
 	VnPointerRelay::DeliveryResult DeliverMouse(const VnPointerRelay::DeliveryRequest& request) noexcept {
 		using Result = VnPointerRelay::DeliveryResult;
-		if (request.originalRelease && request.physicalSequence == state.physical.load(std::memory_order_acquire) &&
-			request.hardwareSequence == state.hardwareSequence.load(std::memory_order_acquire)) {
-			// The original release was already routed while the game owned capture.
-			// Successful delivery can remove that capture before this acknowledgement.
+		if ((request.originalRelease || (pendingRelease && pendingRelease->passedHook)) &&
+			request.physicalSequence == state.physical.load(std::memory_order_acquire) && MatchesDeliveryInput(state, request)) {
+			// The release reached the game while it owned capture. A successful
+			// release can remove capture before this acknowledgement.
 			auto activity = state.buttonToRelease.load(std::memory_order_acquire);
 			const auto* button = TrackedButton(activity);
 			if (button && request.message == button->up && request.buttonData == button->data &&
@@ -1587,7 +1591,7 @@ struct Broker {
 
 		POINT logical = proposed;
 		const auto* button = FindButtonTransition(message, mouseData);
-		const uint32_t bit = button ? ButtonBit(button) : 0;
+		const uint32_t bit = button ? ButtonBit(*button) : 0;
 		const bool down = button && message == button->down;
 		const bool up = button && message == button->up;
 		if (message == WM_MOUSEMOVE) {
@@ -1647,8 +1651,8 @@ struct Broker {
 		// Keep an original button transition when Windows already targets the
 		// verified game pixel. A queued older report still requires remapping.
 		const bool pairedRelease = local && up && (bufferedLocalButtons & bit);
-		const bool originalButton = originalAllowed && !pairedRelease && !waiting && ((down && !held && !state.buttonToRelease) || up) &&
-			CanPassOriginalButton(message, mouseData, physical, logical, view, up);
+		const bool originalButton = originalAllowed && !pairedRelease && !waiting &&
+			((down && !held && !state.buttonToRelease) || up) && CanPassOriginalButton(message, mouseData, physical, logical, view, up);
 		if (originalButton && down) {
 			state.buttonToRelease.store(MAKELONG(message, mouseData), std::memory_order_release);
 		}
@@ -1657,7 +1661,8 @@ struct Broker {
 			if (local) MaskLocalCursor(now + Lease);
 		}
 		state.reports[next % Capacity] = {logical, message, data,
-			state.physical.load(std::memory_order_relaxed), view.layout, originalButton, now, local};
+			state.physical.load(std::memory_order_relaxed), view.layout, originalButton, now, local,
+			state.unroutedHardwareSequence.load(std::memory_order_relaxed)};
 		state.written.store(next + 1, std::memory_order_release);
 		SetEvent(notify);
 		if (down) {
@@ -1891,17 +1896,6 @@ struct Broker {
 		return true;
 	}
 
-	bool QueuePairedLocalRelease(UINT message, const MSLLHOOKSTRUCT& mouse, ULONGLONG now) noexcept {
-		if (!bufferedLocalButtons || !lastLocal || localDesktopExit || desktopRelease || state.stop || !state.active)
-			return false;
-		const auto* button = FindButtonTransition(message, HIWORD(mouse.mouseData));
-		if (!button || message != button->up || !(bufferedLocalButtons & held & ButtonBit(button))) return false;
-		const auto view = ReadViewForInput(now, true);
-		if (!view || !view->active || view->layout != currentLayout || now - view->time > Lease ||
-			GetForegroundWindow() != state.game) return false;
-		return RouteLocalMouse(message, mouse, std::nullopt, *view, now).value_or(false);
-	}
-
 	bool Handle(UINT message, const MSLLHOOKSTRUCT& mouse) noexcept {
 		if (mouse.dwExtraInfo == OwnCursorRefresh) {
 			return !cursorRefresh || message != WM_MOUSEMOVE || state.stop || !state.active ||
@@ -1918,6 +1912,13 @@ struct Broker {
 				(positioningCursor && pendingReturn && SamePoint(mouse.pt, pendingReturn->target)))))
 			return false;
 		const bool hardware = !(mouse.flags & LLMHF_INJECTED) && (mouse.dwExtraInfo & OwnTouchMask) != OwnTouchValue;
+		bool queuedLocalInput = false;
+		const auto recordUnroutedInput = wil::scope_exit([&] {
+			// A local report held inside the projection cannot change the real
+			// cursor or button state while an older report is being replayed.
+			if (hardware && !queuedLocalInput)
+				state.unroutedHardwareSequence.fetch_add(1, std::memory_order_release);
+		});
 		std::optional<POINT> origin;
 		if (hardware) {
 			// Read the origin before any notification or hit-test can run a
@@ -1926,11 +1927,7 @@ struct Broker {
 			if (message == WM_MOUSEMOVE && GetPhysicalCursorPos(&before)) origin = before;
 			remoteDesktopExit.reset();
 			RequestDesktopCursorRestore();
-			const auto now = GetTickCount64();
-			state.lastHardwareTime.store(now, std::memory_order_relaxed);
-			// A release queued behind its local press must not invalidate the
-			// press while Windows is still applying it.
-			if (QueuePairedLocalRelease(message, mouse, now)) return true;
+			state.lastHardwareTime.store(GetTickCount64(), std::memory_order_relaxed);
 			const DWORD sequence = state.hardwareSequence.fetch_add(1, std::memory_order_release) + 1;
 			if (message == WM_MOUSEMOVE) hardwareMotionSequence = sequence;
 		}
@@ -1991,7 +1988,10 @@ struct Broker {
 		}
 		if (!(mouse.flags & LLMHF_INJECTED)) {
 			if (hardware) {
-				if (auto routed = RouteLocalMouse(message, mouse, origin, *view, now)) return *routed;
+				if (auto routed = RouteLocalMouse(message, mouse, origin, *view, now)) {
+					queuedLocalInput = *routed && lastLocal && !localDesktopExit && !deferredMove;
+					return *routed;
+				}
 				if (lastRemote) {
 					const DWORD sequence = state.physical.load(std::memory_order_relaxed) + 1;
 					const bool buttonOwned = state.buttonToRelease.load(std::memory_order_acquire) != 0;
