@@ -27,6 +27,7 @@ constexpr ULONG_PTR TouchMouseFlag = 0x80;
 constexpr ULONGLONG RemoteExitLifetime = 550;
 constexpr ULONG_PTR OwnPointerReturn = 0x564E5052;
 constexpr ULONG_PTR OwnCursorRefresh = 0x564E4352;
+constexpr ULONG_PTR OwnLocalMove = 0x564E4C4D;
 constexpr std::wstring_view DesktopCursorRefreshArgument = L"--restore-desktop-cursor ";
 constexpr std::wstring_view SourceAppearanceRestoreArgument = L"--restore-source-appearance ";
 constexpr wchar_t SourceAppearanceOwner[] = L"VN.SourceAppearance.Owner";
@@ -597,7 +598,7 @@ struct Broker {
 	bool lastLocalAbsolute = false;
 	ULONGLONG localAllowedAt = 0;
 	std::optional<View> lastCompleteView;
-	std::optional<VnPointerRelay::DeliveryRequest> lastHoverDelivery;
+	std::optional<VnPointerRelay::DeliveryRequest> lastHoverDelivery, localMove;
 	uint32_t held = 0, skippedPresses = 0;
 	ULONGLONG mostRecentPress = 0;
 	DWORD currentLayout = 0;
@@ -1472,6 +1473,19 @@ struct Broker {
 			return request.nativePress ? DeliverNativePress(request) : DeliverButtonRelease(request);
 		}
 
+		if (request.unroutedHardwareSequence) {
+			// Native mouse input keeps the move in the same queue as button
+			// presses. A posted move can be read ahead of an earlier press.
+			localMove = request;
+			const auto clear = wil::scope_exit([this] { localMove.reset(); });
+			INPUT input{};
+			input.type = INPUT_MOUSE;
+			input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE;
+			input.mi.dwExtraInfo = OwnLocalMove;
+			if (SendInput(1, &input, sizeof(input)) != 1) return Result::Rejected;
+			lastHoverDelivery = request;
+			return Result::Delivered;
+		}
 		POINT clientPoint = native;
 		const auto previousDpi = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(target));
 		if (!previousDpi) return Result::Rejected;
@@ -1945,6 +1959,13 @@ struct Broker {
 	}
 
 	bool Handle(UINT message, const MSLLHOOKSTRUCT& mouse) noexcept {
+		if (mouse.dwExtraInfo == OwnLocalMove) {
+			return !localMove || message != WM_MOUSEMOVE || state.stop || !state.active ||
+				localMove->layout != state.layout || localMove->physicalSequence != state.physical ||
+				GetTickCount64() > localMove->deadline || !MatchesDeliveryInput(state, *localMove) ||
+				GetForegroundWindow() != state.game || !SamePoint(mouse.pt, localMove->position) ||
+				!AtPoint(localMove->position) || WindowFromPoint(localMove->position) != localMove->hit;
+		}
 		if (mouse.dwExtraInfo == OwnCursorRefresh) {
 			return !cursorRefresh || message != WM_MOUSEMOVE || state.stop || !state.active ||
 				(cursorRefresh->cursorSampleWindow && (!lastLocal || held || state.buttonToRelease)) ||
@@ -2089,7 +2110,8 @@ struct VnPointerRelay::State {
 void SetVnPointerRelayClient(DWORD client) noexcept { clientPid = client; }
 
 bool VnPointerRelay::IsPointerReturn(ULONG_PTR extraInfo) noexcept {
-	return extraInfo == OwnPointerReturn || extraInfo == OwnCursorRefresh || IsNativeButtonTag(extraInfo);
+	return extraInfo == OwnPointerReturn || extraInfo == OwnCursorRefresh || extraInfo == OwnLocalMove ||
+		IsNativeButtonTag(extraInfo);
 }
 VnPointerRelay::VnPointerRelay() noexcept = default;
 VnPointerRelay::~VnPointerRelay() {

@@ -2800,7 +2800,8 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 					relayedPress ? pressDeadline : deliveryDeadline,
 					report.message, LOWORD(data), report.position,
 					relayedPress, relay->HardwareSequence(), originalRelease};
-				if (report.localMouse && !originalRelease && (relayedPress || relayedRelease))
+				if (report.localMouse && !originalRelease &&
+					(relayedPress || relayedRelease || (relayNativeMouse && report.message == WM_MOUSEMOVE)))
 					request.unroutedHardwareSequence = report.unroutedHardwareSequence;
 				if (relay->QueueDelivery(request)) {
 					if (relayedPress && report.localMouse && relayNativeMouse) RetainLocalPressHit(at);
