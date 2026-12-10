@@ -2545,7 +2545,11 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		if (RestoreLocalCursorImage()) return true;
 		if (relayDelivery) {
 			const auto result = relay->CheckDelivery();
-			if (result == Result::Pending && GetTickCount64() <= relayDelivery->deadline) { Schedule(1); return true; }
+			const auto& pendingDelivery = *relayDelivery;
+			const auto acknowledgementDeadline = pendingDelivery.deadline +
+				(pendingDelivery.unroutedHardwareSequence && RelayedButton(pendingDelivery.message, DWORD(pendingDelivery.buttonData) << 16) ?
+					VnPointerRelay::LocalButtonAckGrace : 0);
+			if (result == Result::Pending && GetTickCount64() <= acknowledgementDeadline) { Schedule(1); return true; }
 			const auto request = *std::exchange(relayDelivery, std::nullopt);
 			if (request.nativePress) {
 				if (result != Result::Delivered) {

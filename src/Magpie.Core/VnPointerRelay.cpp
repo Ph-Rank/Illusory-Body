@@ -1421,6 +1421,26 @@ struct Broker {
 
 	VnPointerRelay::DeliveryResult DeliverMouse(const VnPointerRelay::DeliveryRequest& request) noexcept {
 		using Result = VnPointerRelay::DeliveryResult;
+		if (request.unroutedHardwareSequence && ((pendingPress && pendingPress->passedHook) ||
+			(pendingRelease && pendingRelease->passedHook))) {
+			// The hook already validated the event's recipient and pixel. Keep
+			// that hit region open while Windows applies the accepted edge.
+			const DWORD activity = state.buttonToRelease.load(std::memory_order_acquire);
+			const auto* button = TrackedButton(activity);
+			if (!button || state.stop || !state.active || state.layout != request.layout ||
+				state.physical != request.physicalSequence || GetForegroundWindow() != state.game ||
+				!MatchesDeliveryInput(state, request))
+				return Result::Outside;
+			if ((GetAsyncKeyState(button->virtualKey) < 0) != request.nativePress)
+				return GetTickCount64() <= request.deadline + VnPointerRelay::LocalButtonAckGrace ?
+					Result::Pending : Result::Outside;
+			if (!request.nativePress) {
+				auto owned = activity;
+				if (!state.buttonToRelease.compare_exchange_strong(owned, 0, std::memory_order_acq_rel))
+					return Result::Outside;
+			}
+			return Result::Delivered;
+		}
 		if ((request.originalRelease || (pendingRelease && pendingRelease->passedHook)) &&
 			request.physicalSequence == state.physical.load(std::memory_order_acquire) && MatchesDeliveryInput(state, request)) {
 			// The release reached the game while it owned capture. A successful
