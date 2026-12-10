@@ -363,6 +363,16 @@ const TrackableButton* TrackedButton(DWORD activity) noexcept {
 	return nullptr;
 }
 
+const TrackableButton* FindButtonTransition(UINT message, WORD data) noexcept {
+	for (const auto& button : TrackableButtons)
+		if ((message == button.down || message == button.up) && data == button.data) return &button;
+	return nullptr;
+}
+
+uint32_t ButtonBit(const TrackableButton* button) noexcept {
+	return 1u << (button - TrackableButtons);
+}
+
 bool MatchesNativeInput(const Shared& state, DWORD hardware, DWORD deferred) noexcept {
 	return deferred ? state.physical == deferred && state.deferredPhysical == deferred :
 		state.hardwareSequence == hardware;
@@ -547,7 +557,7 @@ struct Broker {
 	ULONGLONG localAllowedAt = 0;
 	std::optional<View> lastCompleteView;
 	std::optional<VnPointerRelay::DeliveryRequest> lastHoverDelivery;
-	uint32_t held = 0, skippedPresses = 0;
+	uint32_t held = 0, skippedPresses = 0, bufferedLocalButtons = 0;
 	ULONGLONG mostRecentPress = 0;
 	DWORD currentLayout = 0;
 	struct ObservedMove {
@@ -1472,7 +1482,7 @@ struct Broker {
 		lastLocal.reset();
 		localMotion.reset();
 		lastHoverDelivery.reset();
-		held = skippedPresses = 0;
+		held = skippedPresses = bufferedLocalButtons = 0;
 		state.physicalEvent.store(message, std::memory_order_relaxed);
 		state.physical.fetch_add(1, std::memory_order_release);
 		SetEvent(notify);
@@ -1576,10 +1586,11 @@ struct Broker {
 		auto& pointer = local ? lastLocal : lastRemote;
 
 		POINT logical = proposed;
-		uint32_t bit = 0;
-		bool down = false, up = false;
-		switch (message) {
-		case WM_MOUSEMOVE:
+		const auto* button = FindButtonTransition(message, mouseData);
+		const uint32_t bit = button ? ButtonBit(button) : 0;
+		const bool down = button && message == button->down;
+		const bool up = button && message == button->up;
+		if (message == WM_MOUSEMOVE) {
 			if (!local && !InPicture(logical, view)) {
 				// Preserve the Windows desktop's own hit-testing and coordinates.
 				// Its captured cursor is redundant while a remote pointer is active.
@@ -1593,19 +1604,8 @@ struct Broker {
 				if (GetPhysicalCursorPos(&origin) && !PtInRect(&view.picture, origin))
 					HideDesktopCursor();
 			}
-			break;
-		case WM_LBUTTONDOWN: bit = 1; down = true; break;
-		case WM_LBUTTONUP: bit = 1; up = true; break;
-		case WM_RBUTTONDOWN: bit = 2; down = true; break;
-		case WM_RBUTTONUP: bit = 2; up = true; break;
-		case WM_MBUTTONDOWN: bit = 4; down = true; break;
-		case WM_MBUTTONUP: bit = 4; up = true; break;
-		case WM_XBUTTONDOWN: bit = mouseData == XBUTTON1 ? 8 : 16; down = true; break;
-		case WM_XBUTTONUP: bit = mouseData == XBUTTON1 ? 8 : 16; up = true; break;
-		case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: break;
-		default: return false;
-		}
-		if (message != WM_MOUSEMOVE) {
+		} else {
+			if (!button && message != WM_MOUSEWHEEL && message != WM_MOUSEHWHEEL) return false;
 			if (skippedPresses & bit) {
 				if (up) skippedPresses &= ~bit;
 				return true;
@@ -1624,7 +1624,7 @@ struct Broker {
 		const auto next = state.written.load(std::memory_order_relaxed);
 		const auto waiting = next - state.seen.load(std::memory_order_acquire);
 		if (down && !waiting && !state.buttonToRelease && now - mostRecentPress > VnPointerRelay::MaxPressAge)
-			held = 0;
+			held = bufferedLocalButtons = 0;
 		if (message == WM_MOUSEMOVE && !waiting && !held && pointer && SamePoint(*pointer, logical)) {
 			// Absolute button packets can begin with a redundant move. Keep the
 			// verified native point available to Windows for the following press.
@@ -1638,6 +1638,7 @@ struct Broker {
 				// A release cannot be lost after the corresponding press reached
 				// the renderer. Cancel the outstanding relay if even its slots fill.
 				held &= ~bit;
+				bufferedLocalButtons &= ~bit;
 				state.queueOverflow.fetch_add(1, std::memory_order_release);
 				SetEvent(notify);
 			}
@@ -1645,7 +1646,8 @@ struct Broker {
 		}
 		// Keep an original button transition when Windows already targets the
 		// verified game pixel. A queued older report still requires remapping.
-		const bool originalButton = originalAllowed && !waiting && ((down && !held && !state.buttonToRelease) || up) &&
+		const bool pairedRelease = local && up && (bufferedLocalButtons & bit);
+		const bool originalButton = originalAllowed && !pairedRelease && !waiting && ((down && !held && !state.buttonToRelease) || up) &&
 			CanPassOriginalButton(message, mouseData, physical, logical, view, up);
 		if (originalButton && down) {
 			state.buttonToRelease.store(MAKELONG(message, mouseData), std::memory_order_release);
@@ -1660,9 +1662,14 @@ struct Broker {
 		SetEvent(notify);
 		if (down) {
 			held |= bit;
+			if (local && !originalButton) bufferedLocalButtons |= bit;
+			else bufferedLocalButtons &= ~bit;
 			mostRecentPress = now;
 		}
-		if (up) held &= ~bit;
+		if (up) {
+			held &= ~bit;
+			bufferedLocalButtons &= ~bit;
+		}
 		return !originalButton;
 	}
 
@@ -1884,6 +1891,17 @@ struct Broker {
 		return true;
 	}
 
+	bool QueuePairedLocalRelease(UINT message, const MSLLHOOKSTRUCT& mouse, ULONGLONG now) noexcept {
+		if (!bufferedLocalButtons || !lastLocal || localDesktopExit || desktopRelease || state.stop || !state.active)
+			return false;
+		const auto* button = FindButtonTransition(message, HIWORD(mouse.mouseData));
+		if (!button || message != button->up || !(bufferedLocalButtons & held & ButtonBit(button))) return false;
+		const auto view = ReadViewForInput(now, true);
+		if (!view || !view->active || view->layout != currentLayout || now - view->time > Lease ||
+			GetForegroundWindow() != state.game) return false;
+		return RouteLocalMouse(message, mouse, std::nullopt, *view, now).value_or(false);
+	}
+
 	bool Handle(UINT message, const MSLLHOOKSTRUCT& mouse) noexcept {
 		if (mouse.dwExtraInfo == OwnCursorRefresh) {
 			return !cursorRefresh || message != WM_MOUSEMOVE || state.stop || !state.active ||
@@ -1908,7 +1926,11 @@ struct Broker {
 			if (message == WM_MOUSEMOVE && GetPhysicalCursorPos(&before)) origin = before;
 			remoteDesktopExit.reset();
 			RequestDesktopCursorRestore();
-			state.lastHardwareTime.store(GetTickCount64(), std::memory_order_relaxed);
+			const auto now = GetTickCount64();
+			state.lastHardwareTime.store(now, std::memory_order_relaxed);
+			// A release queued behind its local press must not invalidate the
+			// press while Windows is still applying it.
+			if (QueuePairedLocalRelease(message, mouse, now)) return true;
 			const DWORD sequence = state.hardwareSequence.fetch_add(1, std::memory_order_release) + 1;
 			if (message == WM_MOUSEMOVE) hardwareMotionSequence = sequence;
 		}
@@ -1957,7 +1979,7 @@ struct Broker {
 			lastRemote.reset();
 			lastLocal.reset();
 			localMotion.reset();
-			held = skippedPresses = 0;
+			held = skippedPresses = bufferedLocalButtons = 0;
 			return false;
 		}
 		if (currentLayout != view->layout) {
@@ -1965,7 +1987,7 @@ struct Broker {
 			lastRemote.reset();
 			lastLocal.reset();
 			localMotion.reset();
-			held = skippedPresses = 0;
+			held = skippedPresses = bufferedLocalButtons = 0;
 		}
 		if (!(mouse.flags & LLMHF_INJECTED)) {
 			if (hardware) {
