@@ -21,6 +21,7 @@ constexpr size_t EchoCapacity = 16;
 constexpr ULONGLONG Lease = 110;
 constexpr ULONGLONG PhysicalMoveLease = 24, HeldMoveLease = 180;
 constexpr ULONGLONG CursorPlacementLifetime = 42;
+constexpr ULONGLONG LocalReleaseWait = 18;
 constexpr ULONG_PTR OwnTouchMask = 0xFFFFFF00;
 constexpr ULONG_PTR OwnTouchValue = 0xFF515700;
 constexpr ULONG_PTR TouchMouseFlag = 0x80;
@@ -567,6 +568,14 @@ struct Broker {
 		HardwareMotion latest;
 	};
 	std::optional<LocalMotion> localMotion;
+	struct LocalRelease {
+		UINT message;
+		DWORD data;
+		POINT physical;
+		DWORD inputTime, layout, physicalSequence, unroutedSequence;
+		ULONGLONG deadline;
+	};
+	std::optional<LocalRelease> localRelease;
 	struct LocalDesktopExit {
 		POINT point;
 		HWND hit;
@@ -862,7 +871,7 @@ struct Broker {
 	}
 
 	void ObserveRawMove(HRAWINPUT input) noexcept {
-		if (!localMotion && !deferredMove && !remoteDesktopCursorHidden) return;
+		if (!localMotion && !localRelease && !deferredMove && !remoteDesktopCursorHidden) return;
 
 		RAWINPUT raw{};
 		UINT size = sizeof(raw);
@@ -873,6 +882,17 @@ struct Broker {
 		RequestDesktopCursorRestore();
 
 		const bool absolute = (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) != 0;
+		const bool confirmsRelease = MatchesLocalRelease(mouse.usButtonFlags, DWORD(GetMessageTime()));
+		if (confirmsRelease && !absolute && !mouse.lLastX && !mouse.lLastY) {
+			// The raw release precedes the buffered motion even when the
+			// low-level hook reported the two in the opposite order.
+			FlushLocalRelease(false);
+			return;
+		}
+		const auto finishRelease = wil::scope_exit([&] {
+			// Motion and release in one device report belong to the moved point.
+			if (confirmsRelease) FlushLocalRelease(true);
+		});
 		const POINT absolutePoint = absolute ? Win32Helper::AbsoluteRawMousePoint(mouse) : POINT{};
 		const auto matchesAbsolute = [&](POINT proposed) {
 			return !absolute || (std::abs(int64_t(absolutePoint.x) - proposed.x) <= 2 &&
@@ -1191,7 +1211,8 @@ struct Broker {
 		DWORD wait = 70;
 		if (deferredMove)
 			wait = now < deferredMove->deadline ? DWORD(deferredMove->deadline - now) : 0;
-		if (localMotion) wait = std::min(wait, now < localMotion->deadline ? DWORD(localMotion->deadline - now) : 0);
+		if (localRelease) wait = std::min(wait, now < localRelease->deadline ? DWORD(localRelease->deadline - now) : 0);
+		else if (localMotion) wait = std::min(wait, now < localMotion->deadline ? DWORD(localMotion->deadline - now) : 0);
 		if (localDesktopExit) wait = std::min(wait, 2ul);
 		if (now < localCursorMaskUntil) wait = std::min(wait, DWORD(localCursorMaskUntil - now));
 		if (desktopCursorRefreshAt)
@@ -1571,6 +1592,7 @@ struct Broker {
 		lastRemote.reset();
 		lastLocal.reset();
 		localMotion.reset();
+		localRelease.reset();
 		lastHoverDelivery.reset();
 		held = skippedPresses = 0;
 		state.physicalEvent.store(message, std::memory_order_relaxed);
@@ -1713,7 +1735,8 @@ struct Broker {
 
 		const auto next = state.written.load(std::memory_order_relaxed);
 		const auto waiting = next - state.seen.load(std::memory_order_acquire);
-		if (down && !waiting && !state.buttonToRelease && now - mostRecentPress > VnPointerRelay::MaxPressAge)
+		const auto maxPressAge = local ? VnPointerRelay::LocalMaxPressAge : VnPointerRelay::MaxPressAge;
+		if (down && !waiting && !state.buttonToRelease && now - mostRecentPress > maxPressAge)
 			held = 0;
 		if (message == WM_MOUSEMOVE && !waiting && !held && pointer && SamePoint(*pointer, logical)) {
 			// Absolute button packets can begin with a redundant move. Keep the
@@ -1758,6 +1781,36 @@ struct Broker {
 			held &= ~bit;
 		}
 		return !originalButton;
+	}
+
+	bool MatchesLocalRelease(USHORT flags, DWORD inputTime) const noexcept {
+		if (!localRelease) return false;
+		const auto& release = *localRelease;
+		const auto* button = FindButtonTransition(release.message, HIWORD(release.data));
+		const auto elapsed = LONG(inputTime - release.inputTime);
+		return button && elapsed >= 0 && elapsed <= 32 &&
+			(flags & (uint32_t(RI_MOUSE_LEFT_BUTTON_UP) << (2 * (button - TrackableButtons))));
+	}
+
+	void FlushLocalRelease(bool finishMotion) noexcept {
+		if (!localRelease) return;
+		const auto release = *std::exchange(localRelease, std::nullopt);
+		const auto now = GetTickCount64();
+		const auto view = ReadViewForInput(now, true);
+		if (!view || !view->active || !view->IsFresh(now) || view->layout != release.layout || !lastLocal ||
+			state.stop || state.physical != release.physicalSequence ||
+			state.unroutedHardwareSequence != release.unroutedSequence || GetForegroundWindow() != state.game) return;
+		if (finishMotion) CommitUnverifiedLocalMotion();
+		if (lastLocal) QueueLogicalInput(release.message, release.data, *lastLocal, release.physical, *view, now, true);
+	}
+
+	void AdvanceLocalMotion() noexcept {
+		const auto now = GetTickCount64();
+		if (localRelease) {
+			if (now >= localRelease->deadline) FlushLocalRelease(true);
+		} else if (localMotion && now >= localMotion->deadline) {
+			CommitUnverifiedLocalMotion();
+		}
 	}
 
 	void CommitUnverifiedLocalMotion() noexcept {
@@ -1937,6 +1990,14 @@ struct Broker {
 		if (!rawMouse || lastRemote || now < localAllowedAt || remoteDesktopCursorHidden ||
 			(desktopCursorRefreshAt && !desktopCursorRefreshFromLocalSample) || deferredMove || pendingReturn) return std::nullopt;
 		if (message != WM_MOUSEMOVE) {
+			FlushLocalRelease(true);
+			const auto* button = FindButtonTransition(message, HIWORD(mouse.mouseData));
+			if (button && message == button->up && localMotion && lastLocal && (held & ButtonBit(*button))) {
+				localRelease = LocalRelease{message, mouse.mouseData, mouse.pt, mouse.time, view.layout,
+					state.physical.load(std::memory_order_relaxed), state.unroutedHardwareSequence.load(std::memory_order_relaxed),
+					now + LocalReleaseWait};
+				return true;
+			}
 			CommitUnverifiedLocalMotion();
 			if (HoldDesktopButton(message, mouse.mouseData)) return true;
 			if (deferredMove) return std::nullopt;
@@ -2069,6 +2130,7 @@ struct Broker {
 			lastRemote.reset();
 			lastLocal.reset();
 			localMotion.reset();
+			localRelease.reset();
 			held = skippedPresses = 0;
 			return false;
 		}
@@ -2077,6 +2139,7 @@ struct Broker {
 			lastRemote.reset();
 			lastLocal.reset();
 			localMotion.reset();
+			localRelease.reset();
 			held = skippedPresses = 0;
 		}
 		if (!(mouse.flags & LLMHF_INJECTED)) {
@@ -2446,8 +2509,7 @@ static int RunRelay(HWND picture, DWORD pid, HANDLE mapping, HANDLE event, HANDL
 			}
 			if (!shared->stop && (wait == WAIT_OBJECT_0 + 2 || broker.pendingPress || broker.pendingRelease)) broker.DispatchCommands();
 			broker.RestoreDesktopCursorAfterInput();
-			if (broker.localMotion && GetTickCount64() >= broker.localMotion->deadline)
-				broker.CommitUnverifiedLocalMotion();
+			broker.AdvanceLocalMotion();
 			broker.ConfirmDeferredReturn();
 			broker.AdvanceDeferredMove();
 			broker.AdvanceDesktopExit();

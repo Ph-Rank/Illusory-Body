@@ -2658,7 +2658,10 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		const auto button = RelayedButton(report.message, report.data);
 		const bool down = report.message == WM_LBUTTONDOWN || report.message == WM_RBUTTONDOWN ||
 			report.message == WM_MBUTTONDOWN || report.message == WM_XBUTTONDOWN;
-		const auto pressDeadline = report.enqueuedAt + VnPointerRelay::MaxPressAge;
+		// A local press retains its scoped pixel while Windows queues and
+		// validates the injection, including under high renderer load.
+		const auto pressDeadline = report.enqueuedAt +
+			(report.localMouse ? VnPointerRelay::LocalMaxPressAge : VnPointerRelay::MaxPressAge);
 		if (down && !report.originalButton && GetTickCount64() > pressDeadline) {
 			// A stale press can outlive the user's release. Do not turn it into a drag.
 			relayedInput.pop_front();
