@@ -389,6 +389,21 @@ bool MatchesDeliveryInput(const Shared& state, const VnPointerRelay::DeliveryReq
 		MatchesNativeInput(state, request.hardwareSequence, 0);
 }
 
+std::optional<INPUT> PointerPacket(POINT target) noexcept {
+	const int width = GetSystemMetrics(SM_CXVIRTUALSCREEN), height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+	if (width <= 0 || height <= 0) return std::nullopt;
+	const auto normalize = [](LONG value, int first, int size) {
+		return LONG(std::clamp<int64_t>(((int64_t(value) - first) * 65536 + 16384) / size, 0, 65535));
+	};
+	INPUT input{};
+	input.type = INPUT_MOUSE;
+	input.mi.dx = normalize(target.x, GetSystemMetrics(SM_XVIRTUALSCREEN), width);
+	input.mi.dy = normalize(target.y, GetSystemMetrics(SM_YVIRTUALSCREEN), height);
+	input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE_NOCOALESCE;
+	input.mi.dwExtraInfo = OwnPointerReturn;
+	return input;
+}
+
 // Sending a mouse button event can wait for the low-level hook installed
 // by this process. A separate worker keeps the hook responsive.
 class NativeButtonDispatch {
@@ -477,7 +492,21 @@ private:
 				GetPhysicalCursorPos(&cursor) && cursor.x == request.position.x && cursor.y == request.position.y &&
 				WindowFromPoint(cursor) == request.hit;
 		}
-		dispatch._inserted.store(valid && SendInput(1, &job.packet, sizeof(job.packet)) == 1, std::memory_order_relaxed);
+		bool inserted = false;
+		if (valid) {
+			auto pointer = job.request && job.request->nativePress && job.request->unroutedHardwareSequence ?
+				PointerPacket(job.request->position) : std::nullopt;
+			if (pointer) {
+				// Games may use the last mouse move as their click location.
+				// Put the exact source pixel ahead of the press in the native queue.
+				pointer->mi.dwExtraInfo = job.packet.mi.dwExtraInfo;
+				INPUT packets[] = {*pointer, job.packet};
+				inserted = SendInput(ARRAYSIZE(packets), packets, sizeof(INPUT)) == ARRAYSIZE(packets);
+			} else {
+				inserted = SendInput(1, &job.packet, sizeof(INPUT)) == 1;
+			}
+		}
+		dispatch._inserted.store(inserted, std::memory_order_relaxed);
 		dispatch._completed.store(submission, std::memory_order_release);
 	}
 
@@ -1016,21 +1045,6 @@ struct Broker {
 		return GetPhysicalCursorPos(&actual) && actual.x == expected.x && actual.y == expected.y;
 	}
 
-	static std::optional<INPUT> PointerPacket(POINT target) noexcept {
-		const int width = GetSystemMetrics(SM_CXVIRTUALSCREEN), height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-		if (width <= 0 || height <= 0) return std::nullopt;
-		const auto normalize = [](LONG value, int first, int size) {
-			return LONG(std::clamp<int64_t>(((int64_t(value) - first) * 65536 + 16384) / size, 0, 65535));
-		};
-		INPUT input{};
-		input.type = INPUT_MOUSE;
-		input.mi.dx = normalize(target.x, GetSystemMetrics(SM_XVIRTUALSCREEN), width);
-		input.mi.dy = normalize(target.y, GetSystemMetrics(SM_YVIRTUALSCREEN), height);
-		input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE_NOCOALESCE;
-		input.mi.dwExtraInfo = OwnPointerReturn;
-		return input;
-	}
-
 	static bool SendPointer(POINT target) noexcept {
 		auto input = PointerPacket(target);
 		return input && SendInput(1, &*input, sizeof(INPUT)) == 1;
@@ -1309,13 +1323,17 @@ struct Broker {
 		return NativeButtonTag | (++nativeButtonSequence & NativeButtonSequenceMask);
 	}
 
+	bool ScopedButtonTargetCurrent(const VnPointerRelay::DeliveryRequest& request, DWORD activity, POINT point) const noexcept {
+		return SamePoint(point, request.position) && GetTickCount64() <= request.deadline &&
+			!state.stop && state.active && state.layout == request.layout && state.buttonToRelease == activity &&
+			MatchesDeliveryInput(state, request) && state.physical == request.physicalSequence &&
+			GetForegroundWindow() == state.game && AtPoint(request.position) && WindowFromPoint(request.position) == request.hit;
+	}
+
 	bool AcceptScopedButton(const VnPointerRelay::DeliveryRequest& request, DWORD activity, bool& seen,
 		UINT message, const MSLLHOOKSTRUCT& mouse) noexcept {
 		if (seen || message != request.message || HIWORD(mouse.mouseData) != request.buttonData ||
-			!SamePoint(mouse.pt, request.position) || GetTickCount64() > request.deadline ||
-			state.stop || !state.active || state.layout != request.layout || state.buttonToRelease != activity ||
-			!MatchesDeliveryInput(state, request) || state.physical != request.physicalSequence ||
-			GetForegroundWindow() != state.game || !AtPoint(request.position) || WindowFromPoint(request.position) != request.hit)
+			!ScopedButtonTargetCurrent(request, activity, mouse.pt))
 			return false;
 		seen = true;
 		return true;
@@ -1339,7 +1357,11 @@ struct Broker {
 		}
 		if (pendingPress && mouse.dwExtraInfo == pendingPress->tag) {
 			const auto& request = pendingPress->request;
-			return AcceptScopedButton(request, MAKELONG(request.message, request.buttonData), pendingPress->passedHook, message, mouse);
+			const DWORD activity = MAKELONG(request.message, request.buttonData);
+			if (message == WM_MOUSEMOVE)
+				return request.unroutedHardwareSequence && !pendingPress->passedHook &&
+					ScopedButtonTargetCurrent(request, activity, mouse.pt);
+			return AcceptScopedButton(request, activity, pendingPress->passedHook, message, mouse);
 		}
 		if (pendingRelease && mouse.dwExtraInfo == pendingRelease->tag) {
 			const auto* button = TrackedButton(pendingRelease->activity);
