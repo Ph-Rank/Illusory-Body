@@ -27,6 +27,8 @@ using namespace Windows::Graphics::DirectX::Direct3D11;
 
 namespace Magpie {
 
+static constexpr int CapturePoolDepth = 4;
+
 std::optional<POINT> GraphicsCaptureFrameSource::BitmapGridCropOrigin() const noexcept {
 	const auto& window = ScalingWindow::Get();
 	const HWND source = window.SrcTracker().Handle();
@@ -207,9 +209,12 @@ FrameSourceState GraphicsCaptureFrameSource::_Update() noexcept {
 		if (!frame) {
 			return FrameSourceState::Waiting;
 		}
-		// Read the newest frame to avoid displaying stale captures under load.
-		while (auto next = _captureFramePool.TryGetNextFrame()) {
-			frame = std::move(next);
+		// Bound the drain by the pool depth. A busy producer must not
+		// monopolize the worker when a stop or a resize is pending.
+		for (int i = 1; i < CapturePoolDepth; ++i) {
+			auto newer = _captureFramePool.TryGetNextFrame();
+			if (!newer) break;
+			frame = std::move(newer);
 		}
 		const auto visible = frame.ContentSize();
 		if (visible.Width < int(_frameBox.right) || visible.Height < int(_frameBox.bottom)) {
@@ -547,16 +552,21 @@ bool GraphicsCaptureFrameSource::_StartCapture() noexcept {
 			winrt::DirectXPixelFormat::B8G8R8A8UIntNormalized;
 		const winrt::SizeInt32 size{ (int)_frameBox.right, (int)_frameBox.bottom };
 		if (options.isolatedCapture) {
-			// Capture shutdown can wait for callbacks after the game exits. Keep
-			// their delivery independent of the backend STA, which closes the session.
-			_captureFramePool = winrt::Direct3D11CaptureFramePool::CreateFreeThreaded(_wrappedD3DDevice, format, 4, size);
-			_captureFramePool.FrameArrived([backend = GetCurrentThreadId()](const auto&, const auto&) {
+			if (const HRESULT failure = Retirement::TakeFailure(); FAILED(failure))
+				Logger::Get().ComError("An earlier capture could not shut down cleanly", failure);
+			_retirement = Retirement::Reserve();
+			if (!_retirement) {
+				Logger::Get().Error("Capture shutdown is unavailable or the previous sessions are still closing");
+				return false;
+			}
+			_captureFramePool = winrt::Direct3D11CaptureFramePool::CreateFreeThreaded(_wrappedD3DDevice, format, CapturePoolDepth, size);
+			_frameArrived = _captureFramePool.FrameArrived([backend = GetCurrentThreadId()](const auto&, const auto&) {
 				PostThreadMessageW(backend, WM_NULL, 0, 0);
 			});
 		} else {
-			_captureFramePool = winrt::Direct3D11CaptureFramePool::Create(_wrappedD3DDevice, format, 4, size);
+			_captureFramePool = winrt::Direct3D11CaptureFramePool::Create(_wrappedD3DDevice, format, CapturePoolDepth, size);
 			// The backend receives a dispatcher message whenever a frame is ready.
-			_captureFramePool.FrameArrived([](const auto&, const auto&) {});
+			_frameArrived = _captureFramePool.FrameArrived([](const auto&, const auto&) {});
 		}
 
 		_captureSession = _captureFramePool.CreateCaptureSession(_captureItem);
@@ -612,6 +622,17 @@ bool GraphicsCaptureFrameSource::_StartCapture() noexcept {
 }
 
 void GraphicsCaptureFrameSource::_StopCapture() noexcept {
+	if (_frameArrived) {
+		_captureFramePool.FrameArrived(*_frameArrived);
+		_frameArrived.reset();
+	}
+	if (_retirement) {
+		// No checked-out frame or callback owns renderer state at this point.
+		// Flush the last texture copy before the free-threaded pool retires.
+		if (_captureSession) _deviceResources->GetD3DDC()->Flush();
+		Retirement::Submit(std::move(_retirement), std::move(_captureSession), std::move(_captureFramePool));
+		return;
+	}
 	const auto close = [](auto object, const char* operation) noexcept {
 		if (!object) return;
 		try { object.Close(); }
