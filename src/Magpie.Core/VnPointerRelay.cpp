@@ -1495,10 +1495,10 @@ struct Broker {
 		}
 
 		if (request.message != WM_MOUSEMOVE) {
-			POINT current{};
+			POINT confirmedPoint{};
 			if (state.stop || !state.active || state.layout != request.layout || GetTickCount64() > request.deadline ||
-				GetForegroundWindow() != state.game || !GetPhysicalCursorPos(&current) ||
-				(!SamePoint(native, current) && !(delivery && delivery->OwnsTransition(native, current, state.localGameCursorMasked))) ||
+				GetForegroundWindow() != state.game || !GetPhysicalCursorPos(&confirmedPoint) ||
+				(!SamePoint(native, confirmedPoint) && !(delivery && delivery->OwnsTransition(native, confirmedPoint, state.localGameCursorMasked))) ||
 				request.physicalSequence != state.physical.load(std::memory_order_acquire)) return Result::Outside;
 			return request.nativePress ? DeliverNativePress(request) : DeliverButtonRelease(request);
 		}
