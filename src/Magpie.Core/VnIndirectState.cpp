@@ -30,6 +30,9 @@ bool Check(HRESULT status, const char* operation) noexcept {
 	return true;
 }
 
+// Matches the 4x4 grid of rectangles and the final dense flag in VnRegionGeometry.hlsli.
+constexpr uint32_t ComparisonWords = 16u * 4u + 1u;
+
 bool CreateShader(ID3D11Device* device, std::span<const BYTE> code, ID3D11ComputeShader** out) noexcept {
 	return Check(device->CreateComputeShader(code.data(), code.size(), nullptr, out), "Create VN GPU plan shader");
 }
@@ -180,7 +183,7 @@ bool VnIndirectState::_Initialize(ID3D11DeviceContext* context, ID3D11Texture2D*
 		|| !CreateShader(device.Get(), VnProbeTilesCS, &candidate._probeShader)
 		|| !CreateShader(device.Get(), VnCompareTilesCS, &candidate._compareShader)
 		|| !CreateShader(device.Get(), planCode, &candidate._planShader)
-		|| !candidate._CreatePlanBuffer(device.Get(), 17 * sizeof(uint32_t), false, false, candidate._bounds)
+		|| !candidate._CreatePlanBuffer(device.Get(), ComparisonWords * sizeof(uint32_t), false, false, candidate._bounds)
 		|| !candidate._CreatePlanBuffer(device.Get(), 3 * sizeof(uint32_t), true, true, candidate._compareArguments)
 		|| !candidate._CreatePlanBuffer(device.Get(), passes * VnDirtyGraph::OriginWords * 4u, true, false, candidate._origins)
 		|| !candidate._CreatePlanBuffer(device.Get(), passes * 3 * sizeof(uint32_t), true, true, candidate._arguments)) {
@@ -207,11 +210,11 @@ bool VnIndirectState::_Initialize(ID3D11DeviceContext* context, ID3D11Texture2D*
 		return false;
 	}
 
-	// Optional staging of four bounds and the dense-frame decision only.
+	// Optional staging of sixteen bounds plus the dense-frame decision.
 	D3D11_BUFFER_DESC readback{};
 	readback.Usage = D3D11_USAGE_STAGING;
 	readback.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-	readback.ByteWidth = 17 * sizeof(uint32_t);
+	readback.ByteWidth = ComparisonWords * sizeof(uint32_t);
 	Check(device->CreateBuffer(&readback, nullptr, &candidate._boundsReadback), "Create VN comparison readback");
 	*this = std::move(candidate);
 	return true;
@@ -252,8 +255,10 @@ public:
 		D3D11_MAPPED_SUBRESOURCE mapped{};
 		if (FAILED(s._context->Map(s._boundsReadback.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return {};
 		const auto* bounds = static_cast<const uint32_t*>(mapped.pData);
-		// A nonempty quadrant always has a positive exclusive right edge.
-		const bool empty = !(bounds[2] | bounds[6] | bounds[10] | bounds[14] | bounds[16]);
+		// A nonempty cell always has a positive exclusive right edge.
+		uint32_t changed = bounds[ComparisonWords - 1u];
+		for (uint32_t i = 2; i < ComparisonWords; i += 4) changed |= bounds[i];
+		const bool empty = changed == 0;
 		s._context->Unmap(s._boundsReadback.Get(), 0);
 		prepared = true;
 		return empty;

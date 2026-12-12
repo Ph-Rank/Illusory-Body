@@ -129,27 +129,54 @@ void Plan(uint3 group : SV_GroupID) {
     const uint passIndex = group.x;
     const uint depth = (passIndex == NetworkPasses() + FitPasses) ? 4u : 1u;
     const int4 canvas = int4(0, 0, SourceSize);
-    if (Decisions[16] != 0u) {
+    if (Decisions[DenseWord] != 0u) {
         DirectPlan(passIndex, PassFootprint(passIndex, canvas), depth);
         return;
     }
-    int4 bins[4];
-    [unroll] for (uint slot = 0; slot < 4; ++slot) bins[slot] = 0;
+    // Group the same dirty tiles in quadrants, four bands by row or
+    // column, or up to four individual occupied cells. Every pass makes
+    // the same choice in source space before expanding its own filters.
+    int4 candidates[16];
+    [unroll] for (uint k = 0; k < 16; ++k) candidates[k] = 0;
     int4 envelope = 0;
-    uint count = 0;
-    uint separateArea = 0;
-    [unroll] for (uint i = 0; i < 4; ++i) {
+    uint occupied = 0;
+    [loop] for (uint i = 0; i < 16u; ++i) {
         const uint p = i * 4u;
-        int4 r = int4(Decisions[p], Decisions[p + 1], Decisions[p + 2], Decisions[p + 3]);
-        if (r.x >= 0) {
-            bins[count++] = r;
-            envelope = Enclose(envelope, r);
-            separateArea += Area(InGroups(Expand(r, 16, int2(SourceSize)), 16));
+        const int4 r = int4(Decisions[p], Decisions[p + 1], Decisions[p + 2], Decisions[p + 3]);
+        if (r.z == 0) continue;
+        const uint quadrant = ((i >> 1u) & 1u) | ((i >> 2u) & 2u);
+        const uint row = 4u + (i >> 2u);
+        const uint column = 8u + (i & 3u);
+        candidates[quadrant] = Enclose(candidates[quadrant], r);
+        candidates[row] = Enclose(candidates[row], r);
+        candidates[column] = Enclose(candidates[column], r);
+        if (occupied < 4u) candidates[12u + occupied] = r;
+        ++occupied;
+        envelope = Enclose(envelope, r);
+    }
+    if (occupied <= 1u) {
+        DirectPlan(passIndex, occupied ? PassFootprint(passIndex, envelope) : 0, depth);
+        return;
+    }
+    uint best = 0;
+    uint separateArea = 0xffffffffu;
+    [loop] for (uint first = 0; first < (occupied <= 4u ? 16u : 12u); first += 4u) {
+        uint cost = 0;
+        [unroll] for (uint j = 0; j < 4u; ++j) {
+            const int4 r = candidates[first + j];
+            if (r.z > 0) cost += Area(InGroups(Expand(r, 16, int2(SourceSize)), 16));
+        }
+        if (cost < separateArea) {
+            separateArea = cost;
+            best = first;
         }
     }
-    if (count == 0u) {
-        DirectPlan(passIndex, 0, depth);
-        return;
+    int4 bins[4];
+    uint count = 0;
+    [unroll] for (uint j = 0; j < 4u; ++j) {
+        bins[j] = 0;
+        int4 chosen = candidates[best + j];
+        if (chosen.z > 0) bins[count++] = chosen;
     }
     // These costs select a schedule only. A missed sample or an inaccurate
     // proxy can increase work but can never mark changed pixels as unchanged.

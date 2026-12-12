@@ -13,8 +13,8 @@ groupshared uint SampleChanges[4];
 [numthreads(8, 8, 1)]
 void Probe(uint3 thread : SV_GroupThreadID, uint index : SV_GroupIndex) {
     // Exactly one probe group precedes every comparison. Start each
-    // quadrant empty before the tile dispatch atomically expands it.
-    if (index < 16) Bounds[index] = (index & 2u) ? 0u : 0xffffffffu;
+    // cell empty before the tile dispatch atomically expands it.
+    Bounds[index] = (index & 2u) ? 0u : 0xffffffffu;
     if (index < 4) SampleChanges[index] = 0;
     GroupMemoryBarrierWithGroupSync();
     const uint2 p = min((thread.xy * 2u + 1u) * SourceSize / 16u, SourceSize - 1u);
@@ -27,7 +27,7 @@ void Probe(uint3 thread : SV_GroupThreadID, uint index : SV_GroupIndex) {
         uint spread = 0;
         [unroll] for (uint i = 0; i < 4; ++i) spread += uint(SampleChanges[i] >= 5u);
         bool dense = spread >= 3;
-        Bounds[16] = uint(dense);
+        Bounds[DenseWord] = uint(dense);
         CompareArguments.Store3(0, uint3(dense ? uint2(0, 0) : (SourceSize + 15u) / 16u, 1));
     }
 }

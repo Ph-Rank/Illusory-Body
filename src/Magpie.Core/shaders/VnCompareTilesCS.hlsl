@@ -34,8 +34,11 @@ void Compare(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint ind
     if (index == 0 && TileChanged != 0u) {
         const uint2 farCorner = min(tileStart + 16u, SourceSize);
         const uint2 grid = (SourceSize + 15u) / 16u;
-        const uint quadrant = uint(group.x >= (grid.x + 1u) / 2u) + 2u * uint(group.y >= (grid.y + 1u) / 2u);
-        const uint offset = quadrant * 4u;
+        // floor(4 * group / grid) without division. Rounding an odd
+        // dimension must preserve the original quadrant boundary.
+        const uint2 p = group.xy * 4u;
+        const uint2 cell = uint2(p >= grid) + uint2(p >= grid * 2u) + uint2(p >= grid * 3u);
+        const uint offset = 4u * (cell.y * 4u + cell.x);
         InterlockedMin(Bounds[offset], tileStart.x);
         InterlockedMin(Bounds[offset + 1], tileStart.y);
         InterlockedMax(Bounds[offset + 2], farCorner.x);
