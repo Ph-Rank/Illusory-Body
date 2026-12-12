@@ -83,6 +83,9 @@ def exercise(args, case, model, work, inputs, target, label, variant, count):
     destination = work / case / model / label
     command = [str(args.lab), "--adapter", args.adapter, str(work), model, str(inputs),
                str(destination), *map(str, target), str(count), args.precision, "--sequence-" + variant]
+    # Use the original RGBA graph as the oracle. For timings keep both formats identical.
+    if args.bgra and (variant == "regions" or count):
+        command[-1] += "-bgra"
     result = subprocess.run(command, capture_output=True, timeout=300)
     destination.with_suffix(".log").write_bytes(result.stdout + b"\n" + result.stderr)
     result.check_returncode()
@@ -217,6 +220,7 @@ def main():
     parser.add_argument("--effects", required=True, type=lambda p: Path(p).resolve(strict=True))
     parser.add_argument("--output", required=True, type=lambda p: Path(p).resolve())
     parser.add_argument("--check-capture", action="store_true", help="Verify BGRA, alpha and confirmed grid transitions instead of animated cases")
+    parser.add_argument("--bgra", action="store_true", help="Compare BGRA regional updates against original RGBA frames")
     parser.add_argument("--model", choices=NETWORKS, action="append")
     parser.add_argument("--case", choices=SIZES, action="append")
     parser.add_argument("--precision", choices=("native", "fp32"), default="native")
@@ -225,6 +229,8 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.laps <= 200:
         parser.error("Expected 0..200 laps")
+    if args.check_capture and args.bgra:
+        parser.error("--check-capture already tests both formats")
     if args.check_capture and (args.case or args.laps):
         parser.error("Capture verification cannot select animated cases or timing laps")
     if args.output == args.effects or args.effects in args.output.parents:
@@ -243,6 +249,7 @@ def main():
         kinds = stimuli(inputs, size)
         for model in dict.fromkeys(args.model or NETWORKS):
             result = compare(args, case, model, args.output, inputs, target, kinds)
+            result["region_format"] = "BGRA" if args.bgra else "RGBA"
             report[f"{case}/{model}"] = result
             ok = all(result["checks"].values())
             if args.laps and ok:
