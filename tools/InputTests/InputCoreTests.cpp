@@ -269,15 +269,18 @@ void TestInputCore() {
 	Check(!pointer.IsLocal() && !pointer.Hovering() && !pointer.Pressed(), "idle input adapter");
 	Check(!pointer.BeginPress(false) && pointer.Select(true, true), "source required");
 	pointer.Arrive();
-	Check(pointer.IsNative() && pointer.Hovering() && pointer.BeginPress(false) &&
-		pointer.AwaitingPress() && pointer.Pressed(), "local press");
+	Check(pointer.IsNative() && pointer.Hovering() && pointer.NativeEdgeReady(), "settled local button may pass through");
+	Check(pointer.BeginPress(false) && pointer.AwaitingPress() && pointer.Pressed() &&
+		!pointer.NativeEdgeReady(), "unconfirmed press cannot pass an up");
 	Check(!pointer.Select(false, false) && pointer.ConfirmPress() && !pointer.ConfirmPress(), "exclusive owner");
-	Check(pointer.BeginRelease(true) && pointer.AwaitingRelease() && pointer.ConfirmRelease(true, 42), "release confirmed");
+	Check(pointer.NativeEdgeReady(), "held native button may pass its matching up");
+	Check(pointer.BeginRelease(true) && pointer.AwaitingRelease() && !pointer.NativeEdgeReady() &&
+		pointer.ConfirmRelease(true, 42) && !pointer.NativeEdgeReady(), "release and drain close direct path");
 	Check(!pointer.Pressed() && pointer.Draining() && !pointer.BeginRelease(true), "up cannot replay");
 	pointer.Observe(true, 43);
 	Check(pointer.Draining() && !pointer.Select(true, true), "release handler still has capture");
 	pointer.Observe(false, 43);
-	Check(!pointer.Draining() && pointer.Select(false, false) && !pointer.Hovering(), "handoff after capture");
+	Check(!pointer.Draining() && pointer.Select(false, false) && !pointer.Hovering() && !pointer.NativeEdgeReady(), "handoff after capture");
 	Check(pointer.BeginPress(false) && pointer.ConfirmPress() && pointer.BeginRelease(true) &&
 		pointer.ConfirmRelease(true, 45) && !pointer.Draining(), "remote does not inherit capture fence");
 	Check(pointer.Select(true, false) && !pointer.IsNative() && pointer.BeginPress(true) &&

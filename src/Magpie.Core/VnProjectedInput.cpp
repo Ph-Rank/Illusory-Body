@@ -2115,15 +2115,15 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		const bool allowed = RelayAllowed();
 		const bool parked = allowed && (touchInRange || pointerSession.IsNative()) && nativeHoverParked &&
 			(pointerSession.Pressed() || (pointerSession.Hovering() && relayedInput.empty() && !relayDelivery && !nativeButton && !restoring));
-		const bool directPress = parked && pointerSession.IsNative() && !pointerSession.Pressed() &&
-			!pointerSession.Draining() && !relayPointerReturn && pending.empty() && !tracking &&
+		const bool directEdge = parked && pointerSession.NativeEdgeReady() && !relayPointerReturn &&
+			!relayDelivery && relayedInput.empty() && pending.empty() && !tracking && !restoring &&
 			!relayPressReady && relayTakeoverStarted == std::chrono::steady_clock::time_point{} && !touchInRange;
 		// A game that owns a press keeps receiving motion through the hidden toolbar area.
 		const RECT revealArea = pointerSession.Pressed() ? RECT{} : player.PlayerToolbarRevealArea(projection.picture);
 		relay->Publish(projection, revealArea, guard.get(), player.VisiblePlayerToolbar(),
 			receiverLeave || allowed,
 			parked ? std::optional{VnPointerRelay::ParkedPosition{lastNative, lastVisual,
-				pointerSession.Pressed(), directPress ? relay->ReadTicket() : 0}} : std::nullopt);
+				pointerSession.Pressed(), directEdge ? relay->ReadTicket() : 0}} : std::nullopt);
 		const bool ready = relay->Ready();
 		if (ready && !relayAdvertised) relayAdvertised = SetPropW(window, RelayReadyProperty, reinterpret_cast<HANDLE>(1)) != FALSE;
 		if (!ready && std::exchange(relayAdvertised, false)) RemovePropW(window, RelayReadyProperty);
@@ -2519,6 +2519,9 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 					VnPointerRelay::LocalButtonAckGrace : 0);
 			// The helper signals its event on completion. A timer is the
 			// watchdog, never a self-posting loop while a worker is busy.
+			// Expiry makes the helper reject a stale hover. It does not
+			// return the delivery slot. Never replace the pending move with a
+			// button or inject a second move from inside that button's path.
 			if (result == Result::Pending && GetTickCount64() <= acknowledgementDeadline) { Schedule(4); return true; }
 			const auto request = *std::exchange(relayDelivery, std::nullopt);
 			if (request.nativePress) {
@@ -2542,12 +2545,22 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 				}
 			} else {
 				POINT current{};
-				if ((result == Result::Rejected || result == Result::Pending) && RelayAllowed() &&
+				if (result == Result::Rejected && RelayAllowed() &&
 					request.layout == relay->Layout() && request.physicalSequence == relay->PhysicalSequence() &&
 					GetPhysicalCursorPos(&current) && SamePoint(current, request.position) &&
 					WindowFromPoint(current) == request.hit && GameAt(current))
 					InjectMouse({MouseAtCursor(Mouse::Move | Mouse::MoveNoCoalesce)});
 			}
+		}
+		// Cancellation and cursor handoff can retire our local request
+		// before the helper has invalidated it. Wait for that slot, not for
+		// another mouse movement, before taking ownership of the next edge.
+		if (!relayedInput.empty() && relay->CheckDelivery() == Result::Pending) {
+			const auto& next = relayedInput.front();
+			const auto ageLimit = next.localMouse ? VnPointerRelay::LocalMaxPressAge : VnPointerRelay::MaxPressAge;
+			if (GetTickCount64() > next.enqueuedAt + ageLimit) Cancel();
+			else Schedule(4);
+			return true;
 		}
 		if (pointerSession.Draining()) {
 			bool captured = false;
@@ -2815,7 +2828,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 					relayedPress ? pressDeadline : deliveryDeadline,
 					report.message, LOWORD(data), report.position,
 					relayedPress, relay->HardwareSequence(), originalRelease};
-				if (report.localMouse && !originalRelease &&
+				if (report.localMouse &&
 					(relayedPress || relayedRelease || (pointerSession.IsNative() && report.message == WM_MOUSEMOVE)))
 					request.unroutedHardwareSequence = report.unroutedHardwareSequence;
 				if (relay->QueueDelivery(request)) {

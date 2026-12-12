@@ -53,7 +53,7 @@ public:
 	struct ParkedPosition {
 		POINT native{}, visual{};
 		bool dragging = false;
-		uint64_t nativePressTicket = 0;
+		uint64_t nativeEdgeTicket = 0;
 	};
 
 	struct CommittedMove {

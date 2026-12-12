@@ -16,7 +16,7 @@
 
 namespace Magpie {
 namespace {
-constexpr uint32_t Protocol = 0x56524C61;
+constexpr uint32_t Protocol = 0x56524C62;
 constexpr size_t ButtonReserve = 4;
 constexpr size_t EchoCapacity = 16;
 constexpr ULONGLONG Lease = 110;
@@ -69,7 +69,7 @@ struct SharedView {
 	std::atomic<HWND> guard = nullptr, toolbar = nullptr;
 	std::atomic<DWORD> layout = 0;
 	std::atomic<bool> active = false;
-	std::atomic<uint64_t> nativePressTicket = 0;
+	std::atomic<uint64_t> nativeEdgeTicket = 0;
 	std::atomic<bool> hasParkedPointer = false, parkedDragging = false;
 	std::atomic<LONG> parkedNativeX = 0, parkedNativeY = 0, parkedVisualX = 0, parkedVisualY = 0;
 };
@@ -971,7 +971,7 @@ struct Broker {
 			if (slot.hasParkedPointer) {
 				view.parked = VnPointerRelay::ParkedPosition{
 					{slot.parkedNativeX, slot.parkedNativeY}, {slot.parkedVisualX, slot.parkedVisualY}, slot.parkedDragging,
-					slot.nativePressTicket};
+					slot.nativeEdgeTicket};
 			}
 			std::atomic_thread_fence(std::memory_order_acquire);
 			if (revision == state.published.load(std::memory_order_relaxed) && view.layout == state.layout &&
@@ -1060,12 +1060,12 @@ struct Broker {
 	bool CanPassOriginalButton(UINT message, WORD mouseData, POINT physical, POINT visual,
 		const View& view, bool release, bool local) const noexcept {
 		if (local) {
-			// Only a physical down on the last confirmed, idle game pixel.
+			// Only a physical edge on the last confirmed game pixel.
 			// Do not let a delayed hover, an unrelated capture or a pointer
 			// handoff turn into a native click at a different location.
 			const auto& parked = view.parked;
-			if (release || !parked || parked->dragging || !localCursorMaskUntil || !state.localGameCursorMasked ||
-				!state.channel.IsSettled(parked->nativePressTicket) || !SamePoint(visual, parked->visual) ||
+			if (!parked || parked->dragging != release || !localCursorMaskUntil || !state.localGameCursorMasked ||
+				!state.channel.IsSettled(parked->nativeEdgeTicket) || !SamePoint(visual, parked->visual) ||
 				!SamePoint(physical, parked->native) || localStream.Deadline() || pendingPress ||
 				pendingRelease || pendingReturn || nativeButtons.Busy()) return false;
 		}
@@ -1079,7 +1079,7 @@ struct Broker {
 
 		const HWND target = WindowFromPoint(physical);
 		GUITHREADINFO game{sizeof(game)};
-		return GetGUIThreadInfo(0, &game) && (!game.hwndCapture || (!local && OwnsGameWindow(game.hwndCapture))) &&
+		return GetGUIThreadInfo(0, &game) && (!game.hwndCapture || ((!local || release) && OwnsGameWindow(game.hwndCapture))) &&
 			(OwnsGameWindow(target) || (release && target == view.guard && game.hwndCapture)) &&
 			GetForegroundWindow() == state.game;
 	}
@@ -1652,7 +1652,11 @@ struct Broker {
 			(foreground == state.game || foreground == GetAncestor(exit.hit, GA_ROOT));
 	}
 
-	bool QueueLogicalInput(UINT message, DWORD data, POINT proposed, POINT physical,
+	// A direct edge reaches Windows and is also in our stream. Only a
+	// completely unhandled report invalidates a queued local gesture.
+	enum class Disposition : uint8_t { Unhandled, Consumed, Direct };
+
+	Disposition QueueLogicalInput(UINT message, DWORD data, POINT proposed, POINT physical,
 		const View& view, ULONGLONG now, bool local, bool inPhysicalHook = false) noexcept {
 		const WORD mouseData = HIWORD(data);
 		auto& pointer = local ? lastLocal : lastRemote;
@@ -1669,7 +1673,7 @@ struct Broker {
 				HideDesktopCursor();
 				RecordRemoteDesktopExit(logical, view, now);
 				if (!held) pointer.reset();
-				return false;
+				return Disposition::Unhandled;
 			}
 			if (!local && !pointer && !remoteDesktopCursorHidden) {
 				POINT origin{};
@@ -1677,19 +1681,19 @@ struct Broker {
 					HideDesktopCursor();
 			}
 		} else {
-			if (!button && message != WM_MOUSEWHEEL && message != WM_MOUSEHWHEEL) return false;
+			if (!button && message != WM_MOUSEWHEEL && message != WM_MOUSEHWHEEL) return Disposition::Unhandled;
 			if (skippedPresses & bit) {
 				if (up) skippedPresses &= ~bit;
-				return true;
+				return Disposition::Consumed;
 			}
 			if (!pointer || (up && !(held & bit))) {
 				if (!local && !InPicture(physical, view)) HideDesktopCursor();
-				return false;
+				return Disposition::Unhandled;
 			}
 			logical = *pointer;
 			if (!InPicture(logical, view) && !up && !(local && held)) {
 				if (!local) HideDesktopCursor();
-				return false;
+				return Disposition::Unhandled;
 			}
 		}
 
@@ -1697,15 +1701,24 @@ struct Broker {
 		const auto maxPressAge = local ? VnPointerRelay::LocalMaxPressAge : VnPointerRelay::MaxPressAge;
 		if (down && !waiting && !state.buttonToRelease && now - mostRecentPress > maxPressAge)
 			held = 0;
-		if (message == WM_MOUSEMOVE && !waiting && !held && pointer && SamePoint(*pointer, logical)) {
-			// Absolute button packets can begin with a redundant move. Keep the
-			// verified native point available to Windows for the following press.
-			const auto native = ConfirmedNativePoint(logical, view, false);
-			if (native && ((local && localCursorMaskUntil) || CursorSuppressedAt(*native))) return true;
+		if (message == WM_MOUSEMOVE && !waiting && pointer && SamePoint(*pointer, logical)) {
+			// Some tablets send an identical absolute move before BOTH
+			// edges. Do not queue a synthetic drag in front of a release.
+			// A pending placement, a different pixel or a new owner must
+			// still go through the normal motion path.
+			if (local && localCursorMaskUntil && state.localGameCursorMasked &&
+				view.parked && view.parked->dragging == bool(held) &&
+				state.channel.IsSettled(view.parked->nativeEdgeTicket) &&
+				SamePoint(view.parked->visual, logical) && AtPoint(view.parked->native))
+				return Disposition::Consumed;
+			if (!held) {
+				const auto native = ConfirmedNativePoint(logical, view, false);
+				if (native && ((local && localCursorMaskUntil) || CursorSuppressedAt(*native))) return Disposition::Consumed;
+			}
 		}
-		// A direct press still enters the ordered report stream. Its release
-		// and any drag motion keep the same owner as a relayed button.
-		const bool originalButton = !waiting && (!local || (inPhysicalHook && down)) &&
+		// Both edges keep the same owner, including when motion between
+		// them has to go through the projection.
+		const bool originalButton = !waiting && (!local || inPhysicalHook) &&
 			((down && !held && !state.buttonToRelease) || up) &&
 			CanPassOriginalButton(message, mouseData, physical, logical, view, up, local);
 		if (originalButton && down) {
@@ -1726,7 +1739,7 @@ struct Broker {
 				state.queueOverflow.fetch_add(1, std::memory_order_release);
 				SetEvent(notify);
 			}
-			return true;
+			return Disposition::Consumed;
 		}
 		SetEvent(notify);
 		if (down) {
@@ -1736,7 +1749,7 @@ struct Broker {
 		if (up) {
 			held &= ~bit;
 		}
-		return !originalButton;
+		return originalButton ? Disposition::Direct : Disposition::Consumed;
 	}
 
 	const TrackableButton* RawLocalRelease(USHORT flags) const noexcept {
@@ -1941,7 +1954,7 @@ struct Broker {
 		}
 	}
 
-	std::optional<bool> RouteLocalMouse(UINT message, const MSLLHOOKSTRUCT& mouse,
+	std::optional<Disposition> RouteLocalMouse(UINT message, const MSLLHOOKSTRUCT& mouse,
 		const std::optional<POINT>& origin, const View& view, ULONGLONG now) noexcept {
 		if (!rawMouse || lastRemote || now < localAllowedAt || remoteDesktopCursorHidden ||
 			(desktopCursorRefreshAt && !desktopCursorRefreshFromLocalSample) || deferredMove || pendingReturn) return std::nullopt;
@@ -1952,15 +1965,15 @@ struct Broker {
 			const auto commands = localStream.Button(stamp, {message, mouse.mouseData, mouse.pt}, heldUp);
 			ApplyLocal(commands, stamp.epoch);
 			if (commands.route == InputCore::Route::ReleaseFirst && lastLocal)
-				return QueueLogicalInput(message, mouse.mouseData, *lastLocal, mouse.pt, view, now, true);
-			if (commands.route == InputCore::Route::Consumed) return true;
-			if (HoldDesktopButton(message, mouse.mouseData)) return true;
+				return QueueLogicalInput(message, mouse.mouseData, *lastLocal, mouse.pt, view, now, true, true);
+			if (commands.route == InputCore::Route::Consumed) return Disposition::Consumed;
+			if (HoldDesktopButton(message, mouse.mouseData)) return Disposition::Consumed;
 			if (deferredMove) return std::nullopt;
 			// A parked game pixel is already in source coordinates. If the local
 			// history was lost, recover its displayed position before routing a click.
 			const auto& parked = view.parked;
 			const bool recovered = parked && !parked->dragging && !held && !state.buttonToRelease &&
-				(!lastLocal || SamePoint(*lastLocal, mouse.pt)) &&
+				(!lastLocal || (SamePoint(*lastLocal, mouse.pt) && !SamePoint(*lastLocal, parked->visual))) &&
 				!state.channel.Waiting() &&
 				SamePoint(mouse.pt, parked->native) && AtPoint(mouse.pt) &&
 				OwnsGameWindow(WindowFromPoint(mouse.pt)) && InPicture(parked->visual, view);
@@ -1987,7 +2000,7 @@ struct Broker {
 		}
 		if (!origin) return std::nullopt;
 		localStream.Motion(LocalStamp(view.layout, mouse.time, now), RecordHardwareMotion(mouse.pt, *origin, view.layout));
-		return true;
+		return Disposition::Consumed;
 	}
 
 	bool Handle(UINT message, const MSLLHOOKSTRUCT& mouse) noexcept {
@@ -2090,8 +2103,20 @@ struct Broker {
 		if (!(mouse.flags & LLMHF_INJECTED)) {
 			if (hardware) {
 				if (auto routed = RouteLocalMouse(message, mouse, origin, *view, now)) {
-					queuedLocalInput = *routed && lastLocal && !localDesktopExit && !deferredMove;
-					return *routed;
+					queuedLocalInput = *routed != Disposition::Unhandled && lastLocal && !localDesktopExit && !deferredMove;
+					if (*routed == Disposition::Unhandled) {
+						// An inactive view may have let a physical down through
+						// between cancellation and the next publication. Its
+						// matching, unhandled up goes to Windows. The cancelled
+						// generation no longer owes a release for that button.
+						auto armed = state.buttonToRelease.load(std::memory_order_acquire);
+						if (const auto* button = TrackedButton(armed);
+							button && message == button->up && HIWORD(mouse.mouseData) == button->data &&
+							!(held & ButtonBit(*button)) && !pendingPress && !pendingRelease &&
+							!nativeButtons.Busy() && !state.channel.Waiting())
+							state.buttonToRelease.compare_exchange_strong(armed, 0, std::memory_order_acq_rel);
+					}
+					return *routed == Disposition::Consumed;
 				}
 				if (lastRemote) {
 					const DWORD sequence = state.physical.load(std::memory_order_relaxed) + 1;
@@ -2123,7 +2148,7 @@ struct Broker {
 			lastLocal.reset();
 			localStream.Reset();
 		}
-		return QueueLogicalInput(message, mouse.mouseData, mouse.pt, mouse.pt, *view, now, false);
+		return QueueLogicalInput(message, mouse.mouseData, mouse.pt, mouse.pt, *view, now, false) == Disposition::Consumed;
 	}
 
 };
@@ -2215,7 +2240,7 @@ void VnPointerRelay::Publish(const VnProjection& projection, const RECT& revealA
 			(previous->parked->native.x == parked->native.x && previous->parked->native.y == parked->native.y &&
 			 previous->parked->visual.x == parked->visual.x && previous->parked->visual.y == parked->visual.y &&
 			 previous->parked->dragging == parked->dragging &&
-			 previous->parked->nativePressTicket == parked->nativePressTicket))) {
+			 previous->parked->nativeEdgeTicket == parked->nativeEdgeTicket))) {
 		map.time.store(now, std::memory_order_release);
 		return;
 	}
@@ -2242,7 +2267,7 @@ void VnPointerRelay::Publish(const VnProjection& projection, const RECT& revealA
 		slot.parkedVisualX = parked->visual.x;
 		slot.parkedVisualY = parked->visual.y;
 		slot.parkedDragging = parked->dragging;
-		slot.nativePressTicket = parked->nativePressTicket;
+		slot.nativeEdgeTicket = parked->nativeEdgeTicket;
 	}
 	map.time.store(now, std::memory_order_relaxed);
 	map.layout.store(revision, std::memory_order_release);

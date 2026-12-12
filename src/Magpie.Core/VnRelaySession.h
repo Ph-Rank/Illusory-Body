@@ -40,6 +40,9 @@ public:
 	bool Hovering() const noexcept { return _view.hover != 0; }
 	bool Pressed() const noexcept { return _view.stage != Stage::Idle && !Draining(); }
 	bool Draining() const noexcept { return _view.stage == Stage::Draining; }
+	bool NativeEdgeReady() const noexcept {
+		return IsNative() && Hovering() && (_view.stage == Stage::Idle || _view.stage == Stage::Held);
+	}
 	bool AwaitingPress() const noexcept { return _view.stage == Stage::Pressing; }
 	bool AwaitingRelease() const noexcept { return _view.stage == Stage::Releasing; }
 
