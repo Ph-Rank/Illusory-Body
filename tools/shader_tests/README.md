@@ -172,3 +172,23 @@ work after shutdown. Each repeated shutdown must finish within five seconds.
 The capture test uses stand-in sessions that can block or fail during close.
 It requires bounded admission and successful reuse after retirement. Validate
 Windows Graphics Capture separately on a Windows desktop.
+
+### Replaying the player graph
+
+An `--player` sequence applies the same hardware tier and sizing parameters
+as a still render for `anime4k-denoise` and `cunny`. Use a directory with
+lexically ordered, equally sized source PNG files. Keep inputs at their
+original resolution. Include a changed frame and restore a previous one
+to cover stale history in addition to identical frames.
+
+```powershell
+& $lab --adapter nvidia --player . anime4k-denoise $frames .\full 2880 1620 0 native --sequence-full
+& $lab --adapter nvidia --player . anime4k-denoise $frames .\regional 2880 1620 0 native --sequence-regions-bgra-rotate-fused
+```
+
+Compare the decoded RGBA pixels of each output pair. A zero repeat count
+exports every frame, including duplicates. The rotating path also exercises
+idle redraw, discarded input and an unused full plan. For timing, use the
+same source and a positive repeat count. The timing run omits these faults
+and reads no PNGs while measuring. This exercises the GPU and capture
+protocol without launching a game or creating live capture sessions.
