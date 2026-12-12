@@ -9,6 +9,7 @@
 #include "StrHelper.h"
 #include "Win32Helper.h"
 #include "VnDirtyRegions.h"
+#include "VnAnimeModel.h"
 #include <bcrypt.h>
 #include <wil/resource.h>
 #include <bit>	// std::has_single_bit
@@ -40,13 +41,16 @@ bool EffectCompiler::HasVnIndirectDispatch(const EffectDesc& desc) noexcept {
 static std::string_view VerifyVnSource(
 	std::string_view name,
 	std::string_view source,
-	bool acceptStockCuNNy
+	bool acceptStockCuNNy,
+	bool acceptAnime
 ) noexcept {
 	std::string_view expected;
 	if (name == "VisualNovel\\CuNNy-4x16-NVL-Dialogue") {
 		expected = VnDirtyGraph::CuNNySourceSha256;
 	} else if (acceptStockCuNNy && name == "CuNNy2\\CuNNy-4x16-NVL") {
 		expected = VnDirtyGraph::StockCuNNySourceSha256;
+	} else if (const auto* anime = FindVnAnimeModel(name); acceptAnime && anime) {
+		expected = anime->sha256;
 	} else if (name == "Bicubic") {
 		expected = VnDirtyGraph::BicubicSourceSha256;
 	} else {
@@ -1232,7 +1236,7 @@ static uint32_t GeneratePassSource(
 		result.append("cbuffer __VnDispatchOrigin : register(b2) { uint2 __vnDispatchOrigin; };\n\n");
 		groupPosition = "(gid.xy + __vnDispatchOrigin)";
 	} else if (EffectCompiler::HasVnIndirectDispatch(desc)) {
-		result.append("ByteAddressBuffer __vnIndirectOrigins : register(t15);\n\n");
+		result.append(fmt::format("ByteAddressBuffer __vnIndirectOrigins : register(t{});\n\n", VnOriginSlot(desc.name)));
 		const uint32_t globalPass = desc.name == "Bicubic" ? 6 : passIdx - 1;
 		result.append(VN_GROUP_LOOKUP);
 		result.append("\n");
@@ -1723,7 +1727,7 @@ uint32_t EffectCompiler::Compile(
 
 	std::string_view verified;
 	if (vnOrigin || vnIndirect || bitmapFit || stockCuNNy) {
-		verified = VerifyVnSource(desc.name, source, vnIndirect || stockCuNNy);
+		verified = VerifyVnSource(desc.name, source, vnIndirect || stockCuNNy, vnIndirect);
 		if (noCompile || verified.empty()) {
 			Logger::Get().Info("VN 局部效果需要已验证的着色器源码");
 			return 1;

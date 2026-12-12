@@ -5,5 +5,5 @@ cbuffer Geometry : register(b0) {
     uint HasFit;
     uint ForceFull;
     uint MaxDispatchPercent;
-    uint Padding;
+    uint AnimePasses;
 };

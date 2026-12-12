@@ -2,6 +2,9 @@
 
 #include "pch.h"
 #include "VnIndirectState.h"
+#include "VnAnimeModel.h"
+#include "EffectDrawer.h"
+#include "EffectsProfiler.h"
 #include "Logger.h"
 #include "shaders/VnProbeTilesCS.h"
 #include "shaders/VnCompareTilesCS.h"
@@ -81,9 +84,38 @@ bool VnIndirectState::Initialize(
 		return false;
 	}
 
+	const bool hasFit = !graph.bicubicSourceSha256.empty();
+	const bool plansDialogue = planDialogue && hasFit &&
+		graph.finalOutput.width >= graph.source.width && graph.finalOutput.height >= graph.source.height;
+	return _Initialize(context, source, graph.source, graph.finalOutput, hasFit, plansDialogue, 0);
+}
+
+bool VnIndirectState::InitializeAnime4K(ID3D11DeviceContext* context, const EffectDrawer& model,
+	std::string_view verifiedSource) noexcept {
+	if (!context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE || !model.SupportsVnIndirect()) return false;
+	const UINT passes = model.PassCount();
+	bool recognized = false;
+	for (const auto& candidate : VnAnimeModels) {
+		if (candidate.sha256 == verifiedSource && candidate.passes == passes) recognized = true;
+	}
+	if (!recognized) return false;
+
+	// Compare the network input itself, including any sampling-grid recovery.
+	// The fit and dialogue compositor can depend on other pixels and stay full.
+	auto* input = model.GetTexture(0);
+	D3D11_TEXTURE2D_DESC src{}, dst{};
+	input->GetDesc(&src);
+	model.GetOutputTexture()->GetDesc(&dst);
+	if (dst.Width != 2 * src.Width || dst.Height != 2 * src.Height) return false;
+	return _Initialize(context, input, {int(src.Width), int(src.Height)}, {int(dst.Width), int(dst.Height)},
+		false, false, passes);
+}
+
+bool VnIndirectState::_Initialize(ID3D11DeviceContext* context, ID3D11Texture2D* source, VnDirtySize input,
+	VnDirtySize target, bool hasFit, bool plansDialogue, UINT animePasses) noexcept {
 	D3D11_TEXTURE2D_DESC texture{};
 	source->GetDesc(&texture);
-	if (texture.Width != UINT(graph.source.width) || texture.Height != UINT(graph.source.height)
+	if (texture.Width != UINT(input.width) || texture.Height != UINT(input.height)
 		|| texture.MipLevels != 1 || texture.ArraySize != 1 || texture.SampleDesc.Count != 1
 		|| (texture.Format != DXGI_FORMAT_B8G8R8A8_UNORM && texture.Format != DXGI_FORMAT_R8G8B8A8_UNORM)) {
 		return false;
@@ -96,25 +128,24 @@ bool VnIndirectState::Initialize(
 		return false;
 	}
 
-	const bool hasFit = !graph.bicubicSourceSha256.empty();
-	const bool plansDialogue = planDialogue && hasFit &&
-		graph.finalOutput.width >= graph.source.width && graph.finalOutput.height >= graph.source.height;
-	if (context == _context.Get() && source == _source.Get() && hasFit == _hasFit && plansDialogue == _plansDialogue) {
+	if (context == _context.Get() && source == _source.Get() && hasFit == _hasFit &&
+		plansDialogue == _plansDialogue && animePasses == _animePasses) {
 		// The reference and buffers belong to the capture, not to the resized
 		// destination. New output textures still need one complete first draw.
-		_fit = graph.finalOutput;
+		_fit = target;
 		Invalidate();
 		return true;
 	}
 	VnIndirectState candidate;
 	candidate._context = context;
 	candidate._source = source;
-	candidate._size = graph.source;
+	candidate._size = input;
+	candidate._animePasses = animePasses;
 	candidate._hasFit = hasFit;
-	candidate._fit = graph.finalOutput;
+	candidate._fit = target;
 	candidate._plansDialogue = plansDialogue;
 	const auto planCode = plansDialogue ? std::span<const BYTE>(VnPlanArtworkTextCS) : std::span<const BYTE>(VnPlanArtworkCS);
-	const UINT passes = DialogueFirstPass + (candidate._plansDialogue ? 3u : 0u);
+	const UINT passes = candidate.PassCount();
 	texture.Usage = D3D11_USAGE_DEFAULT;
 	texture.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 	texture.CPUAccessFlags = 0;
@@ -152,9 +183,9 @@ bool VnIndirectState::Plan(bool forceFull) noexcept {
 
 	// Drawer binds its own origin SRV after the planner unbinds write access.
 	ID3D11ShaderResourceView* nullInput = nullptr;
-	_context->CSSetShaderResources(15, 1, &nullInput);
+	_context->CSSetShaderResources(PlansAnime4K() ? VnAnimeOriginSlot : VnCuNNyOriginSlot, 1, &nullInput);
 	const uint32_t limits[]{UINT(_size.width), UINT(_size.height), UINT(_fit.width),
-		UINT(_fit.height), _hasFit, forceFull, 60, 0};
+		UINT(_fit.height), _hasFit, forceFull, 60, _animePasses};
 	_context->UpdateSubresource(_geometry.Get(), 0, nullptr, limits, 0, 0);
 	_context->CSSetConstantBuffers(0, 1, _geometry.GetAddressOf());
 
@@ -182,10 +213,21 @@ bool VnIndirectState::Plan(bool forceFull) noexcept {
 	_context->CSSetShaderResources(2, 1, _bounds.read.GetAddressOf());
 	ID3D11UnorderedAccessView* plan[]{_origins.write.Get(), _arguments.write.Get()};
 	_context->CSSetUnorderedAccessViews(1, 2, plan, nullptr);
-	const UINT passes = _plansDialogue ? DialogueFirstPass + 3u : 6u + UINT(_hasFit);
-	_context->Dispatch(passes, 1, 1);
+	_context->Dispatch(PassCount(), 1, 1);
 	_context->CSSetShaderResources(2, 1, nullTextures);
 	_context->CSSetUnorderedAccessViews(1, 2, nullTargets, nullptr);
+	return true;
+}
+
+bool VnIndirectState::DrawArtwork(std::span<const EffectDrawer> drawers) const noexcept {
+	if (drawers.empty() || drawers.size() > 2 || drawers.front().GetTexture(0) != _source.Get() ||
+		drawers.front().PassCount() != (_animePasses ? _animePasses : 6u)) return false;
+	if (!PlansAnime4K() && _hasFit != (drawers.size() == 2)) return false;
+	if (!drawers.front().DrawIndirect(Arguments(), Origins(), 0)) return false;
+	if (drawers.size() == 1) return true;
+	if (!PlansAnime4K()) return drawers.back().DrawIndirect(Arguments(), Origins(), 6);
+	EffectsProfiler unused;
+	drawers.back().Draw(unused);
 	return true;
 }
 

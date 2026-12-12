@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "EffectDrawer.h"
+#include "VnAnimeModel.h"
 #include "BackendDescriptorStore.h"
 #include "DeviceResources.h"
 #include "DirectXHelper.h"
@@ -57,7 +58,11 @@ bool EffectDrawer::Initialize(
 		}
 	}
 	if (EffectCompiler::HasVnIndirectDispatch(desc)) {
-		const uint32_t zero[14]{};
+		const auto* anime = FindVnAnimeModel(desc.name);
+		const uint32_t passCount = anime ? anime->passes : (desc.name == "Bicubic" ? 1u : 6u);
+		if (desc.passes.size() != passCount) return false;
+		_vnOriginSlot = VnOriginSlot(desc.name);
+		const uint32_t zero[2 * 8]{};
 		const D3D11_BUFFER_DESC buffer{
 			.ByteWidth = sizeof(zero),
 			.Usage = D3D11_USAGE_IMMUTABLE,
@@ -233,7 +238,7 @@ bool EffectDrawer::DrawIndirect(
 	ID3D11Buffer* arguments, ID3D11ShaderResourceView* origins, uint32_t firstPass
 ) const noexcept {
 	if (!SupportsVnIndirect() || !arguments || !origins || firstPass != _vnIndirectFirstPass
-		|| _dispatches.size() > 7 - firstPass) {
+		|| _dispatches.size() > 8u - firstPass) {
 		return false;
 	}
 
@@ -253,7 +258,7 @@ bool EffectDrawer::DrawIndirect(
 	}
 
 	_PrepareForDraw();
-	_d3dDC->CSSetShaderResources(15, 1, &origins);
+	_d3dDC->CSSetShaderResources(_vnOriginSlot, 1, &origins);
 	for (uint32_t i = 0; i < _dispatches.size(); ++i) {
 		_BindPass(i);
 		_d3dDC->DispatchIndirect(arguments, (firstPass + i) * 3 * sizeof(uint32_t));
@@ -766,7 +771,7 @@ void EffectDrawer::_BindZeroVnOrigin() const noexcept {
 		_d3dDC->CSSetConstantBuffers(2, 1, &zero);
 	}
 	if (ID3D11ShaderResourceView* zero = _vnIndirectZero.get()) {
-		_d3dDC->CSSetShaderResources(15, 1, &zero);
+		_d3dDC->CSSetShaderResources(_vnOriginSlot, 1, &zero);
 	}
 }
 

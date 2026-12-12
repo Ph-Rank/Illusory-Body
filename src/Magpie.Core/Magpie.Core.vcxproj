@@ -51,6 +51,7 @@
     <ClInclude Include="CompSwapchainPresenter.h" />
     <ClInclude Include="CursorManager.h" />
     <ClInclude Include="StreamingInput.h" />
+    <ClInclude Include="VnAnimeModel.h" />
     <ClInclude Include="VnDirtyRegions.h" />
     <ClInclude Include="VnPointerTap.h" />
     <ClInclude Include="VnTileDiff.h" />

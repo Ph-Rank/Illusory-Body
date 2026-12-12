@@ -35,6 +35,7 @@ public:
 	void Draw(EffectsProfiler& profiler) const noexcept;
 
 	bool SupportsVnRegions() const noexcept { return bool(_vnOriginDynamic); }
+	uint32_t PassCount() const noexcept { return uint32_t(_dispatches.size()); }
 	bool SupportsVnIndirect() const noexcept { return bool(_vnIndirectZero); }
 	bool DrawIndirect(ID3D11Buffer* arguments, ID3D11ShaderResourceView* origins,
 		uint32_t firstPass) const noexcept;
@@ -104,6 +105,7 @@ private:
 	winrt::com_ptr<ID3D11Buffer> _vnOriginDynamic;
 	winrt::com_ptr<ID3D11ShaderResourceView> _vnIndirectZero;
 	uint32_t _vnIndirectFirstPass = 0;
+	uint32_t _vnOriginSlot = 15;
 
 	SmallVector<winrt::com_ptr<ID3D11ComputeShader>> _shaders;
 

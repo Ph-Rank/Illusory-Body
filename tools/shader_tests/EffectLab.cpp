@@ -12,6 +12,7 @@
 #include "TextureHelper.h"
 #include "VnAutoDialogue.h"
 #include "VnIndirectState.h"
+#include "VnAnimeModel.h"
 #include "VnQuality.h"
 #include <cmath>
 #include <iostream>
@@ -234,8 +235,7 @@ void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& fra
         context->Begin(clock.get());
         context->End(begin.get());
         if (changes) {
-            Require(changes->Plan() && graph[0].DrawIndirect(changes->Arguments(), changes->Origins(), 0) &&
-                graph[1].DrawIndirect(changes->Arguments(), changes->Origins(), 6), "Verified effect graph did not dispatch");
+            Require(changes->Plan() && changes->DrawArtwork(graph), "Verified effect graph did not dispatch");
         } else {
             EffectsProfiler unused;
             for (const auto& effect : graph) effect.Draw(unused);
@@ -257,7 +257,7 @@ void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& fra
             winrt::check_hresult(context->Map(arguments.get(), 0, D3D11_MAP_READ, 0, &mapped));
             const auto* numbers = static_cast<const UINT*>(mapped.pData);
             std::cout << ",\"groups\":[";
-            for (UINT pass = 0; pass < VnIndirectState::DialogueFirstPass + 3; ++pass) {
+            for (UINT pass = 0; pass < changes->PassCount(); ++pass) {
                 std::cout << (pass ? "," : "") << fmt::format("[{},{},{}]", numbers[pass * 3], numbers[pass * 3 + 1], numbers[pass * 3 + 2]);
             }
             std::cout << ']';
@@ -355,11 +355,18 @@ int wmain(int argc, wchar_t** argv) {
         const std::wstring_view preset = argv[2];
         Require(!player || preset == L"anime4k-denoise" || preset == L"cunny" || preset == L"ravu-lite" || preset == L"pixel-art",
                 "Expected a player preset");
-        if (sequence) Require(preset == L"cunny" && !samples && !fitted && argc == 9, "Sequence requires stock CuNNy and zero repeat samples");
+        const VnAnimeModel* anime = nullptr;
+        if (sequence) {
+            if (preset == L"anime4k-denoise") anime = &VnAnimeModels[0];
+            if (preset == L"anime4k-vl") anime = &VnAnimeModels[1];
+            if (preset == L"anime4k-ul") anime = &VnAnimeModels[2];
+            Require((preset == L"cunny" || anime) && !samples && !fitted && argc == 9,
+                    "Use a CuNNy or Anime4K sequence preset and zero repeat samples");
+        }
         const std::string_view restoration = Restoration(preset);
         const bool bilinear = preset == L"bilinear" || (!restoration.empty() && !preset.ends_with(L"-cunny"));
         if (!bilinear && restoration.empty()) {
-            profile.effect = ReadPreset(preset);
+            profile.effect = anime ? Vn::Effect::Anime4KDenoise : ReadPreset(preset);
         }
         if (argc == 13) {
             Require(profile.effect == Vn::Effect::DialogueClamp || profile.effect == Vn::Effect::DialogueBilinear,
@@ -382,7 +389,14 @@ int wmain(int argc, wchar_t** argv) {
         }
         const SIZE target{LONG(width ? width : size.Width * 2), LONG(height ? height : size.Height * 2)};
         const bool playerFit = player && ConfigurePlayer(profile, resources, precision == L"fp32", input.get(), size, target, chain);
-        if (!player && !bilinear && profile.effect == Vn::Effect::Anime4KDenoise && width &&
+        if (anime) {
+            chain.front().name = anime->name;
+            const SIZE doubled{int(size.Width * 2), int(size.Height * 2)};
+            if (target.cx != doubled.cx || target.cy != doubled.cy) {
+                chain.emplace_back(VnQuality::PlanOutputFit(doubled, target, anime != &VnAnimeModels[0]).detail
+                    ? EffectOption{.name = "VisualNovel\\VnOutputFit"} : VnQuality::BicubicFit(ScalingType::Absolute));
+            }
+        } else if (!player && !bilinear && profile.effect == Vn::Effect::Anime4KDenoise && width &&
             (width != size.Width * 2 || height != size.Height * 2)) {
             chain.emplace_back().name = "Bicubic";
         }
@@ -406,13 +420,14 @@ int wmain(int argc, wchar_t** argv) {
         for (const auto& option : chain) {
             EffectDesc desc;
             desc.name = option.name;
-            auto passFlags = partialSequence ? flags | EffectCompilerFlags::VnIndirectDispatch : flags;
-            if (playerFit && &option == &chain.back()) {
+            const bool regional = partialSequence && (!anime || graph.empty());
+            auto passFlags = regional ? flags | EffectCompilerFlags::VnIndirectDispatch : flags;
+            if ((playerFit || (anime && chain.size() == 2)) && &option == &chain.back()) {
                 passFlags = EffectCompilerFlags::NoFP16;
                 if (!option.parameters.empty()) passFlags |= EffectCompilerFlags::InlineParams;
             }
-            Require(EffectCompiler::Compile(desc, passFlags, player ? &option.parameters : nullptr,
-                partialSequence ? &digests[graph.size()] : nullptr) == 0, "Magpie effect compile failed");
+            Require(EffectCompiler::Compile(desc, passFlags, (player || anime) ? &option.parameters : nullptr,
+                regional ? &digests[graph.size()] : nullptr) == 0, "Magpie effect compile failed");
             Require((desc.flags & EffectFlags::UseDynamic) == 0, "EffectLab requires static effect constants");
             Require(graph.emplace_back().Initialize(desc, option, resources, descriptors, &output),
                 "Magpie effect drawer initialization failed");
@@ -421,13 +436,17 @@ int wmain(int argc, wchar_t** argv) {
 
         VnAutoDialogue dialogue;
         if (protect) {
-            winrt::check_hresult(dialogue.Initialize(resources.GetD3DDC(), input.get(), output, working, partialSequence));
+            winrt::check_hresult(dialogue.Initialize(resources.GetD3DDC(), input.get(), output, working, partialSequence && !anime));
             if (dialogue.Output()) output = dialogue.Output();
         }
         if (sequence) {
-            Require(dialogue.Output() && graph.size() == 2, "Sequence requires both effects and automatic ink");
+            Require(dialogue.Output() && (graph.size() == 2 || (anime && graph.size() == 1)),
+                    "Expected an artwork graph and automatic ink");
             VnIndirectState changes;
-            if (partialSequence) {
+            if (partialSequence && anime) {
+                Require(changes.InitializeAnime4K(resources.GetD3DDC(), graph.front(), digests[0]),
+                        "Cannot plan verified Anime4K changes");
+            } else if (partialSequence) {
                 D3D11_TEXTURE2D_DESC finalTexture{};
                 output->GetDesc(&finalTexture);
                 const VnDirtyGraph geometry{

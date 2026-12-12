@@ -3,12 +3,15 @@
 
 #include "VnDirtyRegions.h"
 
+#include <span>
 #include <d3d11.h>
 #include <wrl/client.h>
 
 namespace Magpie {
 
-// GPU-owned dispatch for the canonical CuNNy and optional Bicubic graph.
+class EffectDrawer;
+
+// GPU-owned dispatch for verified CuNNy and Anime4K networks.
 // Source texture, planner and effect draws must share one immediate context.
 class VnIndirectState final {
 public:
@@ -21,9 +24,18 @@ public:
 	bool Initialize(ID3D11DeviceContext* context, ID3D11Texture2D* source,
 		const VnDirtyGraph& graph, bool planDialogue = false) noexcept;
 
+	bool InitializeAnime4K(ID3D11DeviceContext* context, const EffectDrawer& model,
+		std::string_view verifiedSource) noexcept;
+	bool PlansAnime4K() const noexcept { return _animePasses != 0; }
+	UINT PassCount() const noexcept {
+		if (_animePasses) return _animePasses;
+		return _plansDialogue ? DialogueFirstPass + 3u : 6u + UINT(_hasFit);
+	}
+
 	// Prepares arguments and origins without readback. False asks for a full
 	// draw. A newly enabled or invalidated session always plans a full draw.
 	bool Plan(bool forceFull = false) noexcept;
+	bool DrawArtwork(std::span<const EffectDrawer> drawers) const noexcept;
 	void Commit() noexcept;
 	void Invalidate() noexcept { _referenceValid = false; }
 
@@ -39,6 +51,9 @@ private:
 		Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> read;
 		Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> write;
 	};
+
+	bool _Initialize(ID3D11DeviceContext* context, ID3D11Texture2D* input, VnDirtySize source,
+		VnDirtySize target, bool hasFit, bool plansDialogue, UINT animePasses) noexcept;
 
 	bool _CreatePlanBuffer(ID3D11Device* device, UINT bytes, bool raw, bool arguments,
 		PlanBuffer& buffer) noexcept;
@@ -59,6 +74,7 @@ private:
 
 	VnDirtySize _size{};
 	VnDirtySize _fit{};
+	UINT _animePasses = 0;
 	bool _hasFit = false;
 	bool _plansDialogue = false;
 	bool _referenceValid = false;
