@@ -509,6 +509,8 @@ void TestInputCore() {
 	pointer.Observe(true, 43);
 	Check(pointer.Draining() && !pointer.Select(true, true), "release handler still has capture");
 	pointer.Observe(false, 43);
+	Check(pointer.Draining() && !pointer.NativeEdgeReady(), "short capture is not dispatch confirmation");
+	pointer.Observe(false, 46);
 	Check(!pointer.Draining() && pointer.NativeEdgeReady(), "ordered position permits a repeat click");
 	pointer.Arrive();
 	Check(!pointer.NativeEdgeReady(), "movement invalidates the previous ordered pixel");

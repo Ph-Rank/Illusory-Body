@@ -32,6 +32,7 @@ enum Capture {
     Preexisting,
     Unobserved,
     Acquired,
+    Released,
 }
 
 impl Capture {
@@ -153,7 +154,10 @@ impl Session {
         // when Windows delivered down and up in a single time slice.
         let capture = match (capture, captured) {
             (Capture::Unobserved, true) => Capture::Acquired,
-            (Capture::Acquired, false) => return Gesture::Idle,
+            // Some targets take capture only inside button-down. Its release
+            // ends the longer capture wait, but cannot prove the up has run.
+            // Keep the same short native dispatch window as an uncaptured up.
+            (Capture::Acquired, false) => Capture::Released,
             _ => capture,
         };
         let budget = match (self.owner, capture) {
@@ -326,8 +330,8 @@ mod tests {
                         let acquired = !before && (during || after);
                         let wait = if owner == Owner::Remote {
                             0
-                        } else if acquired {
-                            if after { RELEASE_MS } else { 0 }
+                        } else if acquired && after {
+                            RELEASE_MS
                         } else if owner == Owner::LocalNative {
                             DISPATCH_MS
                         } else {
@@ -365,6 +369,32 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn transient_capture_does_not_release_or_extend_the_dispatch_window() {
+        for held_at_ack in [false, true] {
+            let mut p = delivered(Owner::LocalNative, false, true, held_at_ack);
+            for (elapsed, captured) in [(1, false), (2, true), (3, false)] {
+                assert_eq!(
+                    p.step(Observe {
+                        captured,
+                        now: 100 + elapsed,
+                    })
+                    .stage,
+                    Stage::Draining
+                );
+                assert_eq!(p.step(Press { captured }).accepted, 0);
+            }
+            assert_eq!(
+                p.step(Observe {
+                    captured: true,
+                    now: 100 + DISPATCH_MS,
+                })
+                .stage,
+                Stage::Idle
+            );
         }
     }
 
@@ -477,7 +507,18 @@ mod tests {
             captured: false,
             now: 5,
         });
-        assert_eq!(p.step(Select(Owner::LocalNative)).hover, Hover::Ordered);
+        assert_eq!(p.view(true).stage, Stage::Draining);
+        assert_eq!(
+            p.step(Observe {
+                captured: false,
+                now: 5 + DISPATCH_MS,
+            })
+            .stage,
+            Stage::Idle
+        );
+        let reuse = p.step(Select(Owner::LocalNative));
+        assert_eq!(reuse.accepted, 1);
+        assert_eq!(reuse.hover, Hover::Ordered);
         for action in [
             Leave,
             Invalidate,
@@ -499,7 +540,17 @@ mod tests {
     #[test]
     fn every_reachable_session_rejects_invalid_or_stale_transitions() {
         // Close the finite transition graph, including cancellation in flight.
-        let mut reachable = [Session::default(); 128];
+        // Include both sides of both deadlines. A graph containing only
+        // sub-dispatch ticks cannot reach the ordered idle state again.
+        const TIMES: [u64; 6] = [
+            0,
+            DISPATCH_MS - 1,
+            DISPATCH_MS,
+            RELEASE_MS - 1,
+            RELEASE_MS,
+            RELEASE_MS + 1,
+        ];
+        let mut reachable = [Session::default(); 192];
         let mut n = 1;
         let mut next = 0;
         while next < n {
@@ -507,7 +558,7 @@ mod tests {
             next += 1;
             for code in 1..=16 {
                 for captured in [false, true] {
-                    for tick in [0, 1, 2] {
+                    for tick in TIMES {
                         let mut p = original;
                         let action = decode(code, captured, tick).unwrap();
                         let result = p.step(action);
@@ -582,18 +633,20 @@ mod tests {
                 }
             }
         }
-        // The 73 away/positioned states remain reachable. Only the native
-        // owner can add 1 idle, 2 pressing, 2 held, 3 releasing and
-        // 3 capture kinds x 3 timestamps of ordered placements, plus two
-        // idle states for the stationary sample.
+        // For each placement and actual owner there is one idle state,
+        // two pressing, two held and three releasing states. Only a native
+        // owner can drain four capture types. Local touch can drain one.
+        const ACTIVE: usize = 1 + 2 + 2 + 3;
+        const NON_ORDERED: usize = 1 + 2 * (3 * ACTIVE + 5 * TIMES.len());
         assert_eq!(
             reachable[..n]
                 .iter()
                 .filter(|p| matches!(p.hover, Hover::Away | Hover::Positioned))
                 .count(),
-            73
+            NON_ORDERED
         );
-        assert_eq!(n, 73 + 1 + 2 + 2 + 3 + 3 * 3 + 2);
+        // Native-only ordered placement, plus the two idle sampling states.
+        assert_eq!(n, NON_ORDERED + ACTIVE + 4 * TIMES.len() + 2);
         for code in [0, 17, u32::MAX] {
             assert!(decode(code, false, 0).is_none());
         }
