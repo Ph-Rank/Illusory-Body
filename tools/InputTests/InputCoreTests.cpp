@@ -381,7 +381,6 @@ void TestTapDeadlines() {
 		Check(deadline(down, altered) == ordinary, "reject a broken local tap");
 	}
 	Relay::DeliveryRequest request{};
-	request.nativePress = true;
 	request.pairedRelease = up.ordinal;
 	request.layout = down.layout;
 	request.physicalSequence = down.physicalSequence;
@@ -397,7 +396,7 @@ void TestTapDeadlines() {
 		case 3: ++altered.visual.x; break;
 		case 4: ++altered.visual.y; break;
 		case 5: altered.pairedRelease.reset(); break;
-		case 6: altered.nativePress = false; break;
+		case 6: altered.message = WM_MOUSEMOVE; break;
 		case 7: altered.message = WM_RBUTTONDOWN; break;
 		case 8: altered.buttonData = XBUTTON1; break;
 		case 9: altered.unroutedHardwareSequence.reset(); break;
@@ -445,6 +444,40 @@ void TestTapDeadlines() {
 	Check(deadline(down, up) == extended, "matching X button");
 	up.data = MAKELONG(0, XBUTTON2);
 	Check(deadline(down, up) == ordinary, "distinct X buttons");
+}
+
+void TestDeliveryShape() {
+	using Request = Magpie::VnPointerRelay::DeliveryRequest;
+	for (const auto& button : TrackableButtons) {
+		for (const bool down : {false, true}) {
+			for (uint32_t flags = 0; flags < 16u; ++flags) {
+				Request r{ .message = down ? button.down : button.up, .buttonData = button.data };
+				const bool original = (flags & 1u) != 0;
+				const bool local = (flags & 2u) != 0;
+				const bool moving = (flags & 4u) != 0;
+				const bool paired = (flags & 8u) != 0;
+				r.originalRelease = original;
+				if (local) r.unroutedHardwareSequence = 0;
+				if (moving) r.moveFrom = POINT{1, 2};
+				if (paired) r.pairedRelease = 0;
+				Check(r.Press() == down && r.Release() != down, "button direction follows its message");
+				Check(r.Valid() == ((!original || !down) && (!moving || (local && !original)) &&
+					(!paired || (local && down))), "reject contradictory delivery metadata");
+			}
+		}
+	}
+	for (UINT msg : {WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOUSEHWHEEL,
+			WM_XBUTTONUP, WM_XBUTTONDOWN, WM_KEYDOWN}) {
+		Request r{ .message = msg };
+		Check(r.Valid() == (msg == WM_MOUSELEAVE || msg == WM_MOUSEMOVE), "only pointer events enter the broker");
+		Check(!r.Press() && !r.Release() && !NativeDelivery{r, 0}.CanSendRelease(0),
+			"unrecognized input cannot generate a button");
+		r.pairedRelease = 0;
+		Check(!r.Valid(), "a non-button cannot own a tap");
+		r.pairedRelease.reset();
+		r.originalRelease = true;
+		Check(!r.Valid(), "only a release can pass through");
+	}
 }
 
 void TestSubmissionRace() {
@@ -514,7 +547,6 @@ void TestNativeDelivery() {
 	Check(motion.Inspect(1, WM_MOUSEMOVE, 0) == Step::Complete, "moving without a click");
 	Check(!motion.CanSendRelease(10), "motion is never a release");
 
-	request.nativePress = true;
 	request.message = WM_XBUTTONDOWN;
 	request.buttonData = XBUTTON2;
 	const DWORD activity = MAKELONG(WM_XBUTTONDOWN, XBUTTON2);
@@ -553,7 +585,6 @@ void TestNativeDelivery() {
 	Check(down.Accepted() && !down.DeniedTap(), "an accepted down stays an obligation");
 	Check(down.Inspect(2, WM_XBUTTONDOWN, XBUTTON2) == Step::Reject && !down.CanSendRelease(30), "no duplicate press");
 
-	request.nativePress = false;
 	request.message = WM_XBUTTONUP;
 	NativeDelivery up{request, activity};
 	Check(up.CanSendRelease(1) && up.Inspect(0, WM_XBUTTONUP, XBUTTON2) == Step::Reject, "unarmed release");
@@ -729,6 +760,7 @@ void TestInputCore() {
 	TestBacklog();
 	TestBacklogTapBoundary();
 	TestTapDeadlines();
+	TestDeliveryShape();
 	TestSubmissionRace();
 	TestNativePlacement();
 	TestNativeDelivery();

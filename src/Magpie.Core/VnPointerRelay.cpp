@@ -20,7 +20,7 @@
 namespace Magpie {
 namespace {
 // 0x64 publishes the layout and input scope with the selected view.
-constexpr uint32_t Protocol = 0x56524C65;
+constexpr uint32_t Protocol = 0x56524C66;
 constexpr size_t ButtonReserve = 4;
 constexpr size_t EchoCapacity = 16;
 using View = InputCore::RelayView;
@@ -100,8 +100,8 @@ struct Shared {
 	VnPointerRelay::DeliveryResult returnResult = VnPointerRelay::DeliveryResult::Outside;
 };
 
-static_assert(sizeof(VnPointerRelay::DeliveryRequest) == 88 &&
-	offsetof(VnPointerRelay::DeliveryRequest, pairedRelease) == 80,
+static_assert(sizeof(VnPointerRelay::DeliveryRequest) == 80 &&
+	offsetof(VnPointerRelay::DeliveryRequest, pairedRelease) == 72,
 	"Changing the delivery layout requires a new broker protocol");
 static_assert(sizeof(VnPointerRelay::Report) == 48 && offsetof(VnPointerRelay::Report, ordinal) == 28,
 	"Changing the report layout requires a new broker protocol");
@@ -972,7 +972,7 @@ struct Broker {
 			const auto& job = state.delivery;
 			auto result = DeliverMouse(job);
 			if (result != Result::Pending && result != Result::Delivered &&
-				job.pairedRelease && job.nativePress && job.unroutedHardwareSequence) {
+				job.pairedRelease && job.Press() && job.unroutedHardwareSequence) {
 				const auto now = GetTickCount64();
 				if (now > job.deadline && (!delivery || (delivery->Press() && !delivery->Accepted()))) {
 					// Retire exactly this pair on proof that the sender never
@@ -1422,10 +1422,10 @@ struct Broker {
 				state.physical != request.physicalSequence || GetForegroundWindow() != state.game ||
 				!MatchesDeliveryInput(state, request))
 				return Result::Outside;
-			if (nativeInput.Busy() || (GetAsyncKeyState(button->virtualKey) < 0) != request.nativePress)
+			if (nativeInput.Busy() || (GetAsyncKeyState(button->virtualKey) < 0) != request.Press())
 				return GetTickCount64() <= request.AcknowledgeBy() ?
 					Result::Pending : Result::Outside;
-			if (!request.nativePress) {
+			if (!request.Press()) {
 				auto owned = activity;
 				if (!state.buttonToRelease.compare_exchange_strong(owned, 0, std::memory_order_acq_rel))
 					return Result::Outside;
@@ -1483,7 +1483,7 @@ struct Broker {
 				GetForegroundWindow() != state.game || !GetPhysicalCursorPos(&confirmedPoint) ||
 				(!SamePoint(native, confirmedPoint) && !(delivery && delivery->OwnsTransition(native, confirmedPoint, state.localGameCursorMasked))) ||
 				request.physicalSequence != state.physical.load(std::memory_order_acquire)) return Result::Outside;
-			return request.nativePress ? DeliverNativePress(request) : DeliverButtonRelease(request);
+			return request.Press() ? DeliverNativePress(request) : DeliverButtonRelease(request);
 		}
 
 		if (request.unroutedHardwareSequence) {
@@ -2338,6 +2338,7 @@ bool VnPointerRelay::RelayedButtonIsDown() const noexcept {
 }
 
 bool VnPointerRelay::QueueDelivery(const DeliveryRequest& request) noexcept {
+	if (!request.Valid()) return false;
 	auto& state = *_state->shared;
 	const auto sent = state.deliverySent.load(std::memory_order_relaxed);
 	if (!state.ready || sent != state.deliverySeen.load(std::memory_order_acquire)) return false;

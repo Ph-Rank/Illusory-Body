@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "VnProjection.h"
+#include "VnMouseButtons.h"
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -35,10 +36,9 @@ public:
 		ULONGLONG deadline = 0;
 		UINT message = WM_MOUSEMOVE;
 		WORD buttonData = 0;
-		POINT visual{};
-		bool nativePress = false;
-		DWORD hardwareSequence = 0;
 		bool originalRelease = false;
+		POINT visual{};
+		DWORD hardwareSequence = 0;
 		std::optional<DWORD> unroutedHardwareSequence;
 		// Present only for a native move from a masked, already owned position.
 		// The button still requires the exact final position in the hook.
@@ -46,6 +46,27 @@ public:
 		// A withdrawal retires only the exact release verified at admission.
 		// A zero ordinal is valid after wraparound.
 		std::optional<uint32_t> pairedRelease;
+
+		// The Win32 transition is the only source of direction. A motion,
+		// leave or malformed button cannot acquire a release obligation.
+		bool Press() const noexcept {
+			const auto* button = InputCore::FindButtonTransition(message, buttonData);
+			return button && message == button->down;
+		}
+		bool Release() const noexcept {
+			const auto* button = InputCore::FindButtonTransition(message, buttonData);
+			return button && message == button->up;
+		}
+		bool Valid() const noexcept {
+			if (moveFrom && (!unroutedHardwareSequence || originalRelease)) return false;
+			if (message == WM_MOUSEMOVE || message == WM_MOUSELEAVE)
+				return !buttonData && !originalRelease && !pairedRelease &&
+					(message != WM_MOUSELEAVE || !unroutedHardwareSequence);
+			const auto* button = InputCore::FindButtonTransition(message, buttonData);
+			if (!button) return false;
+			if (message == button->down) return !originalRelease && (!pairedRelease || unroutedHardwareSequence);
+			return !pairedRelease;
+		}
 
 		// A local packet can expire while the broker is reporting its
 		// outcome. Keep that slot until acknowledgement or its watchdog.

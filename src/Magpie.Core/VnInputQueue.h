@@ -129,7 +129,7 @@ public:
 	// Only the prevalidated local pair may lose its release after the
 	// broker has positively withdrawn the corresponding unissued press.
 	bool WithdrawRelease(const VnPointerRelay::DeliveryRequest& press) noexcept {
-		if (empty() || !press.pairedRelease || !press.nativePress || !press.unroutedHardwareSequence)
+		if (empty() || !press.pairedRelease || !press.Press() || !press.unroutedHardwareSequence)
 			return false;
 		const auto* button = TrackedButton(MAKELONG(press.message, press.buttonData));
 		const auto& up = front();

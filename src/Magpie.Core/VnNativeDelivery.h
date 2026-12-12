@@ -66,8 +66,8 @@ struct NativeDelivery {
 	}
 
 	bool Motion() const noexcept { return request.message == WM_MOUSEMOVE; }
-	bool Press() const noexcept { return request.nativePress; }
-	bool Release() const noexcept { return !Motion() && !Press(); }
+	bool Press() const noexcept { return request.Press(); }
+	bool Release() const noexcept { return request.Release(); }
 
 	// Only an up that never reached the hook may be resubmitted once.
 	bool CanSendRelease(ULONGLONG now) const noexcept {

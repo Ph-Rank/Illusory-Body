@@ -2541,7 +2541,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			// button or inject a second move from inside that button's path.
 			if (result == Result::Pending && GetTickCount64() <= relayDelivery->AcknowledgeBy()) { Schedule(4); return true; }
 			const auto request = *std::exchange(relayDelivery, std::nullopt);
-			if (request.nativePress) {
+			if (request.Press()) {
 				if (result == Result::Withdrawn && nativeButton && !relay->OwnsButtonPress() &&
 					relay->LocalGameCursorMasked() && request.layout == relay->Layout() &&
 					request.physicalSequence == relay->PhysicalSequence() && RelayAllowed() &&
@@ -2885,8 +2885,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 					(relayedRelease ? VnPointerRelay::MaxPressAge : RelayDeliveryTimeout);
 				auto request = VnPointerRelay::DeliveryRequest{at, hit, report.physicalSequence, report.layout,
 					relayedPress ? std::min(timing.deadline, GetTickCount64() + VnPointerRelay::LocalMaxPressAge) : deliveryDeadline,
-					report.message, LOWORD(data), report.position,
-					relayedPress, relay->HardwareSequence(), originalRelease};
+					report.message, LOWORD(data), originalRelease, report.position, relay->HardwareSequence()};
 				if (report.localMouse &&
 					(relayedPress || relayedRelease || (pointerSession.IsNative() && report.message == WM_MOUSEMOVE)))
 					request.unroutedHardwareSequence = report.unroutedHardwareSequence;
@@ -3459,9 +3458,10 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		}
 		if (nativePress && !next) {
 			const auto message = ButtonMessage(phase);
-			const VnPointerRelay::DeliveryRequest request{at, WindowFromPoint(at), relay->PhysicalSequence(),
-				relay->Layout(), GetTickCount64() + VnPointerRelay::MaxPressAge, message, LOWORD(action.button.data), {},
-				true, relay->HardwareSequence()};
+			const VnPointerRelay::DeliveryRequest request{ .position = at, .hit = WindowFromPoint(at),
+				.physicalSequence = relay->PhysicalSequence(), .layout = relay->Layout(),
+				.deadline = GetTickCount64() + VnPointerRelay::MaxPressAge, .message = message,
+				.buttonData = LOWORD(action.button.data), .hardwareSequence = relay->HardwareSequence() };
 			if (message && relay->QueueDelivery(request)) {
 				relayDelivery = request;
 				nativeButton = action.button;
@@ -3470,9 +3470,10 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			}
 		} else if (nativePress && next == last && relay->OwnsButtonPress()) {
 			const auto message = ButtonMessage(phase);
-			const VnPointerRelay::DeliveryRequest request{at, WindowFromPoint(at), relay->PhysicalSequence(),
-				relay->Layout(), GetTickCount64() + VnPointerRelay::MaxPressAge, message, LOWORD(action.button.data), {},
-				false, relay->HardwareSequence()};
+			const VnPointerRelay::DeliveryRequest request{ .position = at, .hit = WindowFromPoint(at),
+				.physicalSequence = relay->PhysicalSequence(), .layout = relay->Layout(),
+				.deadline = GetTickCount64() + VnPointerRelay::MaxPressAge, .message = message,
+				.buttonData = LOWORD(action.button.data), .hardwareSequence = relay->HardwareSequence() };
 			if (message && relay->QueueDelivery(request)) relayDelivery = request;
 			else GameAction(at, phase, action.button.data, &action.button, !guardedTouch || legacySdl);
 		} else if (guardedTouch && phase == Mouse::None) {
