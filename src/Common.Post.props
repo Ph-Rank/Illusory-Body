@@ -198,13 +198,23 @@ ClCompileWithExternalIncludeOptions = outputItems.ToArray();
     </Task>
   </UsingTask>
 
+  <Target Name="_RestoreNativeLibrarySearchPath">
+    <SetEnv Name="LIB" Prefix="false" Value="$(LIB)" />
+  </Target>
+
   <Target Name="AddExternalIncludeOptions" BeforeTargets="ClCompile">
+    <!-- Only the inline C# compiler runs here. The Visual C++ LIB value
+         includes optional ATL and SDK folders even on minimal Build Tools
+         installations. Keep it intact for every native tool. -->
+    <SetEnv Name="LIB" Prefix="false" Value="" />
     <AddExternalIncludeOptionsTask ClCompile="@(ClCompile)" UserSourceDir="$(SolutionDir)\src" ProjectDir="$(ProjectDir)">
       <Output TaskParameter="ClCompileWithExternalIncludeOptions" ItemName="_ClCompileWithExternalIncludeOptions" />
     </AddExternalIncludeOptionsTask>
+    <SetEnv Name="LIB" Prefix="false" Value="$(LIB)" />
     <ItemGroup>
       <ClCompile Remove="@(ClCompile)" />
       <ClCompile Include="@(_ClCompileWithExternalIncludeOptions)" />
     </ItemGroup>
+    <OnError ExecuteTargets="_RestoreNativeLibrarySearchPath" />
   </Target>
 </Project>
