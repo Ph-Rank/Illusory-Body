@@ -1624,7 +1624,11 @@ void Renderer::_InitializeVnRegionState() noexcept {
 		texture->GetDesc(&desc);
 		return { int32_t(desc.Width), int32_t(desc.Height) };
 	};
-	auto* source = _frameSource->GetOutput();
+	// If a game-fit stage restores the authored resolution, the input to
+	// CuNNy is that working surface. The CPU planner runs before restoration
+	// and is valid only for a direct capture. GPU plans run afterwards.
+	auto* source = _effectDrawers.front().GetTexture(0);
+	const bool directCapture = source == _frameSource->GetOutput();
 	const VnDirtyGraph graph{
 		.cunnySourceSha256 = _verifiedVnSourceDigests[0],
 		.bicubicSourceSha256 = _verifiedVnSourceDigests[1],
@@ -1639,7 +1643,7 @@ void Renderer::_InitializeVnRegionState() noexcept {
 	if (_effectDrawers[0].SupportsVnIndirect() && _effectDrawers[1].SupportsVnIndirect()) {
 		auto state = previous ? std::move(previous) : std::make_unique<VnIndirectState>();
 		const auto& options = ScalingWindow::Get().Options();
-		const bool planDialogue = options.autoProtectDialogue && !_playSource && !options.hybridDialogueRegion && !options.bitmapDialogueRegion;
+		const bool planDialogue = directCapture && options.autoProtectDialogue && !options.hybridDialogueRegion && !options.bitmapDialogueRegion;
 		if (state->Initialize(context, source, graph, planDialogue)) {
 			_vnIndirect = std::move(state);
 			Logger::Get().Info(_vnIndirect->PlansDialogue() ? "Enabled GPU region updates for artwork and automatic text protection" :
@@ -1647,7 +1651,7 @@ void Renderer::_InitializeVnRegionState() noexcept {
 		} else {
 			Logger::Get().Info("VN GPU-owned regions unavailable for this graph; drawing full frames");
 		}
-	} else if (_effectDrawers[0].SupportsVnRegions() && _effectDrawers[1].SupportsVnRegions()) {
+	} else if (directCapture && _effectDrawers[0].SupportsVnRegions() && _effectDrawers[1].SupportsVnRegions()) {
 		auto state = std::make_unique<VnPartialState>();
 		if (state->Initialize(context, source, graph, ++_vnGeneration)) {
 			_vnPartial = std::move(state);

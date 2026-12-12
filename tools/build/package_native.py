@@ -53,6 +53,17 @@ ENHANCED_ANIME4K_BUNDLED_EFFECTS = {
 }
 LANCZOS_BUNDLED_EFFECTS = {"Lanczos_0000", "Lanczos_0002"}
 VN_OUTPUT_FIT_BUNDLED_EFFECTS = {"VisualNovel#VnOutputFit_0000", "VisualNovel#VnOutputFit_0002"}
+REGIONAL_BUNDLED_EFFECTS = {
+    f"{model}_{flags:04x}"
+    for model in (
+        "Anime4K#Anime4K_Upscale_Denoise_L",
+        "Anime4K#Anime4K_Upscale_Denoise_VL",
+        "Anime4K#Anime4K_Upscale_Denoise_UL",
+        "CuNNy2#CuNNy-4x16-NVL",
+        "Bicubic",
+    )
+    for flags in (0x8, 0xa)
+}
 FILE_ISOLATION_PATH = "src/VnUpscaler.Player/Win32Isolation.props"
 GUIDES = ("docs/VN-Upscaler.md", "docs/COMPATIBILITY.md", "docs/UU-REMOTE.md", "docs/ARCHITECTURE.md")
 GUIDE_LINK = re.compile(r"\[([^\[\]\n]+)\]\(([^()\s]+)\)")
@@ -349,6 +360,8 @@ def verify_runtime_members(archive, manifest):
                 expected_shaders |= LANCZOS_BUNDLED_EFFECTS
             if version >= (0, 7, 228, 0):
                 expected_shaders |= VN_OUTPUT_FIT_BUNDLED_EFFECTS
+            if version >= (0, 7, 246, 0):
+                expected_shaders |= REGIONAL_BUNDLED_EFFECTS
             if set(bundled_shaders) != expected_shaders:
                 raise ValueError("The packaged shader variants do not match this version")
         required = {

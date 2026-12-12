@@ -33,6 +33,22 @@ int wmain(int argc, wchar_t** argv) {
 				if (EffectCompiler::Compile(effect, flags)) return ERROR_INVALID_DATA;
 			}
 		}
+		// A packaged player reads immutable shader variants. Bake the exact
+		// source-verified dispatches that the automatic hardware path requests.
+		for (const char* name : {
+			"Anime4K\\Anime4K_Upscale_Denoise_L",
+			"Anime4K\\Anime4K_Upscale_Denoise_VL",
+			"Anime4K\\Anime4K_Upscale_Denoise_UL",
+			"CuNNy2\\CuNNy-4x16-NVL",
+			"Bicubic"
+		}) {
+			for (const auto precision : { EffectCompilerFlags::None, EffectCompilerFlags::NoFP16 }) {
+				EffectDesc effect{ .name = name };
+				std::string_view verified;
+				if (EffectCompiler::Compile(effect, precision | EffectCompilerFlags::VnIndirectDispatch,
+					nullptr, &verified) || verified.empty()) return ERROR_INVALID_DATA;
+			}
+		}
 		const phmap::flat_hash_map<std::string, float> bicubicParameters{ {"paramB", 0.0f}, {"paramC", 0.5f} };
 		EffectDesc bicubic{ .name = "Bicubic" };
 		if (EffectCompiler::Compile(bicubic, EffectCompilerFlags::NoFP16 | EffectCompilerFlags::InlineParams,
