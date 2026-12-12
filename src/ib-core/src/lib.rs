@@ -5,6 +5,7 @@
 #![no_std]
 
 mod motion;
+mod relay;
 mod stream;
 #[cfg(test)]
 mod tests;
@@ -16,6 +17,12 @@ use stream::{Commands, Edge, Epoch, Stamp, Stream};
 // The corresponding C++ ABI checks are in VnInputCore.h. The state is
 // opaque, never shared between processes and never copied by the host.
 const _: () = {
+    assert!(
+        size_of::<relay::Session>() <= 32
+            && align_of::<relay::Session>() <= 8
+            && !needs_drop::<relay::Session>()
+    );
+    assert!(size_of::<relay::View>() == 4 && align_of::<relay::View>() == 1);
     assert!(size_of::<Stream>() <= 128 && align_of::<Stream>() <= 8 && !needs_drop::<Stream>());
     assert!(size_of::<Stamp>() == 24 && size_of::<Sample>() == 44);
     assert!(size_of::<Commands>() == 56 && size_of::<Edge>() == 16);
@@ -66,4 +73,22 @@ pub extern "C" fn ib_mouse_device(state: &mut Stream, epoch: Epoch, absolute: u3
 #[unsafe(no_mangle)]
 pub extern "C" fn ib_mouse_delta(sample: &Sample, raw: Point, measured: u32) -> Point {
     sample.relative((measured != 0).then_some(raw))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ib_relay_init(storage: &mut MaybeUninit<relay::Session>) -> relay::View {
+    storage.write(relay::Session::default()).view(true)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ib_relay_step(
+    state: &mut relay::Session,
+    action: u32,
+    captured: u32,
+    tick: u64,
+) -> relay::View {
+    match relay::decode(action, captured != 0, tick) {
+        Some(event) => state.step(event),
+        None => state.view(false),
+    }
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "VnInputCore.h"
+#include "VnRelaySession.h"
 #include "VnInputQueue.h"
 #include "VnProjection.h"
 #include <cstdio>
@@ -137,6 +138,26 @@ void TestConcurrentChannel() {
 
 void TestInputCore() {
 	TestAbi();
+	RelaySession pointer;
+	Check(!pointer.IsLocal() && !pointer.Hovering() && !pointer.Pressed(), "idle input adapter");
+	Check(!pointer.BeginPress(false) && pointer.Select(true, true), "source required");
+	pointer.Arrive();
+	Check(pointer.IsNative() && pointer.Hovering() && pointer.BeginPress(false) &&
+		pointer.AwaitingPress() && pointer.Pressed(), "local press");
+	Check(!pointer.Select(false, false) && pointer.ConfirmPress() && !pointer.ConfirmPress(), "exclusive owner");
+	Check(pointer.BeginRelease() && pointer.AwaitingRelease() && pointer.ConfirmRelease(true, 42), "release confirmed");
+	Check(!pointer.Pressed() && pointer.Draining() && !pointer.BeginRelease(), "up cannot replay");
+	pointer.Observe(true, 41);
+	Check(pointer.Draining() && !pointer.Select(true, true), "release handler still has capture");
+	pointer.Observe(false, 41);
+	Check(!pointer.Draining() && pointer.Select(false, false) && !pointer.Hovering(), "handoff after capture");
+	Check(pointer.BeginPress(false) && pointer.ConfirmPress() && pointer.BeginRelease() &&
+		pointer.ConfirmRelease(true, 45) && !pointer.Draining(), "remote does not inherit capture fence");
+	Check(pointer.Select(true, false) && !pointer.IsNative() && pointer.BeginPress(true) &&
+		pointer.ConfirmPress() && pointer.BeginRelease() && pointer.ConfirmRelease(true, 50) &&
+		!pointer.Draining(), "preexisting capture does not delay the next press");
+	pointer.Reset();
+	Check(!pointer.Pressed() && !pointer.Hovering() && !pointer.IsLocal(), "adapter reset");
 	TestLayout();
 	TestBacklog();
 	TestConcurrentChannel();

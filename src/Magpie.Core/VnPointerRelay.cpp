@@ -417,7 +417,11 @@ public:
 		}
 	}
 
+	HANDLE Completion() const noexcept { return _wake.get(); }
+
 	bool Initialize() noexcept {
+		_wake.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+		if (!_wake) return false;
 		_work = CreateThreadpoolWork(Callback, this, nullptr);
 		return _work != nullptr;
 	}
@@ -509,9 +513,13 @@ private:
 		}
 		dispatch._inserted.store(inserted, std::memory_order_relaxed);
 		dispatch._completed.store(submission, std::memory_order_release);
+		// The hook observes an edge before Windows updates the button state.
+		// Wake the owner again after SendInput actually returns.
+		SetEvent(dispatch._wake.get());
 	}
 
 	Shared& _state;
+	wil::unique_handle _wake;
 	PTP_WORK _work{};
 	std::atomic<DWORD> _submitted = 0, _completed = 0;
 	std::atomic<bool> _inserted = false;
@@ -1265,6 +1273,7 @@ struct Broker {
 			if (pendingPress->passedHook && GetAsyncKeyState(button->virtualKey) < 0) return Result::Delivered;
 			return nativeButtons.FinishedWithoutInput() ? Result::Rejected : Result::Pending;
 		}
+		if (nativeButtons.Busy()) return Result::Pending;
 		if (GetAsyncKeyState(button->virtualKey) < 0) return Result::Outside;
 
 		DWORD free = 0;
@@ -1400,7 +1409,7 @@ struct Broker {
 				state.physical != request.physicalSequence || GetForegroundWindow() != state.game ||
 				!MatchesDeliveryInput(state, request))
 				return Result::Outside;
-			if ((GetAsyncKeyState(button->virtualKey) < 0) != request.nativePress)
+			if (nativeButtons.Busy() || (GetAsyncKeyState(button->virtualKey) < 0) != request.nativePress)
 				return GetTickCount64() <= request.deadline + VnPointerRelay::LocalButtonAckGrace ?
 					Result::Pending : Result::Outside;
 			if (!request.nativePress) {
@@ -2399,9 +2408,10 @@ static int RunRelay(HWND picture, DWORD pid, HANDLE mapping, HANDLE event, HANDL
 		}
 		shared->ready = true;
 		SetEvent(notify.get());
-		const HANDLE handles[] = {owner.get(), client, hover.get()};
+		const HANDLE handles[] = {owner.get(), client, hover.get(), broker.nativeButtons.Completion()};
+		const DWORD count = broker.nativeButtons.Completion() ? ARRAYSIZE(handles) : ARRAYSIZE(handles) - 1;
 		while (!shared->stop) {
-			const auto wait = MsgWaitForMultipleObjectsEx(ARRAYSIZE(handles), handles, broker.WaitForInput(), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+			const auto wait = MsgWaitForMultipleObjectsEx(count, handles, broker.WaitForInput(), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
 			if (wait == WAIT_OBJECT_0 || wait == WAIT_OBJECT_0 + 1 || wait == WAIT_FAILED) break;
 			const auto request = shared->sourceAppearanceRequest.load(std::memory_order_acquire);
 			const auto appearance = broker.sourceAppearance.Update(shared->game, shared->gamePid,
@@ -2430,7 +2440,8 @@ static int RunRelay(HWND picture, DWORD pid, HANDLE mapping, HANDLE event, HANDL
 				PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE); ++drained) {
 				DispatchMessageW(&message);
 			}
-			if (!shared->stop && (wait == WAIT_OBJECT_0 + 2 || broker.pendingPress || broker.pendingRelease)) broker.DispatchCommands();
+			if (!shared->stop && ((wait >= WAIT_OBJECT_0 + 2 && wait < WAIT_OBJECT_0 + count) ||
+				broker.pendingPress || broker.pendingRelease)) broker.DispatchCommands();
 			broker.RestoreDesktopCursorAfterInput();
 			broker.AdvanceLocalMotion();
 			broker.ConfirmDeferredReturn();
