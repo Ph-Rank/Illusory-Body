@@ -2522,16 +2522,12 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		if (RestoreLocalCursorImage()) return true;
 		if (relayDelivery) {
 			const auto result = relay->CheckDelivery();
-			const auto& pendingDelivery = *relayDelivery;
-			const auto acknowledgementDeadline = pendingDelivery.deadline +
-				(pendingDelivery.unroutedHardwareSequence && RelayedButton(pendingDelivery.message, DWORD(pendingDelivery.buttonData) << 16) ?
-					VnPointerRelay::LocalButtonAckGrace : 0);
 			// The helper signals its event on completion. A timer is the
 			// watchdog, never a self-posting loop while a worker is busy.
 			// Expiry makes the helper reject a stale hover. It does not
 			// return the delivery slot. Never replace the pending move with a
 			// button or inject a second move from inside that button's path.
-			if (result == Result::Pending && GetTickCount64() <= acknowledgementDeadline) { Schedule(4); return true; }
+			if (result == Result::Pending && GetTickCount64() <= relayDelivery->AcknowledgeBy()) { Schedule(4); return true; }
 			const auto request = *std::exchange(relayDelivery, std::nullopt);
 			if (request.nativePress) {
 				if (result == Result::Withdrawn && nativeButton && !relay->OwnsButtonPress() &&

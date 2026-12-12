@@ -314,7 +314,7 @@ void TestTapDeadlines() {
 	}
 	// Queueing a younger tap must neither refresh the older one nor
 	// cause a failed delivery slot to discard the younger one.
-	const auto cutoff = extended - Relay::LocalButtonAckGrace;
+	const auto cutoff = extended - Relay::LocalAckGrace;
 	Check(deadline(down, up) == extended && !queue.DiscardExpiredTap(cutoff), "ack budget inclusive");
 	auto later = down;
 	later.enqueuedAt += 140;
@@ -414,6 +414,17 @@ void TestNativeDelivery() {
 	request.buttonData = XBUTTON2;
 	const DWORD activity = MAKELONG(WM_XBUTTONDOWN, XBUTTON2);
 	NativeDelivery down{request, activity, 2};
+	const auto from = *request.moveFrom, to = request.position;
+	Check(!down.OwnsTransition(from, to, true), "an unconfirmed prefix cannot explain pointer movement");
+	auto moving = down;
+	moving.prefixAccepted = true;
+	Check(moving.OwnsTransition(from, to, true) && !moving.OwnsTransition(to, from, true)
+		&& !moving.OwnsTransition(from, {to.x + 1, to.y}, true) && !moving.OwnsTransition({from.x, from.y + 1}, to, true)
+		&& !moving.OwnsTransition(from, to, false), "only this forward masked placement can cross validation");
+	moving.request.unroutedHardwareSequence.reset();
+	Check(!moving.OwnsTransition(from, to, true), "remote edges cannot reuse the local prefix");
+	Check(motion.request.AcknowledgeBy() > motion.request.deadline && down.request.AcknowledgeBy() > down.request.deadline &&
+		moving.request.AcknowledgeBy() == moving.request.deadline, "acknowledgement grace only for tagged local packets");
 	Check(down.Inspect(2, WM_MOUSEMOVE, 0) == Step::MoveBeforeEdge, "prefix does not acknowledge down");
 	Check(down.Inspect(2, WM_XBUTTONDOWN, XBUTTON1) == Step::Reject, "different button rejected");
 	Check(down.Inspect(2, WM_XBUTTONDOWN, XBUTTON2) == Step::Complete, "press received");
@@ -426,7 +437,9 @@ void TestNativeDelivery() {
 	Check(up.CanSendRelease(1) && up.Inspect(0, WM_XBUTTONUP, XBUTTON2) == Step::Reject, "unarmed release");
 	up.SubmittedRelease(3, 1);
 	Check(!up.CanSendRelease(10) && up.CanSendRelease(11), "wait for original up");
+	up.prefixAccepted = true;
 	up.SubmittedRelease(4, 11);
+	Check(!up.prefixAccepted, "a retry has to validate its own prefix");
 	Check(!up.CanSendRelease(90) && up.Inspect(3, WM_XBUTTONUP, XBUTTON2) == Step::Reject, "retired first tag");
 	Check(up.Inspect(4, WM_XBUTTONUP, XBUTTON2) == Step::Complete, "retried up");
 	request.originalRelease = true;

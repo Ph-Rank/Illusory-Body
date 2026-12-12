@@ -101,7 +101,7 @@ public:
 		// A transaction too close to expiry must not enter a native
 		// dispatch slot. A late rejection there would cancel younger input.
 		bool Expired(ULONGLONG now) const noexcept {
-			return now > deadline || (tap && deadline - now < VnPointerRelay::LocalButtonAckGrace);
+			return now > deadline || (tap && deadline - now < VnPointerRelay::LocalAckGrace);
 		}
 	};
 

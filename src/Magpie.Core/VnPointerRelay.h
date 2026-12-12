@@ -26,7 +26,7 @@ public:
 	// Extra time is only for buffering a complete, stationary local tap.
 	// Neither the hit-test lease nor an open drag can borrow this budget.
 	static constexpr ULONGLONG LocalTapBudget = 440;
-	static constexpr ULONGLONG LocalButtonAckGrace = 32;
+	static constexpr ULONGLONG LocalAckGrace = 32;
 
 	struct DeliveryRequest {
 		POINT position{};
@@ -44,6 +44,13 @@ public:
 		// The button still requires the exact final position in the hook.
 		std::optional<POINT> moveFrom;
 		bool bufferedTap = false;
+
+		// A local packet can expire while the broker is reporting its
+		// outcome. Keep that slot until acknowledgement or its watchdog.
+		// Neither the sender nor the hook may submit past deadline.
+		ULONGLONG AcknowledgeBy() const noexcept {
+			return deadline + (unroutedHardwareSequence ? LocalAckGrace : 0);
+		}
 	};
 
 	struct PointerReturn {

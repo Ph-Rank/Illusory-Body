@@ -1368,7 +1368,8 @@ struct Broker {
 						LocalStamp(packet.request.layout, mouse.time), *packet.request.moveFrom, mouse.pt};
 				}
 			}
-			packet.passedHook = step == NativeDelivery::Step::Complete;
+			if (step == NativeDelivery::Step::MoveBeforeEdge) packet.prefixAccepted = true;
+			else packet.passedHook = true;
 			return true;
 		}
 		if (localDesktopExit && localDesktopExit->tag == mouse.dwExtraInfo) {
@@ -1439,7 +1440,7 @@ struct Broker {
 				!MatchesDeliveryInput(state, request))
 				return Result::Outside;
 			if (nativeInput.Busy() || (GetAsyncKeyState(button->virtualKey) < 0) != request.nativePress)
-				return GetTickCount64() <= request.deadline + VnPointerRelay::LocalButtonAckGrace ?
+				return GetTickCount64() <= request.AcknowledgeBy() ?
 					Result::Pending : Result::Outside;
 			if (!request.nativePress) {
 				auto owned = activity;
@@ -1494,8 +1495,10 @@ struct Broker {
 		}
 
 		if (request.message != WM_MOUSEMOVE) {
+			POINT current{};
 			if (state.stop || !state.active || state.layout != request.layout || GetTickCount64() > request.deadline ||
-				GetForegroundWindow() != state.game || !AtPoint(native) ||
+				GetForegroundWindow() != state.game || !GetPhysicalCursorPos(&current) ||
+				(!SamePoint(native, current) && !(delivery && delivery->OwnsTransition(native, current, state.localGameCursorMasked))) ||
 				request.physicalSequence != state.physical.load(std::memory_order_acquire)) return Result::Outside;
 			return request.nativePress ? DeliverNativePress(request) : DeliverButtonRelease(request);
 		}

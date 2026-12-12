@@ -46,7 +46,7 @@ struct NativeDelivery {
 	DWORD activity; // buttonToRelease while this operation owns the slot
 	ULONG_PTR tag = 0;
 	ULONGLONG retryAt = 0;
-	bool retried = false, passedHook = false;
+	bool retried = false, passedHook = false, prefixAccepted = false;
 
 	bool Motion() const noexcept { return request.message == WM_MOUSEMOVE; }
 	bool Press() const noexcept { return request.nativePress; }
@@ -57,6 +57,7 @@ struct NativeDelivery {
 		return Release() && !request.originalRelease && !passedHook && !retried && now >= retryAt;
 	}
 	void SubmittedRelease(ULONG_PTR next, ULONGLONG now) noexcept {
+		prefixAccepted = false;
 		retried = tag != 0;
 		tag = next;
 		retryAt = now + 10;
@@ -68,6 +69,15 @@ struct NativeDelivery {
 			return Motion() ? Step::Complete : Step::MoveBeforeEdge;
 		return !Motion() && message == request.message && data == request.buttonData ?
 			Step::Complete : Step::Reject;
+	}
+
+	// During target validation the hook may admit this packet's prefix.
+	// Only that forward transition can change a valid origin. It never
+	// authorizes the edge itself or a return to the old position.
+	bool OwnsTransition(POINT before, POINT after, bool masked) const noexcept {
+		return prefixAccepted && tag && !Motion() && masked && request.unroutedHardwareSequence && request.moveFrom &&
+			before.x == request.moveFrom->x && before.y == request.moveFrom->y &&
+			after.x == request.position.x && after.y == request.position.y;
 	}
 
 	// A movement can be seen by the hook before its new pixel is visible to
