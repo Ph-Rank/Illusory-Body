@@ -273,6 +273,24 @@ void TestNativeDelivery() {
 	request.message = WM_XBUTTONDOWN;
 	request.buttonData = XBUTTON2;
 	const DWORD activity = MAKELONG(WM_XBUTTONDOWN, XBUTTON2);
+	auto before = motion.request;
+	before.hit = request.hit = reinterpret_cast<HWND>(UINT_PTR(3));
+	before.deadline = 50;
+	Check(NativeDelivery::PrecedesPress(before, request, 50), "previous native motion already ordered");
+	Check(!NativeDelivery::PrecedesPress(before, request, 51), "expired movement cannot back a press");
+	const auto checkRepeat = [&](auto change) {
+		auto candidate = request;
+		change(candidate);
+		Check(!NativeDelivery::PrecedesPress(before, candidate, 50), "unrelated report needs its own prefix");
+	};
+	checkRepeat([](auto& r) { r.hit = nullptr; });
+	checkRepeat([](auto& r) { ++r.layout; });
+	checkRepeat([](auto& r) { ++r.physicalSequence; });
+	checkRepeat([](auto& r) { ++*r.unroutedHardwareSequence; });
+	checkRepeat([](auto& r) { r.unroutedHardwareSequence.reset(); });
+	checkRepeat([](auto& r) { ++r.position.x; });
+	checkRepeat([](auto& r) { ++r.visual.y; });
+	checkRepeat([](auto& r) { r.nativePress = false; });
 	NativeDelivery down{request, activity, 2};
 	Check(down.Inspect(2, WM_MOUSEMOVE, 0) == Step::MoveBeforeEdge, "prefix does not acknowledge down");
 	Check(down.Inspect(2, WM_XBUTTONDOWN, XBUTTON1) == Step::Reject, "different button rejected");

@@ -40,6 +40,18 @@ struct NativeDelivery {
 	bool Press() const noexcept { return request.nativePress; }
 	bool Release() const noexcept { return !Motion() && !Press(); }
 
+	// A completed, immediately preceding native move already updated the
+	// game's cursor cache. Never extend that receipt across a handoff, a
+	// different hit window, an expired placement or a change of pixel.
+	static bool PrecedesPress(const Request& motion, const Request& down, ULONGLONG now) noexcept {
+		return motion.message == WM_MOUSEMOVE && down.nativePress &&
+			motion.unroutedHardwareSequence && motion.unroutedHardwareSequence == down.unroutedHardwareSequence &&
+			motion.physicalSequence == down.physicalSequence && motion.layout == down.layout &&
+			motion.hit && motion.hit == down.hit && now <= motion.deadline &&
+			motion.position.x == down.position.x && motion.position.y == down.position.y &&
+			motion.visual.x == down.visual.x && motion.visual.y == down.visual.y;
+	}
+
 	// Only an up that never reached the hook may be resubmitted once.
 	bool CanSendRelease(ULONGLONG now) const noexcept {
 		return Release() && !request.originalRelease && !passedHook && !retried && now >= retryAt;

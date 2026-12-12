@@ -429,8 +429,9 @@ public:
 		return _work != nullptr;
 	}
 
-	bool Queue(const VnPointerRelay::DeliveryRequest& request, DWORD activity, INPUT packet) noexcept {
-		return Submit({request, activity, request.hardwareSequence, 0, request.deadline, packet});
+	bool Queue(const VnPointerRelay::DeliveryRequest& request, DWORD activity, INPUT packet,
+		bool positionDelivered = false) noexcept {
+		return Submit({request, activity, request.hardwareSequence, 0, request.deadline, packet, {}, positionDelivered});
 	}
 
 	bool QueueCleanup(DWORD activity, DWORD hardware, DWORD deferred, ULONGLONG deadline, INPUT packet) noexcept {
@@ -467,6 +468,7 @@ private:
 		ULONGLONG deadline{};
 		INPUT packet{};
 		std::optional<DesktopTarget> desktop;
+		bool positionDelivered = false;
 	};
 
 	bool Submit(Job job) noexcept {
@@ -502,7 +504,8 @@ private:
 		}
 		bool inserted = false;
 		if (valid) {
-			const bool prefix = job.request && job.request->unroutedHardwareSequence && job.request->message != WM_MOUSEMOVE;
+			const bool prefix = job.request && job.request->unroutedHardwareSequence &&
+				job.request->message != WM_MOUSEMOVE && !job.positionDelivered;
 			auto pointer = prefix ? PointerPacket(job.request->position) : std::nullopt;
 			if (pointer) {
 				// Games may use the last mouse move as their click location.
@@ -568,6 +571,7 @@ struct Broker {
 	ULONGLONG localAllowedAt = 0;
 	std::optional<View> lastCompleteView;
 	std::optional<VnPointerRelay::DeliveryRequest> lastHoverDelivery;
+	bool nativeMotionReady = false;
 	std::optional<NativeDelivery> delivery;
 	uint32_t held = 0, skippedPresses = 0;
 	ULONGLONG mostRecentPress = 0;
@@ -991,6 +995,7 @@ struct Broker {
 		const auto returning = state.returnSent.load(std::memory_order_acquire);
 		const bool hasReturn = returning != state.returnSeen.load(std::memory_order_relaxed);
 		if (hasReturn) {
+			nativeMotionReady = false;
 			state.returnResult = ReturnPointer(state.pointerReturn);
 			state.returnSeen.store(returning, std::memory_order_release);
 		}
@@ -1004,6 +1009,8 @@ struct Broker {
 					DWORD armed = delivery->activity;
 					state.buttonToRelease.compare_exchange_strong(armed, 0, std::memory_order_acq_rel);
 				}
+				nativeMotionReady = result == VnPointerRelay::DeliveryResult::Delivered && delivery &&
+					delivery->Motion() && delivery->passedHook && !delivery->activity;
 				delivery.reset();
 				state.deliveryResult = result;
 				state.deliverySeen.store(sent, std::memory_order_release);
@@ -1299,7 +1306,9 @@ struct Broker {
 		input.mi.mouseData = button->data;
 		input.mi.dwExtraInfo = tag;
 		delivery = NativeDelivery{request, activity, tag};
-		if (nativeInput.Queue(request, activity, input)) return Result::Pending;
+		const bool alreadyMoved = nativeMotionReady && lastHoverDelivery &&
+			NativeDelivery::PrecedesPress(*lastHoverDelivery, request, GetTickCount64());
+		if (nativeInput.Queue(request, activity, input, alreadyMoved)) return Result::Pending;
 
 		auto owned = activity;
 		state.buttonToRelease.compare_exchange_strong(owned, 0, std::memory_order_acq_rel);
@@ -1550,6 +1559,7 @@ struct Broker {
 		lastLocal.reset();
 		localStream.Reset();
 		lastHoverDelivery.reset();
+		nativeMotionReady = false;
 		nativePlacement.reset();
 		held = skippedPresses = 0;
 		state.physicalEvent.store(message, std::memory_order_relaxed);
