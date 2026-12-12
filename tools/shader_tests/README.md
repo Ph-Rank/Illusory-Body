@@ -94,6 +94,28 @@ ABI test and the original fixtures via `--dataset`. Set `--timing-conditions`
 to record the GPU compute and CPU command submission intervals on a quiet
 hardware adapter.
 
+## Measure the four player presets
+
+Build the developer host with `tools/build/Build-Dev.ps1 -BuildEffectLab`.
+From a scratch directory with a copy of the package's `effects` folder, create
+a blank `.vn-effect-lab` marker. Use a new output file for each run.
+
+```powershell
+& $lab --adapter nvidia --player . anime4k-denoise $source .\frame.png 2880 1620 64 native
+```
+
+The other preset names are `cunny`, `ravu-lite` and `pixel-art`. Supply the
+effective picture dimensions, without letterboxing. The player and the lab
+use the same Anime4K budget, CuNNy fitting parameters and output filter
+selection. The lab reports the effects actually dispatched and whether
+automatic dialogue protection ran. It fails if an effect cannot be created.
+The interactive player can retry with a lighter model.
+
+Times cover the warm GPU passes for a complete still frame. They exclude
+capture, source grid detection, region updates, display, input and loading.
+Record power state, output dimensions, model and adapter with any comparison.
+For performance regressions, keep the input file and selected model fixed.
+
 ## Frame transfer test
 
 Run this test from an x64 Developer PowerShell at the repository root.

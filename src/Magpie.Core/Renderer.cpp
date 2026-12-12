@@ -22,6 +22,7 @@
 #include "Win32Helper.h"
 #include "VnBitmapStage.h"
 #include "VnAutoDialogue.h"
+#include "VnQuality.h"
 #include "VnSamplingRestore.h"
 #include "VnCaptureClock.h"
 #include "VnHybridStage.h"
@@ -829,62 +830,13 @@ bool Renderer::_RefreshSamplingRestore() noexcept {
 	return true;
 }
 
-enum class Anime4KQuality : uint8_t { Standard, VeryLarge, Ultra };
-
-static constexpr Anime4KQuality SelectAnime4KQuality(
-	uint64_t sourcePixels, uint64_t targetPixels, uint64_t availableBytes) noexcept {
-	if (sourcePixels > 2560ull * 1440 || targetPixels > 3840ull * 2160) {
-		return Anime4KQuality::Standard;
-	}
-
-	// Estimate the working set before allocating the graph. Allow for the 2x
-	// result and a restored source in addition to the RGBA16F feature maps.
-	// Reserve six target buffers for fitting, compositing and presentation.
-	const uint64_t common = sourcePixels * (16 + 4) + targetPixels * (6 * 4) + (96ull << 20);
-	if (sourcePixels <= 1920ull * 1080 && availableBytes >= common + sourcePixels * (21 * 8)) {
-		return Anime4KQuality::Ultra;
-	}
-	if (availableBytes >= common + sourcePixels * (14 * 8)) {
-		return Anime4KQuality::VeryLarge;
-	}
-	return Anime4KQuality::Standard;
-}
-
-static_assert(SelectAnime4KQuality(1920ull * 1080, 2880ull * 1620, 640ull << 20) == Anime4KQuality::Ultra);
-static_assert(SelectAnime4KQuality(1920ull * 1080, 2880ull * 1620, 500ull << 20) == Anime4KQuality::VeryLarge);
-static_assert(SelectAnime4KQuality(1920ull * 1080, 2880ull * 1620, 450ull << 20) == Anime4KQuality::Standard);
-static_assert(SelectAnime4KQuality(2560ull * 1440, 3840ull * 2160, 1024ull << 20) == Anime4KQuality::VeryLarge);
-static_assert(SelectAnime4KQuality(1920ull * 1080, 5120ull * 2880, 2048ull << 20) == Anime4KQuality::Standard);
-
-static Anime4KQuality EnhancedAnime4KQuality(const ScalingOptions& options, const DeviceResources& resources,
+static VnQuality::Anime4KQuality EnhancedAnime4KQuality(const ScalingOptions& options, const DeviceResources& resources,
 	ID3D11Texture2D* source, SIZE target) noexcept {
 	if (!options.IsPlayerProjection() || !options.fitFramedEffectOutput ||
-		options.effects.size() != 1 || options.effects.front().name != "Anime4K\\Anime4K_Upscale_Denoise_L" ||
-		!resources.IsFP16Supported() || options.IsFP16Disabled() ||
-		options.graphicsPreference == GraphicsPreference::MinimumPower) {
-		return Anime4KQuality::Standard;
+		options.effects.size() != 1 || options.effects.front().name != "Anime4K\\Anime4K_Upscale_Denoise_L") {
+		return VnQuality::Anime4KQuality::Standard;
 	}
-
-	SYSTEM_POWER_STATUS power{};
-	if (!GetSystemPowerStatus(&power) || power.ACLineStatus != 1 || power.SystemStatusFlag) {
-		return Anime4KQuality::Standard;
-	}
-
-	constexpr uint64_t minDedicatedMemory = 4ull << 30;
-	IDXGIAdapter4* adapter = resources.GetGraphicsAdapter();
-	DXGI_ADAPTER_DESC1 adapterDesc{};
-	DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
-	if (target.cx <= 0 || target.cy <= 0 || FAILED(adapter->GetDesc1(&adapterDesc)) ||
-		adapterDesc.DedicatedVideoMemory < minDedicatedMemory ||
-		FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memory)) ||
-		memory.Budget <= memory.CurrentUsage) {
-		return Anime4KQuality::Standard;
-	}
-
-	D3D11_TEXTURE2D_DESC input{};
-	source->GetDesc(&input);
-	return SelectAnime4KQuality(uint64_t(input.Width) * input.Height, uint64_t(target.cx) * target.cy,
-		memory.Budget - memory.CurrentUsage);
+	return VnQuality::HardwareQuality(resources, source, target, options.IsFP16Disabled(), options.graphicsPreference);
 }
 
 const std::vector<EffectOption>& Renderer::_Effects() const noexcept {
@@ -1032,29 +984,8 @@ std::optional<EffectOption> Renderer::_VnCuNNyFit(ID3D11Texture2D* input) const 
 	const auto& window = ScalingWindow::Get();
 	const auto& options = window.Options();
 	const auto& effects = _Effects();
-	if (!options.autoProtectDialogue || options.bitmapDialogueRegion || effects.size() != 2 ||
-		effects.front().name != "CuNNy2\\CuNNy-4x16-NVL" || effects.back().name != "Bicubic" ||
-		!effects.back().parameters.empty()) {
-		return std::nullopt;
-	}
-
-	D3D11_TEXTURE2D_DESC source{};
-	input->GetDesc(&source);
-	const SIZE target = Win32Helper::GetSizeOfRect(window.RendererRect());
-	const float scale = std::min(float(target.cx) / float(source.Width), float(target.cy) / float(source.Height));
-	if (scale <= 1.0f) return std::nullopt;
-
-	// CuNNy outputs a fixed 2x image. Smooth that image for small enlargements
-	// to limit aliasing, then taper toward interpolation near the model size.
-	// The existing Bicubic sampling footprint still covers partial updates.
-	const float modelProgress = std::clamp((scale * 0.5f - 0.60f) / 0.30f, 0.0f, 1.0f);
-	const float remaining = 1.0f - modelProgress;
-	const float enlargement = std::clamp((scale - 1.0f) / 0.17f, 0.0f, 1.0f);
-	const float smooth = std::lerp(0.33f, 0.65f * remaining, enlargement);
-	const float sharp = std::lerp(0.33f, 0.55f, enlargement * (1.0f - remaining * remaining * remaining));
-	EffectOption fit = effects.back();
-	fit.parameters = {{"paramB", smooth}, {"paramC", sharp}};
-	return fit;
+	if (!options.autoProtectDialogue || options.bitmapDialogueRegion) return std::nullopt;
+	return VnQuality::CuNNyFit(effects, input, Win32Helper::GetSizeOfRect(window.RendererRect()));
 }
 
 void Renderer::_ConfigureVnBitmapStage(ID3D11Texture2D* output) noexcept {
@@ -1126,28 +1057,20 @@ bool Renderer::_FitOutput(ID3D11Texture2D** inOutTexture) noexcept {
 	}
 
 	const auto scalingType = options.IsWindowedMode() ? ScalingType::Fill : ScalingType::Fit;
-	const bool reducedToFractional =
-		source.cx > target.cx && source.cy > target.cy &&
-		int64_t(target.cx) * 2 > source.cx && int64_t(target.cy) * 2 > source.cy;
-	const bool beyondModelSize = source.cx < target.cx && source.cy < target.cy;
-	if (!_enhancedEffects.empty() && (reducedToFractional || beyondModelSize)) {
+	const auto plan = VnQuality::PlanOutputFit(source, target, !_enhancedEffects.empty());
+	if (plan.detail) {
 		const EffectOption fit{ .name = "VisualNovel\\VnOutputFit", .scalingType = scalingType };
 		if (_ApplyOutputFit(vnOutputFitDesc, fit, inOutTexture)) return true;
 		Logger::Get().Warn("VN output fitting unavailable; using the standard filter");
 	}
 
-	if (!_enhancedEffects.empty() && reducedToFractional) {
+	if (plan.lanczos) {
 		const EffectOption fit{ .name = "Lanczos", .scalingType = scalingType };
 		if (_ApplyOutputFit(lanczosFitDesc, fit, inOutTexture)) return true;
 		Logger::Get().Warn("Lanczos output fitting unavailable; using Bicubic");
 	}
 
-	const EffectOption fit{
-		.name = "Bicubic",
-		.parameters{ {"paramB", 0.0f}, {"paramC", 0.5f} },
-		.scalingType = scalingType
-	};
-	return _ApplyOutputFit(bicubicDesc, fit, inOutTexture);
+	return _ApplyOutputFit(bicubicDesc, VnQuality::BicubicFit(scalingType), inOutTexture);
 }
 
 bool Renderer::_ApplyOutputFit(EffectDesc& cache, const EffectOption& option, ID3D11Texture2D** inOutTexture) noexcept {
@@ -1639,11 +1562,7 @@ std::optional<HANDLE> Renderer::_InitBackend() noexcept {
 	if (!_useWarpEffects) {
 		const auto quality = EnhancedAnime4KQuality(window.Options(), _backendResources,
 			_frameSource->GetOutput(), Win32Helper::GetSizeOfRect(window.RendererRect()));
-		constexpr std::pair<Anime4KQuality, const char*> models[]{
-			{Anime4KQuality::Ultra, "Anime4K\\Anime4K_Upscale_Denoise_UL"},
-			{Anime4KQuality::VeryLarge, "Anime4K\\Anime4K_Upscale_Denoise_VL"}
-		};
-		for (const auto& [tier, model] : models) {
+		for (const auto& [tier, model] : VnQuality::EnhancedModels) {
 			if (tier > quality) continue;
 			_enhancedEffects = window.Options().effects;
 			_enhancedEffects.front().name = model;

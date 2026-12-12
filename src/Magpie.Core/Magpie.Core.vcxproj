@@ -57,6 +57,7 @@
     <ClInclude Include="VnPartialState.h" />
     <ClInclude Include="VnBitmapStage.h" />
     <ClInclude Include="VnAutoDialogue.h" />
+    <ClInclude Include="VnQuality.h" />
     <ClInclude Include="VnSamplingRestore.h" />
     <ClInclude Include="VnPlayerGeometry.h" />
     <ClInclude Include="VnGameFrame.h" />

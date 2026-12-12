@@ -12,6 +12,7 @@
 #include "TextureHelper.h"
 #include "VnAutoDialogue.h"
 #include "VnIndirectState.h"
+#include "VnQuality.h"
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -27,6 +28,39 @@ void Require(bool ok, const char* message) {
     }
 }
 
+// Benchmark the exact still-image effects selected by the automatic
+// player. A test must fail on shader failure, never hide it with fallback.
+bool ConfigurePlayer(Vn::Profile& profile, const DeviceResources& resources, bool fp32,
+    ID3D11Texture2D* source, D3D11_TEXTURE2D_DESC size, SIZE output, std::vector<EffectOption>& chain) {
+    if (profile.effect == Vn::Effect::CuNNy) {
+        if (auto fit = VnQuality::CuNNyFit(chain, source, output))
+            chain.back() = std::move(*fit);
+    } else if (profile.effect == Vn::Effect::Anime4KDenoise) {
+        if (resources.IsWarp()) {
+            profile.effect = Vn::Effect::Anime4KSmall;
+            chain = Vn::MakeEffects(profile);
+            return false;
+        }
+        const auto quality = VnQuality::HardwareQuality(resources, source, output, fp32, GraphicsPreference::Automatic);
+        bool enhanced = false;
+        for (const auto& [tier, name] : VnQuality::EnhancedModels) {
+            if (tier <= quality) {
+                chain.front().name = name;
+                enhanced = true;
+                break;
+            }
+        }
+        const SIZE model{LONG(size.Width * 2), LONG(size.Height * 2)};
+        if (model.cx != output.cx || model.cy != output.cy) {
+            const auto plan = VnQuality::PlanOutputFit(model, output, enhanced);
+            chain.emplace_back(plan.detail ? EffectOption{ .name = "VisualNovel\\VnOutputFit" } :
+                VnQuality::BicubicFit(ScalingType::Absolute));
+            return true;
+        }
+    }
+    return false;
+}
+
 Vn::Effect ReadPreset(std::wstring_view name) {
     constexpr std::pair<std::wstring_view, Vn::Effect> presets[] = {
         { L"cunny", Vn::Effect::CuNNy },
@@ -39,6 +73,7 @@ Vn::Effect ReadPreset(std::wstring_view name) {
         { L"anime4k-small", Vn::Effect::Anime4KSmall },
         { L"anime4k-denoise", Vn::Effect::Anime4KDenoise },
         { L"artcnn", Vn::Effect::ArtCnn },
+        { L"ravu-lite", Vn::Effect::RavuLite },
     };
     for (const auto& [token, preset] : presets) {
         if (name == token) {
@@ -249,6 +284,11 @@ int wmain(int argc, wchar_t** argv) {
         argv += 2;
         argc -= 2;
     }
+    const bool player = argc > 1 && std::wstring_view(argv[1]) == L"--player";
+    if (player) {
+        ++argv;
+        --argc;
+    }
     const std::wstring_view tail = argc > 1 ? std::wstring_view(argv[argc - 1]) : std::wstring_view{};
     const bool partialSequence = tail == L"--sequence-regions";
     const bool sequence = partialSequence || tail == L"--sequence-full";
@@ -259,16 +299,19 @@ int wmain(int argc, wchar_t** argv) {
     const auto dialogueOption = argc > 1 ? std::wstring_view(argv[argc - 1]) : std::wstring_view{};
     const bool paired = dialogueOption == L"--compare-dialogue";
     const bool singleProtected = paired || dialogueOption == L"--auto-dialogue";
-    const bool protect = singleProtected || sequence;
+    const bool protect = player ? (argc > 2 && std::wstring_view(argv[2]) != L"pixel-art") : singleProtected || sequence;
     if (singleProtected) --argc;
     if (argc != 9 && argc != 13) {
-        std::cerr << "Usage: EffectLab [--adapter auto|intel|nvidia|amd|warp] <scratch directory containing effects> <preset> "
+        std::cerr << "Usage: EffectLab [--adapter auto|intel|nvidia|amd|warp] [--player] <scratch directory containing effects> <preset> "
                      "<input.png> <new output.png> <width or 0> <height or 0> <samples> <native|fp32> "
                      "[dialogue left top right bottom] [--auto-dialogue|--compare-dialogue] [--fitted-from width height]\n"
+                     "--player applies automatic fitting and dialogue protection to anime4k-denoise, cunny, ravu-lite or pixel-art.\n"
                      "For a directory of PNG frames and a new output directory, append --sequence-full or --sequence-regions.\n";
         return 2;
     }
     try {
+        Require(!player || (!sequence && !fitted && !singleProtected && argc == 9),
+                "Player mode takes a still frame with automatic dialogue policy");
         const fs::path inputFile = fs::absolute(argv[3]);
         const fs::path outputFile = fs::absolute(argv[4]);
         Require(!fs::exists(outputFile) && (sequence || outputFile.extension() == L".png"), "Output must be new");
@@ -310,6 +353,8 @@ int wmain(int argc, wchar_t** argv) {
 
         Vn::Profile profile;
         const std::wstring_view preset = argv[2];
+        Require(!player || preset == L"anime4k-denoise" || preset == L"cunny" || preset == L"ravu-lite" || preset == L"pixel-art",
+                "Expected a player preset");
         if (sequence) Require(preset == L"cunny" && !samples && !fitted && argc == 9, "Sequence requires stock CuNNy and zero repeat samples");
         const std::string_view restoration = Restoration(preset);
         const bool bilinear = preset == L"bilinear" || (!restoration.empty() && !preset.ends_with(L"-cunny"));
@@ -335,12 +380,14 @@ int wmain(int argc, wchar_t** argv) {
         if (!restoration.empty()) {
             chain.insert(chain.begin(), EffectOption{.name = std::string(restoration)});
         }
-        if (!bilinear && profile.effect == Vn::Effect::Anime4KDenoise && width &&
+        const SIZE target{LONG(width ? width : size.Width * 2), LONG(height ? height : size.Height * 2)};
+        const bool playerFit = player && ConfigurePlayer(profile, resources, precision == L"fp32", input.get(), size, target, chain);
+        if (!player && !bilinear && profile.effect == Vn::Effect::Anime4KDenoise && width &&
             (width != size.Width * 2 || height != size.Height * 2)) {
             chain.emplace_back().name = "Bicubic";
         }
         chain.back().scalingType = ScalingType::Absolute;
-        chain.back().scale = { float(width ? width : size.Width * 2), float(height ? height : size.Height * 2) };
+        chain.back().scale = {float(target.cx), float(target.cy)};
         if (fitted) {
             const auto w = ReadUnsigned(fitArgs[1], limit), h = ReadUnsigned(fitArgs[2], limit);
             Require(protect && w && h && w < size.Width && h < size.Height, "Invalid original game size");
@@ -359,8 +406,13 @@ int wmain(int argc, wchar_t** argv) {
         for (const auto& option : chain) {
             EffectDesc desc;
             desc.name = option.name;
-            Require(EffectCompiler::Compile(desc, partialSequence ? flags | EffectCompilerFlags::VnIndirectDispatch : flags,
-                nullptr, partialSequence ? &digests[graph.size()] : nullptr) == 0, "Magpie effect compile failed");
+            auto passFlags = partialSequence ? flags | EffectCompilerFlags::VnIndirectDispatch : flags;
+            if (playerFit && &option == &chain.back()) {
+                passFlags = EffectCompilerFlags::NoFP16;
+                if (!option.parameters.empty()) passFlags |= EffectCompilerFlags::InlineParams;
+            }
+            Require(EffectCompiler::Compile(desc, passFlags, player ? &option.parameters : nullptr,
+                partialSequence ? &digests[graph.size()] : nullptr) == 0, "Magpie effect compile failed");
             Require((desc.flags & EffectFlags::UseDynamic) == 0, "EffectLab requires static effect constants");
             Require(graph.emplace_back().Initialize(desc, option, resources, descriptors, &output),
                 "Magpie effect drawer initialization failed");
@@ -390,6 +442,11 @@ int wmain(int argc, wchar_t** argv) {
                            adapter, flags == EffectCompilerFlags::NoFP16);
             return 0;
         }
+        if (player) {
+            D3D11_TEXTURE2D_DESC actual{};
+            output->GetDesc(&actual);
+            Require(actual.Width == UINT(target.cx) && actual.Height == UINT(target.cy), "Incorrect player output dimensions");
+        }
         if (paired) Require(bool(dialogue.Output()), "Expected the automatic dialogue pass for paired timing");
         std::vector<double> ordinary;
         const auto elapsed = Render(device, resources.GetD3DDC(), graph, samples, dialogue.Output() ? &dialogue : nullptr,
@@ -403,6 +460,15 @@ int wmain(int argc, wchar_t** argv) {
             std::cout << ']';
         };
         printTimings(elapsed);
+        if (player) {
+            std::cout << fmt::format(R"(,"output":[{},{}],"dialogue":{},"effects":[)", target.cx, target.cy, bool(dialogue.Output()));
+            for (size_t i = 0; i < chain.size(); ++i) {
+                auto name = chain[i].name;
+                std::replace(name.begin(), name.end(), '\\', '/');
+                std::cout << (i ? "," : "") << '"' << name << '"';
+            }
+            std::cout << ']';
+        }
         if (paired) {
             std::cout << ",\"ordinary_gpu_ms\":[";
             printTimings(ordinary);
