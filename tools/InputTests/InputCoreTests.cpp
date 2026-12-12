@@ -75,8 +75,10 @@ void TestFeedback() {
 	std::atomic<bool> complete = false;
 	std::thread worker([&] {
 		feedback.Bind(source);
-		feedback.Presented();
-		feedback.Presented();
+		feedback.Presented(source);
+		Check(!feedback.Read().presented, "a hidden output cannot start playback");
+		feedback.DetachedReady();
+		feedback.DetachedReady();
 		feedback.Bind(nullptr);
 		feedback.Bind(source);
 		feedback.Failed(error);
@@ -95,10 +97,18 @@ void TestFeedback() {
 	Check(lastNotice == ticket && wakeups == 3, "one full-width notification per lifecycle edge");
 	ScalingFeedback next(ticket + 1, source, process, thread, notify);
 	next.Cancel();
-	next.Presented();
+	next.DetachedReady();
+	Check(!next.Read().presented, "a cancelled worker cannot present");
 	next.Failed(error);
 	next.Finished();
 	Check(next.Cancelled() && lastNotice == ticket && wakeups == 3, "retired queue item cannot wake the next owner");
+	ScalingFeedback failed(ticket + 2, source, process, thread, notify);
+	failed.Failed(error);
+	failed.DetachedReady();
+	failed.Finished();
+	failed.Finished();
+	failed.Bind(source);
+	Check(!failed.Read().presented && !failed.Read().output && wakeups == 5, "fault and finish are terminal");
 	DestroyWindow(source);
 	Check(!feedback.MatchesSource(source), "closed source cannot start a queued run");
 }

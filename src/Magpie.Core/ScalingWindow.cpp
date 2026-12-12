@@ -545,7 +545,7 @@ void ScalingWindow::Render() noexcept {
 	if (_options.detachedOutput) {
 		if (_isFirstFrame && _renderer->Render()) {
 			_isFirstFrame = false;
-			if (_options.feedback) _options.feedback->Presented();
+			if (_options.feedback) _options.feedback->DetachedReady();
 		}
 		return;
 	}
@@ -1865,8 +1865,6 @@ void ScalingWindow::_Show() noexcept {
 				(GetWindowStyle(_srcTracker.Handle()) & WS_MINIMIZEBOX) != 0);
 		}
 		_SetGameOverlayVisible(_CanShowGameOverlay());
-		if (_options.isolatedCapture && !_GuardPlayerSource())
-			SetPropW(Handle(), L"VN.PresentationReady", _srcTracker.Handle());
 	} else {
 		SetWindowPos(Handle(), nullptr, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NO_ACTIVATE_MOVE_SIZE);
 	}
@@ -1880,9 +1878,8 @@ void ScalingWindow::_Show() noexcept {
 		}
 	}
 
-	if (_options.feedback && (IsWindowVisible(Handle()) ||
-		GetPropW(Handle(), L"VN.PresentationReady") == _srcTracker.Handle()))
-		_options.feedback->Presented();
+	if (_options.feedback && !(_options.isolatedCapture && _options.IsGameOverlay()))
+		_options.feedback->Presented(Handle());
 
 	// 广播开始缩放
 	PostMessage(HWND_BROADCAST, WM_MAGPIE_SCALINGCHANGED, 1, (LPARAM)Handle());
@@ -3183,11 +3180,13 @@ void ScalingWindow::_SetGameOverlayVisible(bool visible) noexcept {
 		// keeps the game foreground, including after a countdown started by the UI.
 		UINT flags = SWP_SHOWWINDOW | SWP_NO_ACTIVATE_MOVE_SIZE | SWP_NOOWNERZORDER;
 		if (IsTopmostWindow(overlay)) flags |= SWP_NOZORDER;
-		if (SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0, flags)) {
-			SetPropW(overlay, L"VN.PresentationReady", _srcTracker.Handle());
-			if (_options.feedback) _options.feedback->Presented();
-		} else {
+		if (!SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0, flags)) {
 			Logger::Get().Win32Warn("Could not show the isolated player window");
+			return;
+		}
+		if (IsWindowVisible(overlay)) {
+			SetPropW(overlay, L"VN.PresentationReady", _srcTracker.Handle());
+			if (_options.feedback) _options.feedback->Presented(overlay);
 		}
 		return;
 	}

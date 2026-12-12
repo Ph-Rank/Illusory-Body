@@ -40,16 +40,15 @@ public:
 	}
 	void Bind(HWND output) noexcept {
 		std::lock_guard lock(_mutex);
-		_state.output = output;
+		if (!_state.finished) _state.output = output;
 	}
-	void Presented() noexcept {
-		{
-			std::lock_guard lock(_mutex);
-			if (_state.finished || _state.presented) return;
-			_state.presented = true;
-		}
-		NotifyChange();
+	// The first visible picture and the first detached consumer frame
+	// represent the same lifecycle transition. An old HWND must not commit
+	// a layout after the presentation window has been replaced.
+	void Presented(HWND output) noexcept {
+		if (output && IsWindowVisible(output)) MarkPresented(output);
 	}
+	void DetachedReady() noexcept { MarkPresented(nullptr); }
 	void Failed(ScalingError failure) noexcept {
 		{
 			std::lock_guard lock(_mutex);
@@ -61,6 +60,7 @@ public:
 	void Finished() noexcept {
 		{
 			std::lock_guard lock(_mutex);
+			if (_state.finished) return;
 			_state.output = nullptr;
 			_state.finished = true;
 		}
@@ -68,6 +68,15 @@ public:
 	}
 
 private:
+	void MarkPresented(HWND visibleOutput) noexcept {
+		{
+			std::lock_guard lock(_mutex);
+			if (_state.finished || _state.presented || Cancelled() || _state.failure != ScalingError{} ||
+				(visibleOutput && visibleOutput != _state.output)) return;
+			_state.presented = true;
+		}
+		NotifyChange();
+	}
 	void NotifyChange() const noexcept {
 		if (!Cancelled()) _notify(_ticket);
 	}
