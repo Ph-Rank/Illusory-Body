@@ -638,6 +638,7 @@ int wmain(int argc, wchar_t** argv) {
                      "Use --check-capture to verify an exact 2x bilinear grid and RGBA/BGRA handoff.\n"
                      "For a directory of PNG frames and a new output directory, append --sequence-full or --sequence-regions.\n"
                      "Append -bgra to either sequence option to use the capture format.\n"
+                     "Add --player to an anime4k-denoise or cunny sequence to use the player fit and hardware policy.\n"
                      "Use --sequence-regions-bgra-rotate-fused to share capture comparisons with region planning.\n"
                      "Use --sequence-regions-bgra-rotate to keep the committed WGC crop.\n"
                      "For resident BGRA region timings append -detect or -submit to include capture with or without duplicate detection.\n"
@@ -645,8 +646,8 @@ int wmain(int argc, wchar_t** argv) {
         return 2;
     }
     try {
-        Require(!player || (!sequence && !fitted && !singleProtected && argc == 9),
-                "Player mode takes a still frame with automatic dialogue policy");
+        Require(!player || (!captureCheck && !fitted && !singleProtected && argc == 9),
+                "Player mode selects the dialogue policy automatically");
         const fs::path inputFile = fs::absolute(argv[3]);
         const fs::path outputFile = fs::absolute(argv[4]);
         Require(!fs::exists(outputFile) && (sequence || outputFile.extension() == L".png"), "Output must be new");
@@ -725,7 +726,12 @@ int wmain(int argc, wchar_t** argv) {
         }
         const SIZE target{LONG(width ? width : size.Width * 2), LONG(height ? height : size.Height * 2)};
         const bool playerFit = player && ConfigurePlayer(profile, resources, precision == L"fp32", input.get(), size, target, chain);
-        if (anime) {
+        if (player && anime) {
+            // ConfigurePlayer has already selected the model and its fit.
+            // A tier substituted by the device must be validated as itself.
+            anime = FindVnAnimeModel(chain.front().name);
+            Require(anime != nullptr, "Player selected an unsupported sequence model");
+        } else if (anime) {
             chain.front().name = anime->name;
             const SIZE doubled{int(size.Width * 2), int(size.Height * 2)};
             if (target.cx != doubled.cx || target.cy != doubled.cy) {
@@ -753,6 +759,7 @@ int wmain(int argc, wchar_t** argv) {
         std::vector<EffectDrawer> graph;
         graph.reserve(chain.size());
         std::array<std::string_view, 2> digests{};
+        Require(!partialSequence || chain.size() <= digests.size(), "Regional graph has too many effects");
         for (const auto& option : chain) {
             EffectDesc desc;
             desc.name = option.name;
