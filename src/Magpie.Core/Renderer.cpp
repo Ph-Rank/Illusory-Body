@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "GraphicsFence.h"
 #include "Renderer.h"
 #include "CommonSharedConstants.h"
 #include "DesktopDuplicationFrameSource.h"
@@ -442,7 +443,7 @@ winrt::fire_and_forget Renderer::_ReadSourceSnapshot(CaptureSnapshotCallback cal
 	context->Flush();
 	const bool ready = co_await winrt::resume_on_signal(finished.get(), std::chrono::seconds(2));
 	co_await _backendThreadDispatcher;
-	if (!ready) {
+	if (!ready || FAILED(Graphics::CheckFence(1, fence->GetCompletedValue(), device))) {
 		co_return;
 	}
 
@@ -478,15 +479,17 @@ winrt::fire_and_forget Renderer::_ReadSourceSnapshot(CaptureSnapshotCallback cal
 	}
 }
 
-void Renderer::_FrontendRender(bool waitForGpu) noexcept {
+bool Renderer::_FrontendRender(bool waitForGpu) noexcept {
 	if (_renderFailed.load()) {
-		return;
+		return false;
 	}
 	winrt::com_ptr<ID3D11Texture2D> frameTex;
 	winrt::com_ptr<ID3D11RenderTargetView> frameRtv;
 	POINT drawOffset;
-	if (!_presenter->BeginFrame(frameTex, frameRtv, drawOffset)) {
-		return;
+	HRESULT hr = _presenter->BeginFrame(frameTex, frameRtv, drawOffset);
+	if (hr != S_OK) {
+		_StopOnRenderFailure("Begin display frame", hr);
+		return false;
 	}
 
 	ID3D11DeviceContext4* d3dDC = _frontendResources.GetD3DDC();
@@ -508,12 +511,12 @@ void Renderer::_FrontendRender(bool waitForGpu) noexcept {
 		d3dDC->ClearRenderTargetView(frameRtv.get(), BLACK);
 	}
 
-	_lastAccessMutexKey = ++_sharedTextureMutexKey;
-	HRESULT hr = _frontendSharedTextureMutex->AcquireSync(_lastAccessMutexKey - 1, SharedTextureWaitMilliseconds);
+	const uint64_t submissionKey = ++_sharedTextureMutexKey;
+	hr = _frontendSharedTextureMutex->AcquireSync(submissionKey - 1, SharedTextureWaitMilliseconds);
 	if (hr != S_OK) {
 		_presenter->CancelFrame();
 		_StopOnRenderFailure("AcquireSync (frontend)", hr);
-		return;
+		return false;
 	}
 
 	{
@@ -536,39 +539,38 @@ void Renderer::_FrontendRender(bool waitForGpu) noexcept {
 		}
 	}
 
-	hr = _frontendSharedTextureMutex->ReleaseSync(_lastAccessMutexKey);
+	hr = _frontendSharedTextureMutex->ReleaseSync(submissionKey);
 	if (hr != S_OK) {
 		_presenter->CancelFrame();
 		_StopOnRenderFailure("ReleaseSync (frontend)", hr);
-		return;
+		return false;
 	}
 
-	if (ScalingWindow::Get().Options().isolatedCapture) {
-		_presenter->EndFrame(waitForGpu);
-		return;
+	if (!ScalingWindow::Get().Options().isolatedCapture) {
+		ID3D11RenderTargetView* target = frameRtv.get();
+		d3dDC->OMSetRenderTargets(1, &target, nullptr);
+		_overlayDrawer.Draw(2, _stepTimer.GetFPS(), _effectsProfiler.GetTimings(), drawOffset);
+		_cursorDrawer.Draw(frameTex.get(), drawOffset);
 	}
 
-	// 叠加层和光标都绘制到 back buffer
-	{
-		ID3D11RenderTargetView* t = frameRtv.get();
-		d3dDC->OMSetRenderTargets(1, &t, nullptr);
+	hr = _presenter->EndFrame(waitForGpu);
+	if (hr != S_OK) {
+		if (FAILED(hr)) _StopOnRenderFailure("Submit display frame", hr);
+		// Occlusion is a status, not a published first frame. Keep a static
+		// image eligible for redraw even if no additional capture arrives.
+		return false;
 	}
-
-	// 绘制叠加层。ImGui 至少渲染两遍，否则经常有布局错误
-	_overlayDrawer.Draw(2, _stepTimer.GetFPS(), _effectsProfiler.GetTimings(), drawOffset);
-
-	// 绘制光标
-	_cursorDrawer.Draw(frameTex.get(), drawOffset);
-	
-	_presenter->EndFrame(waitForGpu);
+	_lastPresentedKey = submissionKey;
+	return true;
 }
 
 bool Renderer::Render(bool force, bool waitForGpu) noexcept {
+	if (_renderFailed.load()) return false;
 	if (!_presenter) {
 		return _detachedFrameReady.load(std::memory_order_acquire);
 	}
-	if (!force && _lastAccessMutexKey == _sharedTextureMutexKey.load(std::memory_order_relaxed)) {
-		if (_lastAccessMutexKey == 0) {
+	if (!force && _lastPresentedKey == _sharedTextureMutexKey.load(std::memory_order_relaxed)) {
+		if (_lastPresentedKey == 0) {
 			// 第一帧尚未完成
 			return false;
 		}
@@ -579,8 +581,7 @@ bool Renderer::Render(bool force, bool waitForGpu) noexcept {
 		}
 	}
 
-	_FrontendRender(waitForGpu);
-	return true;
+	return _FrontendRender(waitForGpu);
 }
 
 bool Renderer::OnResize() noexcept {
@@ -644,8 +645,8 @@ bool Renderer::OnResize() noexcept {
 		_StopOnRenderFailure("Open the resized shared texture keyed mutex", E_NOINTERFACE);
 		return false;
 	}
-	// 必须重置 _lastAccessMutexKey，确保不会和 _sharedTextureMutexKey 刚巧相同导致接下来的渲染被跳过
-	_lastAccessMutexKey = 0;
+	// 必须重置 _lastPresentedKey，确保不会和 _sharedTextureMutexKey 刚巧相同导致接下来的渲染被跳过
+	_lastPresentedKey = 0;
 
 	_UpdateDestRect();
 	return true;
@@ -1853,28 +1854,10 @@ void Renderer::_BackendRender(ID3D11Texture2D* effectsOutput, bool forced) noexc
 		if (_autoDialogue) effectsOutput = _autoDialogue->Draw(drewIndirect ? _vnIndirect.get() : nullptr);
 	}
 
-	HRESULT hr = d3dDC->Signal(_d3dFence.get(), ++_fenceValue);
+	HRESULT hr = Graphics::CompleteGpuWork(_backendResources.GetD3DDevice(), d3dDC,
+		_d3dFence.get(), _fenceValue, _fenceEvent.get(), RenderFenceWaitMilliseconds);
 	if (FAILED(hr)) {
-		_StopOnRenderFailure("Signal the render fence", hr);
-		return;
-	}
-
-	hr = _d3dFence->SetEventOnCompletion(_fenceValue, _fenceEvent.get());
-	if (FAILED(hr)) {
-		_StopOnRenderFailure("Arm the render fence event", hr);
-		return;
-	}
-
-	d3dDC->Flush();
-
-	// 等待渲染完成
-	const DWORD waited = WaitForSingleObject(_fenceEvent.get(), RenderFenceWaitMilliseconds);
-	if (waited != WAIT_OBJECT_0) {
-		_StopOnRenderFailure("Wait for the render fence", waited == WAIT_FAILED ? HRESULT_FROM_WIN32(GetLastError()) : HRESULT(waited));
-		return;
-	}
-	if (_d3dFence->GetCompletedValue() == std::numeric_limits<uint64_t>::max()) {
-		_StopOnRenderFailure("The render device was removed", _backendResources.GetD3DDevice()->GetDeviceRemovedReason());
+		_StopOnRenderFailure("Complete effects on GPU", hr);
 		return;
 	}
 	if (measurePlayer) {
@@ -2244,7 +2227,7 @@ winrt::IAsyncOperation<int> Renderer::_TakeScreenshotImpl(
 	co_await winrt::resume_background();
 	const DWORD waited = WaitForSingleObject(localFenceEvent.get(), RenderFenceWaitMilliseconds);
 	co_await _backendThreadDispatcher;
-	if (waited != WAIT_OBJECT_0) {
+	if (waited != WAIT_OBJECT_0 || FAILED(Graphics::CheckFence(1, localFence->GetCompletedValue(), d3dDevice))) {
 		Logger::Get().Error("The screenshot GPU copy did not complete");
 		co_return (int)TakeScreenshotResult::InternalError;
 	}

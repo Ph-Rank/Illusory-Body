@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// No desktop capture or windows. Two D3D11 devices exchange synthetic frames
+// using the renderer's keyed mutex order, including recreation after a resize.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <cstdint>
+#include <d3d11_4.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <set>
+#include <string_view>
+#include <vector>
+#include "../../src/Magpie.Core/GraphicsFence.h"
+
+namespace {
+using Microsoft::WRL::ComPtr;
+namespace Graphics = Magpie::Graphics;
+using Clock = std::chrono::steady_clock;
+
+void Check(bool condition, const char* operation) {
+	if (!condition) throw std::runtime_error(operation);
+}
+
+void Ok(HRESULT hr, const char* operation) {
+	if (hr != S_OK) {
+		std::fprintf(stderr, "%s returned 0x%08lx\n", operation, static_cast<unsigned long>(hr));
+		throw std::runtime_error(operation);
+	}
+}
+
+struct Gpu {
+	ComPtr<ID3D11Device5> device;
+	ComPtr<ID3D11DeviceContext4> context;
+	ComPtr<ID3D11Fence> fence;
+	uint64_t sequence = 0;
+	HANDLE event{};
+
+	explicit Gpu(IDXGIAdapter* adapter) {
+		ComPtr<ID3D11Device> base;
+		ComPtr<ID3D11DeviceContext> dc;
+		const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+		Ok(D3D11CreateDevice(adapter, adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_WARP,
+			nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
+			&base, nullptr, &dc), "create device");
+		Ok(base.As(&device), "device5");
+		Ok(dc.As(&context), "context4");
+		Ok(device->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)), "create fence");
+		event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+		Check(event != nullptr, "create notification");
+	}
+	Gpu(const Gpu&) = delete;
+	Gpu& operator=(const Gpu&) = delete;
+	~Gpu() { CloseHandle(event); }
+
+	void Finish() {
+		Ok(Graphics::CompleteGpuWork(device.Get(), context.Get(), fence.Get(), sequence, event, 5000),
+			"complete GPU commands");
+		Check(fence->GetCompletedValue() == sequence, "observe actual fence value");
+	}
+
+	ComPtr<ID3D11Texture2D> Texture(const D3D11_TEXTURE2D_DESC& desc) const {
+		ComPtr<ID3D11Texture2D> result;
+		Ok(device->CreateTexture2D(&desc, nullptr, &result), "create texture");
+		return result;
+	}
+};
+
+void Exercise(Gpu& writer, Gpu& reader, UINT width, UINT height) {
+	D3D11_TEXTURE2D_DESC desc{};
+	desc.Width = width;
+	desc.Height = height;
+	desc.MipLevels = 1;
+	desc.ArraySize = 1;
+	desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	desc.SampleDesc.Count = 1;
+	desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+	auto image = writer.Texture(desc);
+	auto displayed = reader.Texture(desc);
+	ComPtr<ID3D11RenderTargetView> view;
+	Ok(writer.device->CreateRenderTargetView(image.Get(), nullptr, &view), "create RTV");
+	desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+	auto shared = writer.Texture(desc);
+	ComPtr<IDXGIResource> resource;
+	Ok(shared.As(&resource), "DXGI resource");
+	HANDLE token{};
+	Ok(resource->GetSharedHandle(&token), "share texture");
+	ComPtr<ID3D11Texture2D> imported;
+	Ok(reader.device->OpenSharedResource(token, IID_PPV_ARGS(&imported)), "open shared texture");
+	ComPtr<IDXGIKeyedMutex> publish, consume;
+	Ok(shared.As(&publish), "writer key");
+	Ok(imported.As(&consume), "reader key");
+	desc.Usage = D3D11_USAGE_STAGING;
+	desc.BindFlags = 0;
+	desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+	desc.MiscFlags = 0;
+	auto staging = reader.Texture(desc);
+	Check(consume->AcquireSync(1, 0) == WAIT_TIMEOUT, "reader cannot acquire an unpublished frame");
+
+	std::array<double, 40> timings{};
+	uint64_t key = 0;
+	for (size_t frame = 0; frame < timings.size(); ++frame) {
+		const auto start = Clock::now();
+		const uint32_t color = uint32_t(0xff000000u | ((frame + 1) * 0x010305u));
+		const float values[] = { float(color & 255u) / 255.0f, float((color >> 8) & 255u) / 255.0f,
+			float((color >> 16) & 255u) / 255.0f, 1.0f };
+		writer.context->ClearRenderTargetView(view.Get(), values);
+		writer.Finish();
+		Ok(publish->AcquireSync(key++, 1500), "acquire write");
+		writer.context->CopyResource(shared.Get(), image.Get());
+		Ok(publish->ReleaseSync(key), "publish");
+		writer.context->Flush();
+		Ok(consume->AcquireSync(key++, 1500), "acquire read");
+		reader.context->CopyResource(displayed.Get(), imported.Get());
+		Ok(consume->ReleaseSync(key), "consume");
+		reader.Finish();
+		timings[frame] = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+
+		reader.context->CopyResource(staging.Get(), displayed.Get());
+		reader.Finish();
+		D3D11_MAPPED_SUBRESOURCE mapped{};
+		Ok(reader.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped), "readback");
+		bool valid = true;
+		for (UINT y = 0; y < height; ++y) {
+			auto row = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch);
+			if (!std::all_of(row, row + width, [color](uint32_t pixel) { return pixel == color; })) {
+				valid = false;
+				break;
+			}
+		}
+		reader.context->Unmap(staging.Get(), 0);
+		Check(valid, "stale or incomplete pixels");
+	}
+	std::sort(timings.begin(), timings.end());
+	std::printf("  %ux%u frames=%zu p50_us=%.1f p95_us=%.1f max_us=%.1f pixel_errors=0\n",
+		width, height, timings.size(), timings[19], timings[37], timings.back());
+}
+
+void Run(IDXGIAdapter1* adapter, const wchar_t* name) {
+	std::printf("adapter=%ls\n", name);
+	Gpu writer(adapter), reader(adapter);
+	Check(Graphics::AwaitSignal(writer.event, 0) == HRESULT_FROM_WIN32(ERROR_TIMEOUT), "timeout cannot signal success");
+	Check(FAILED(Graphics::CheckFence(2, 1, writer.device.Get())), "reject stale completion");
+	Check(FAILED(Graphics::CheckFence(2, UINT64_MAX, writer.device.Get())), "reject device loss");
+	Exercise(writer, reader, 1279, 719);
+	Exercise(writer, reader, 1920, 1080);
+	Exercise(writer, reader, 2560, 1440);
+	Exercise(writer, reader, 853, 479);
+}
+} // namespace
+
+int main(int argc, char** argv) {
+	try {
+		if (argc == 2 && std::string_view(argv[1]) == "--warp") {
+			Run(nullptr, L"WARP");
+		} else {
+			Check(argc == 1, "usage: GpuFrameTests.exe [--warp]");
+			ComPtr<IDXGIFactory1> factory;
+			Ok(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "factory");
+			std::set<uint64_t> ids;
+			for (UINT idx = 0;; ++idx) {
+				ComPtr<IDXGIAdapter1> adapter;
+				HRESULT hr = factory->EnumAdapters1(idx, &adapter);
+				if (hr == DXGI_ERROR_NOT_FOUND) break;
+				Ok(hr, "enumerate");
+				DXGI_ADAPTER_DESC1 desc{};
+				Ok(adapter->GetDesc1(&desc), "adapter");
+				if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
+				const auto luid = (uint64_t(uint32_t(desc.AdapterLuid.HighPart)) << 32) | desc.AdapterLuid.LowPart;
+				std::printf("index=%u vendor=%04x device=%04x luid=%016llx\n", idx, desc.VendorId, desc.DeviceId,
+					static_cast<unsigned long long>(luid));
+				if (ids.insert(luid).second) Run(adapter.Get(), desc.Description);
+			}
+			Check(!ids.empty(), "no hardware adapters tested");
+		}
+		std::puts("PASS: fences, timeouts, shared keys, resize and exact output");
+		return 0;
+	} catch (const std::exception& e) {
+		std::fprintf(stderr, "FAIL: %s\n", e.what());
+		return 1;
+	}
+}

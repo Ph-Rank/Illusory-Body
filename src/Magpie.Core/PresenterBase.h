@@ -11,13 +11,15 @@ public:
 
 	bool Initialize(HWND hwndAttach, const DeviceResources& deviceResources) noexcept;
 
-	virtual bool BeginFrame(
+	// The caller must complete or cancel every successful BeginFrame.
+	// Only S_OK from EndFrame publishes the frame.
+	virtual HRESULT BeginFrame(
 		winrt::com_ptr<ID3D11Texture2D>& frameTex,
 		winrt::com_ptr<ID3D11RenderTargetView>& frameRtv,
 		POINT& drawOffset
 	) noexcept = 0;
 
-	virtual void EndFrame(bool waitForGpu = false) noexcept = 0;
+	virtual HRESULT EndFrame(bool waitForGpu = false) noexcept = 0;
 	virtual void CancelFrame() noexcept {}
 
 	virtual bool OnResize() noexcept = 0;
@@ -29,7 +31,7 @@ public:
 protected:
 	virtual bool _Initialize(HWND hwndAttach) noexcept = 0;
 
-	void _WaitForGpu() noexcept;
+	HRESULT _WaitForGpu() noexcept;
 
 	static uint32_t _CalcBufferCount() noexcept;
 

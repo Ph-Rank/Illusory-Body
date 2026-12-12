@@ -83,7 +83,7 @@ public:
 	) noexcept;
 
 private:
-	void _FrontendRender(bool waitForGpu = false) noexcept;
+	bool _FrontendRender(bool waitForGpu = false) noexcept;
 
 	void _BackendThreadProc() noexcept;
 
@@ -145,7 +145,7 @@ private:
 
 	winrt::com_ptr<ID3D11Texture2D> _frontendSharedTexture;
 	winrt::com_ptr<IDXGIKeyedMutex> _frontendSharedTextureMutex;
-	uint64_t _lastAccessMutexKey = 0;
+	uint64_t _lastPresentedKey = 0;
 	RECT _destRect{};
 	
 	std::thread _backendThread;

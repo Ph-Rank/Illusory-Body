@@ -13,13 +13,13 @@ protected:
 
 public:
 
-	bool BeginFrame(
+	HRESULT BeginFrame(
 		winrt::com_ptr<ID3D11Texture2D>& frameTex,
 		winrt::com_ptr<ID3D11RenderTargetView>& frameRtv,
 		POINT& drawOffset
 	) noexcept override;
 
-	void EndFrame(bool waitForGpu = false) noexcept override;
+	HRESULT EndFrame(bool waitForGpu = false) noexcept override;
 	void CancelFrame() noexcept override;
 
 	bool OnResize() noexcept override;
@@ -27,6 +27,7 @@ public:
 	void OnEndResize(bool& shouldRedraw) noexcept override;
 
 private:
+	HRESULT _WaitForSwapChain() noexcept;
 	bool _ResizeSwapChain() noexcept;
 
 	bool _ResizeDCompVisual(HWND hwndAttach = NULL) noexcept;
@@ -44,7 +45,7 @@ private:
 	
 	bool _isDCompPresenting = false;
 	bool _isResized = false;
-	bool _isframeLatencyWaited = false;
+	bool _frameReady = false;
 	bool _isSwitchingToSwapChain = false;
 };
 

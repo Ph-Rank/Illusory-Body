@@ -11,13 +11,13 @@ protected:
 
 public:
 
-	bool BeginFrame(
+	HRESULT BeginFrame(
 		winrt::com_ptr<ID3D11Texture2D>& frameTex,
 		winrt::com_ptr<ID3D11RenderTargetView>& frameRtv,
 		POINT& drawOffset
 	) noexcept override;
 
-	void EndFrame(bool waitForGpu = false) noexcept override;
+	HRESULT EndFrame(bool waitForGpu = false) noexcept override;
 
 	bool OnResize() noexcept override;
 

@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "GraphicsFence.h"
 #include "PresenterBase.h"
 #include "DeviceResources.h"
 #include "Logger.h"
@@ -33,23 +34,9 @@ uint32_t PresenterBase::_CalcBufferCount() noexcept {
 	return ScalingWindow::Get().Options().Is3DGameMode() ? 4 : 8;
 }
 
-void PresenterBase::_WaitForGpu() noexcept {
-	ID3D11DeviceContext4* d3dDC = _deviceResources->GetD3DDC();
-
-	// 等待渲染完成
-	HRESULT hr = d3dDC->Signal(_fence.get(), ++_fenceValue);
-	if (FAILED(hr)) {
-		return;
-	}
-
-	hr = _fence->SetEventOnCompletion(_fenceValue, _fenceEvent.get());
-	if (FAILED(hr)) {
-		return;
-	}
-
-	d3dDC->Flush();
-
-	WaitForSingleObject(_fenceEvent.get(), 1000);
+HRESULT PresenterBase::_WaitForGpu() noexcept {
+	return Graphics::CompleteGpuWork(_deviceResources->GetD3DDevice(), _deviceResources->GetD3DDC(),
+		_fence.get(), _fenceValue, _fenceEvent.get(), 1000);
 }
 
 }

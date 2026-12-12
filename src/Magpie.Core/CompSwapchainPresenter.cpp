@@ -1,9 +1,12 @@
 #include "pch.h"
+#include "GraphicsFence.h"
 #include "CompSwapchainPresenter.h"
 #include "DeviceResources.h"
 #include "Logger.h"
 #include "ScalingWindow.h"
 #include "Win32Helper.h"
+#include <array>
+#include <utility>
 
 namespace Magpie {
 
@@ -129,7 +132,7 @@ bool CompSwapchainPresenter::_Initialize(HWND hwndAttach) noexcept {
 	return true;
 }
 
-bool CompSwapchainPresenter::BeginFrame(
+HRESULT CompSwapchainPresenter::BeginFrame(
 	winrt::com_ptr<ID3D11Texture2D>& frameTex,
 	winrt::com_ptr<ID3D11RenderTargetView>& frameRtv,
 	POINT& drawOffset
@@ -163,28 +166,28 @@ bool CompSwapchainPresenter::BeginFrame(
 			&desc, nullptr, _bufferTextures[i].put());
 		if (FAILED(hr)) {
 			Logger::Get().ComError("CreateTexture2D 失败", hr);
-			return false;
+			return hr;
 		}
 
 		hr = _presentationManager->AddBufferFromResource(
 			_bufferTextures[i].get(), _presentationBuffers[i].put());
 		if (FAILED(hr)) {
 			Logger::Get().ComError("AddBufferFromResource 失败", hr);
-			return false;
+			return hr;
 		}
 
 		hr = _presentationBuffers[i]->GetAvailableEvent(
 			_presentationBufferAvailableEvents[i].put());
 		if (FAILED(hr)) {
 			Logger::Get().ComError("GetAvailableEvent 失败", hr);
-			return false;
+			return hr;
 		}
 
 		RECT srcRect{ 0,0,rendererSize.cx,rendererSize.cy };
 		hr = _presentationSurface->SetSourceRect(&srcRect);
 		if (FAILED(hr)) {
 			Logger::Get().ComError("SetSourceRect 失败", hr);
-			return false;
+			return hr;
 		}
 
 		curIdx = i;
@@ -193,12 +196,12 @@ bool CompSwapchainPresenter::BeginFrame(
 
 	if (curIdx == std::numeric_limits<uint32_t>::max()) {
 		// 等待某个缓冲区空闲
-		DWORD waitResult = WaitForMultipleObjects(
-			bufferCount, (HANDLE*)_presentationBufferAvailableEvents.data(), FALSE, INFINITE);
-		if (waitResult < WAIT_OBJECT_0 || waitResult > WAIT_OBJECT_0 + bufferCount - 1) {
-			Logger::Get().Error("WaitForMultipleObjects 失败");
-			return false;
-		}
+		// Do not hold the window thread indefinitely on a lost presentation manager.
+		std::array<HANDLE, MAXIMUM_WAIT_OBJECTS> events{};
+		if (bufferCount == 0 || bufferCount > events.size()) return E_UNEXPECTED;
+		for (uint32_t i = 0; i < bufferCount; ++i) events[i] = _presentationBufferAvailableEvents[i].get();
+		const DWORD waitResult = WaitForMultipleObjects(bufferCount, events.data(), FALSE, 1000);
+		if (waitResult >= WAIT_OBJECT_0 + bufferCount) return Graphics::WaitFailure(waitResult);
 
 		curIdx = waitResult - WAIT_OBJECT_0;
 	}
@@ -206,7 +209,7 @@ bool CompSwapchainPresenter::BeginFrame(
 	HRESULT hr = _presentationSurface->SetBuffer(_presentationBuffers[curIdx].get());
 	if (FAILED(hr)) {
 		Logger::Get().ComError("SetBuffer 失败", hr);
-		return false;
+		return hr;
 	}
 
 	winrt::com_ptr<ID3D11RenderTargetView>& curRtv = _bufferRtvs[curIdx];
@@ -215,7 +218,7 @@ bool CompSwapchainPresenter::BeginFrame(
 			_bufferTextures[curIdx].get(), nullptr, curRtv.put());
 		if (FAILED(hr)) {
 			Logger::Get().ComError("CreateRenderTargetView 失败", hr);
-			return false;
+			return hr;
 		}
 	}
 
@@ -223,28 +226,20 @@ bool CompSwapchainPresenter::BeginFrame(
 	frameTex = _bufferTextures[curIdx];
 	frameRtv = curRtv;
 
-	return true;
+	return S_OK;
 }
 
-void CompSwapchainPresenter::EndFrame(bool waitForGpu) noexcept {
+HRESULT CompSwapchainPresenter::EndFrame(bool waitForGpu) noexcept {
 	if (waitForGpu || _isResized) {
-		// 下面两个调用用于减少调整窗口尺寸时的边缘闪烁，参见 AdaptivePresenter::EndFrame
-
-		// 等待渲染完成
-		_WaitForGpu();
-
-		// 等待 DWM 开始合成新一帧
+		const HRESULT hr = _WaitForGpu();
+		if (FAILED(hr)) return hr;
 		Win32Helper::WaitForDwmComposition();
 	}
 
-	_presentationManager->Present();
-
-	if (_isResized) {
-		_isResized = false;
-	} else {
-		// 确保前一帧渲染完成再渲染下一帧，既降低了 GPU 负载，也能降低延迟
-		_WaitForGpu();
-	}
+	const HRESULT hr = _presentationManager->Present();
+	if (hr != S_OK) return hr;
+	if (std::exchange(_isResized, false)) return S_OK;
+	return _WaitForGpu();
 }
 
 bool CompSwapchainPresenter::OnResize() noexcept {

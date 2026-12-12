@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "GraphicsFence.h"
 #include "AdaptivePresenter.h"
 #include "DeviceResources.h"
 #include "Logger.h"
@@ -110,7 +111,14 @@ bool AdaptivePresenter::_Initialize(HWND hwndAttach) noexcept {
 	return true;
 }
 
-bool AdaptivePresenter::BeginFrame(
+HRESULT AdaptivePresenter::_WaitForSwapChain() noexcept {
+	if (_frameReady) return S_OK;
+	const HRESULT hr = Graphics::AwaitSignal(_frameLatencyWaitableObject.get(), 1000);
+	_frameReady = hr == S_OK;
+	return hr;
+}
+
+HRESULT AdaptivePresenter::BeginFrame(
 	winrt::com_ptr<ID3D11Texture2D>& frameTex,
 	winrt::com_ptr<ID3D11RenderTargetView>& frameRtv,
 	POINT& drawOffset
@@ -119,7 +127,7 @@ bool AdaptivePresenter::BeginFrame(
 		HRESULT hr = _dcompSurface->BeginDraw(nullptr, IID_PPV_ARGS(&frameTex), &drawOffset);
 		if (FAILED(hr)) {
 			Logger::Get().ComError("BeginDraw 失败", hr);
-			return false;
+			return hr;
 		}
 
 		hr = _deviceResources->GetD3DDevice()->CreateRenderTargetView(
@@ -127,21 +135,20 @@ bool AdaptivePresenter::BeginFrame(
 		if (FAILED(hr)) {
 			Logger::Get().ComError("CreateRenderTargetView 失败", hr);
 			CancelFrame();
-			return false;
+			return hr;
 		}
 	} else {
 		drawOffset = {};
 
-		if (!_isframeLatencyWaited) {
-			_frameLatencyWaitableObject.wait(1000);
-			_isframeLatencyWaited = true;
-		}
+		const HRESULT hr = _WaitForSwapChain();
+		if (FAILED(hr)) return hr;
+		if (!_backBuffer || !_backBufferRtv) return E_UNEXPECTED;
 
 		frameTex = _backBuffer;
 		frameRtv = _backBufferRtv;
 	}
 	
-	return true;
+	return S_OK;
 }
 
 void AdaptivePresenter::CancelFrame() noexcept {
@@ -150,9 +157,10 @@ void AdaptivePresenter::CancelFrame() noexcept {
 	}
 }
 
-void AdaptivePresenter::EndFrame(bool waitForGpu) noexcept {
+HRESULT AdaptivePresenter::EndFrame(bool waitForGpu) noexcept {
 	if (_isDCompPresenting) {
-		_dcompSurface->EndDraw();
+		const HRESULT hr = _dcompSurface->EndDraw();
+		if (FAILED(hr)) return hr;
 	}
 
 	if (waitForGpu || _isResized) {
@@ -174,34 +182,33 @@ void AdaptivePresenter::EndFrame(bool waitForGpu) noexcept {
 		// 实用价值。
 
 		// 等待渲染完成
-		_WaitForGpu();
+		const HRESULT hr = _WaitForGpu();
+		if (FAILED(hr)) return hr;
 
 		// 等待 DWM 开始合成新一帧
 		Win32Helper::WaitForDwmComposition();
 	}
 
 	if (_isDCompPresenting) {
-		_dcompDevice->Commit();
-	} else {
-		// 两个垂直同步之间允许渲染数帧，SyncInterval = 0 只呈现最新的一帧，旧帧被丢弃
-		_dxgiSwapChain->Present(0, 0);
-		_isframeLatencyWaited = false;
-
-		// 丢弃渲染目标的内容
-		_deviceResources->GetD3DDC()->DiscardView(_backBufferRtv.get());
-
-		if (_isSwitchingToSwapChain) {
-			_isSwitchingToSwapChain = false;
-
-			// 等待交换链呈现新帧
-			_WaitForGpu();
-			Win32Helper::WaitForDwmComposition();
-
-			// 清除 DirectCompostion 内容
-			_dcompVisual->SetContent(nullptr);
-			_dcompDevice->Commit();
-		}
+		return _dcompDevice->Commit();
 	}
+
+	// Keep the old composition visible until the new swap chain presents.
+	const HRESULT presented = _dxgiSwapChain->Present(0, 0);
+	_frameReady = false;
+	if (presented != S_OK) return presented;
+	_deviceResources->GetD3DDC()->DiscardView(_backBufferRtv.get());
+	if (_isSwitchingToSwapChain) {
+		HRESULT hr = _WaitForGpu();
+		if (FAILED(hr)) return hr;
+		Win32Helper::WaitForDwmComposition();
+		hr = _dcompVisual->SetContent(nullptr);
+		if (FAILED(hr)) return hr;
+		hr = _dcompDevice->Commit();
+		if (FAILED(hr)) return hr;
+		_isSwitchingToSwapChain = false;
+	}
+	return S_OK;
 }
 
 bool AdaptivePresenter::OnResize() noexcept {
@@ -236,9 +243,13 @@ void AdaptivePresenter::OnEndResize(bool& shouldRedraw) noexcept {
 		return;
 	}
 
+	// ResizeBuffers can fail after releasing the old back buffer. The
+	// composition surface is still valid and can keep presenting.
+	if (!_ResizeSwapChain()) {
+		shouldRedraw = false;
+		return;
+	}
 	shouldRedraw = true;
-
-	_ResizeSwapChain();
 	_isDCompPresenting = false;
 	// 交换链呈现新帧后再清除 DirectCompostion 内容，确保无缝切换
 	_isSwitchingToSwapChain = true;
@@ -247,9 +258,10 @@ void AdaptivePresenter::OnEndResize(bool& shouldRedraw) noexcept {
 bool AdaptivePresenter::_ResizeSwapChain() noexcept {
 	assert(_dxgiSwapChain);
 
-	if (!_isframeLatencyWaited) {
-		_frameLatencyWaitableObject.wait(1000);
-		_isframeLatencyWaited = true;
+	const HRESULT ready = _WaitForSwapChain();
+	if (FAILED(ready)) {
+		Logger::Get().ComError("Wait for swap chain before resize", ready);
+		return false;
 	}
 
 	_backBuffer = nullptr;

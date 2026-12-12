@@ -126,6 +126,9 @@
     <ClInclude Include="CompSwapchainPresenter.h">
       <Filter>Presenter</Filter>
     </ClInclude>
+    <ClInclude Include="GraphicsFence.h">
+      <Filter>Presenter</Filter>
+    </ClInclude>
     <ClInclude Include="PresenterBase.h">
       <Filter>Presenter</Filter>
     </ClInclude>

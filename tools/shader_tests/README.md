@@ -93,3 +93,28 @@ same Magpie bytecode. It takes the `--compiled-work` directory from the
 ABI test and the original fixtures via `--dataset`. Set `--timing-conditions`
 to record the GPU compute and CPU command submission intervals on a quiet
 hardware adapter.
+
+## Frame transfer test
+
+Run this test from an x64 Developer PowerShell at the repository root.
+It needs only MSVC and the Windows SDK. It opens no windows and captures no desktop pixels.
+
+```powershell
+New-Item -ItemType Directory -Force work/shader_tests | Out-Null
+cl.exe /nologo /utf-8 /std:c++20 /O2 /EHsc /W4 /WX /permissive- /Fo:work/shader_tests/GpuFrameTests.obj /Fe:work/shader_tests/GpuFrameTests.exe tools/shader_tests/GpuFrameTests.cpp /link D3D11.lib DXGI.lib
+if ($LASTEXITCODE) { throw "Compilation failed" }
+& .\work\shader_tests\GpuFrameTests.exe
+if ($LASTEXITCODE) { throw "Hardware transfer failed" }
+& .\work\shader_tests\GpuFrameTests.exe --warp
+if ($LASTEXITCODE) { throw "WARP transfer failed" }
+```
+
+Each run creates a producer and a consumer on the same adapter. Hardware
+runs exercise every distinct local DXGI adapter LUID, including devices
+with matching names. The test checks unsignalled events, stale completion,
+the device loss sentinel, unpublished texture keys and every output pixel
+across four sizes. The transfer interval includes rendering a solid color,
+the two GPU fences and the keyed texture exchange. Readback and validation
+happen after the timer stops. These microseconds measure only this synthetic
+transfer. Shader inference, capture, compositor latency and input require
+separate measurements.
