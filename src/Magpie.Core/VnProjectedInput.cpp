@@ -2532,8 +2532,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 					nativeButton.reset();
 					bool captured = false;
 					if (pointerSession.IsLocal() && !ReadGameCapture(captured)) { Cancel(); return true; }
-					const auto until = captured ? InputClockMs() + VnPointerRelay::LocalButtonAckGrace : 0;
-					if (!pointerSession.ConfirmRelease(captured, until)) { Cancel(); return true; }
+					if (!pointerSession.ConfirmRelease(captured, InputClockMs())) { Cancel(); return true; }
 				} else if (!relay->OwnsButtonPress()) {
 					nativeButton.reset();
 				}
@@ -2793,7 +2792,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 				action = button->down;
 				relayedPress = true;
 			} else if (ownedRelease) {
-				if (!pointerSession.BeginRelease()) { Cancel(); return true; }
+				if (!pointerSession.BeginRelease(captured)) { Cancel(); return true; }
 				action = button->up;
 				relayedRelease = true;
 			}

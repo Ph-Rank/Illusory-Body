@@ -257,17 +257,24 @@ void TestInputCore() {
 	Check(pointer.IsNative() && pointer.Hovering() && pointer.BeginPress(false) &&
 		pointer.AwaitingPress() && pointer.Pressed(), "local press");
 	Check(!pointer.Select(false, false) && pointer.ConfirmPress() && !pointer.ConfirmPress(), "exclusive owner");
-	Check(pointer.BeginRelease() && pointer.AwaitingRelease() && pointer.ConfirmRelease(true, 42), "release confirmed");
-	Check(!pointer.Pressed() && pointer.Draining() && !pointer.BeginRelease(), "up cannot replay");
-	pointer.Observe(true, 41);
+	Check(pointer.BeginRelease(true) && pointer.AwaitingRelease() && pointer.ConfirmRelease(true, 42), "release confirmed");
+	Check(!pointer.Pressed() && pointer.Draining() && !pointer.BeginRelease(true), "up cannot replay");
+	pointer.Observe(true, 43);
 	Check(pointer.Draining() && !pointer.Select(true, true), "release handler still has capture");
-	pointer.Observe(false, 41);
+	pointer.Observe(false, 43);
 	Check(!pointer.Draining() && pointer.Select(false, false) && !pointer.Hovering(), "handoff after capture");
-	Check(pointer.BeginPress(false) && pointer.ConfirmPress() && pointer.BeginRelease() &&
+	Check(pointer.BeginPress(false) && pointer.ConfirmPress() && pointer.BeginRelease(true) &&
 		pointer.ConfirmRelease(true, 45) && !pointer.Draining(), "remote does not inherit capture fence");
 	Check(pointer.Select(true, false) && !pointer.IsNative() && pointer.BeginPress(true) &&
-		pointer.ConfirmPress() && pointer.BeginRelease() && pointer.ConfirmRelease(true, 50) &&
+		pointer.ConfirmPress() && pointer.BeginRelease(true) && pointer.ConfirmRelease(true, 50) &&
 		!pointer.Draining(), "preexisting capture does not delay the next press");
+	Check(pointer.Select(true, true) && pointer.BeginPress(false) && pointer.ConfirmPress() &&
+		pointer.BeginRelease(false) && pointer.ConfirmRelease(false, 55) && pointer.Draining(), "coalesced native pair");
+	pointer.Observe(true, 57);
+	pointer.Observe(true, 62);
+	Check(pointer.Draining() && !pointer.Pressed(), "late capture delays movement without replay");
+	pointer.Observe(false, 63);
+	Check(!pointer.Draining(), "late capture clears immediately");
 	pointer.Reset();
 	Check(!pointer.Pressed() && !pointer.Hovering() && !pointer.IsLocal(), "adapter reset");
 	TestLayout();

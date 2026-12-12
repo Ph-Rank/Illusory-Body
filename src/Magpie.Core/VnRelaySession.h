@@ -50,8 +50,8 @@ public:
 	void Leave() noexcept { Step(Action::Leave); }
 	[[nodiscard]] bool BeginPress(bool captured) noexcept { return Step(Action::Press, captured); }
 	[[nodiscard]] bool ConfirmPress() noexcept { return Step(Action::Pressed); }
-	[[nodiscard]] bool BeginRelease() noexcept { return Step(Action::Release); }
-	[[nodiscard]] bool ConfirmRelease(bool captured, uint64_t until) noexcept { return Step(Action::Released, captured, until); }
+	[[nodiscard]] bool BeginRelease(bool captured) noexcept { return Step(Action::Release, captured); }
+	[[nodiscard]] bool ConfirmRelease(bool captured, uint64_t now) noexcept { return Step(Action::Released, captured, now); }
 	void Observe(bool captured, uint64_t now) noexcept { Step(Action::Observe, captured, now); }
 	void Disarm() noexcept { Step(Action::Disarm); }
 	void Invalidate() noexcept { Step(Action::Invalidate); }

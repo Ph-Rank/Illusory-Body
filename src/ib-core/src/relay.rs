@@ -20,6 +20,30 @@ impl Owner {
     }
 }
 
+// Receiving an up in the broker does not mean the game has dispatched it.
+// A capture acquired and then released by the target is useful evidence.
+// Without it the target only gets a short opportunity to read GetCursorPos.
+// Both budgets start at the up acknowledgement, never at the next movement.
+const DISPATCH_MS: u64 = 4;
+const RELEASE_MS: u64 = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Capture {
+    Preexisting,
+    Unobserved,
+    Acquired,
+}
+
+impl Capture {
+    fn at_release(before: bool, captured: bool) -> Self {
+        match (before, captured) {
+            (true, _) => Self::Preexisting,
+            (false, true) => Self::Acquired,
+            _ => Self::Unobserved,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Gesture {
     #[default]
@@ -31,10 +55,11 @@ enum Gesture {
         captured_before: bool,
     },
     Releasing {
-        captured_before: bool,
+        capture: Capture,
     },
     Draining {
-        until: u64,
+        capture: Capture,
+        acknowledged: u64,
     },
 }
 
@@ -71,8 +96,8 @@ pub enum Action {
     Leave,
     Press { captured: bool },
     Pressed,
-    Release,
-    Released { until: Option<u64> },
+    Release { captured: bool },
+    Released { captured: bool, now: u64 },
     Observe { captured: bool, now: u64 },
     Disarm,
     Invalidate,
@@ -93,6 +118,30 @@ impl Session {
             },
             hover: self.hover as u8,
             accepted: accepted as u8,
+        }
+    }
+
+    fn drain(&self, capture: Capture, captured: bool, acknowledged: u64, now: u64) -> Gesture {
+        let elapsed = now.saturating_sub(acknowledged);
+        // A new capture may first become visible after the up acknowledgement
+        // when Windows delivered down and up in a single time slice.
+        let capture = match (capture, captured) {
+            (Capture::Unobserved, true) => Capture::Acquired,
+            (Capture::Acquired, false) => return Gesture::Idle,
+            _ => capture,
+        };
+        let budget = match (self.owner, capture) {
+            (Owner::LocalNative | Owner::LocalTouch, Capture::Acquired) => RELEASE_MS,
+            (Owner::LocalNative, _) => DISPATCH_MS,
+            _ => 0,
+        };
+        if elapsed >= budget {
+            Gesture::Idle
+        } else {
+            Gesture::Draining {
+                capture,
+                acknowledged,
+            }
         }
     }
 
@@ -120,21 +169,22 @@ impl Session {
             (Pressing { captured_before }, Action::Pressed) => {
                 self.gesture = Held { captured_before }
             }
-            (Held { captured_before }, Action::Release) => {
-                self.gesture = Releasing { captured_before }
-            }
-            (Releasing { captured_before }, Action::Released { until }) => {
-                // A receiver that already had capture before the press can
-                // retain it for its entire lifetime. Never wait on it.
-                self.gesture = match until {
-                    Some(until) if !captured_before && self.owner.local() => Draining { until },
-                    _ => Idle,
-                };
-            }
-            (Draining { until }, Action::Observe { captured, now }) => {
-                if !captured || now >= until {
-                    self.gesture = Idle;
+            (Held { captured_before }, Action::Release { captured }) => {
+                self.gesture = Releasing {
+                    capture: Capture::at_release(captured_before, captured),
                 }
+            }
+            (Releasing { capture }, Action::Released { captured, now }) => {
+                self.gesture = self.drain(capture, captured, now, now);
+            }
+            (
+                Draining {
+                    capture,
+                    acknowledged,
+                },
+                Action::Observe { captured, now },
+            ) => {
+                self.gesture = self.drain(capture, captured, acknowledged, now);
             }
             (Draining { .. }, Action::Invalidate) | (_, Action::Disarm) => self.gesture = Idle,
             (_, Action::Invalidate) => {}
@@ -161,9 +211,10 @@ pub fn decode(code: u32, captured: bool, tick: u64) -> Option<Action> {
         5 => Leave,
         6 => Press { captured },
         7 => Pressed,
-        8 => Release,
+        8 => Release { captured },
         9 => Released {
-            until: captured.then_some(tick),
+            captured,
+            now: tick,
         },
         10 => Observe {
             captured,
@@ -180,66 +231,131 @@ pub fn decode(code: u32, captured: bool, tick: u64) -> Option<Action> {
 mod tests {
     use super::{Action::*, *};
 
+    fn delivered(owner: Owner, before: bool, during: bool, after: bool) -> Session {
+        let mut p = Session::default();
+        for event in [
+            Select(owner),
+            Arrive,
+            Press { captured: before },
+            Pressed,
+            Release { captured: during },
+            Released {
+                captured: after,
+                now: 100,
+            },
+        ] {
+            assert_eq!(p.step(event).accepted, 1);
+        }
+        assert_eq!(p.step(Release { captured: false }).accepted, 0);
+        assert_eq!(
+            p.step(Released {
+                captured: false,
+                now: 101
+            })
+            .accepted,
+            0
+        );
+        p
+    }
+
     #[test]
-    fn only_new_local_capture_can_delay_the_next_placement() {
+    fn only_an_unsettled_local_release_can_delay_the_next_placement() {
         for owner in [Owner::Remote, Owner::LocalNative, Owner::LocalTouch] {
             for before in [false, true] {
-                for after in [false, true] {
-                    let mut p = Session::default();
-                    for event in [
-                        Select(owner),
-                        Arrive,
-                        Press { captured: before },
-                        Pressed,
-                        Release,
-                        Released {
-                            until: after.then_some(32),
-                        },
-                    ] {
-                        assert_eq!(p.step(event).accepted, 1);
-                    }
-                    let wait = owner.local() && !before && after;
-                    assert_eq!(
-                        p.view(true).stage,
-                        if wait { Stage::Draining } else { Stage::Idle }
-                    );
-                    if wait {
-                        let mut expired = p;
+                for during in [false, true] {
+                    for after in [false, true] {
+                        let mut p = delivered(owner, before, during, after);
+                        let acquired = !before && (during || after);
+                        let wait = if owner == Owner::Remote {
+                            0
+                        } else if acquired {
+                            if after { RELEASE_MS } else { 0 }
+                        } else if owner == Owner::LocalNative {
+                            DISPATCH_MS
+                        } else {
+                            0
+                        };
                         assert_eq!(
-                            expired
-                                .step(Observe {
-                                    captured: true,
-                                    now: 31
+                            p.view(true).stage,
+                            if wait == 0 {
+                                Stage::Idle
+                            } else {
+                                Stage::Draining
+                            }
+                        );
+                        if wait != 0 {
+                            let mut cancelled = p;
+                            assert_eq!(cancelled.step(Invalidate).stage, Stage::Idle);
+                            assert_eq!(
+                                p.step(Observe {
+                                    captured: after,
+                                    now: 99 + wait
                                 })
                                 .stage,
-                            Stage::Draining
-                        );
-                        assert_eq!(
-                            expired
-                                .step(Observe {
-                                    captured: true,
-                                    now: 32
+                                Stage::Draining
+                            );
+                            assert_eq!(
+                                p.step(Observe {
+                                    captured: after,
+                                    now: 100 + wait
                                 })
                                 .stage,
-                            Stage::Idle
-                        );
-                        let mut invalidated = p;
-                        assert_eq!(invalidated.step(Invalidate).stage, Stage::Idle);
-                        assert_eq!(
-                            p.step(Observe {
-                                captured: false,
-                                now: 1
-                            })
-                            .stage,
-                            Stage::Idle
-                        );
+                                Stage::Idle
+                            );
+                        }
+                        assert_eq!(p.step(Select(Owner::LocalNative)).accepted, 1);
                     }
-                    assert_eq!(p.step(Release).accepted, 0);
-                    assert_eq!(p.step(Released { until: None }).accepted, 0);
-                    assert_eq!(p.step(Select(Owner::LocalNative)).accepted, 1);
                 }
             }
         }
+    }
+
+    #[test]
+    fn late_capture_uses_the_original_deadline_and_retires_exactly_once() {
+        let mut p = delivered(Owner::LocalNative, false, false, false);
+        assert_eq!(
+            p.step(Observe {
+                captured: true,
+                now: 102
+            })
+            .stage,
+            Stage::Draining
+        );
+        assert_eq!(
+            p.step(Observe {
+                captured: true,
+                now: 126
+            })
+            .stage,
+            Stage::Draining
+        );
+        let mut expired = p;
+        assert_eq!(
+            expired
+                .step(Observe {
+                    captured: true,
+                    now: 132
+                })
+                .stage,
+            Stage::Idle
+        );
+        assert_eq!(
+            p.step(Observe {
+                captured: false,
+                now: 127
+            })
+            .stage,
+            Stage::Idle
+        );
+        assert_eq!(
+            p.step(Observe {
+                captured: true,
+                now: 128
+            })
+            .accepted,
+            0
+        );
+        assert_eq!(p.step(Select(Owner::Remote)).accepted, 1);
     }
 
     #[test]
@@ -277,7 +393,7 @@ mod tests {
                                 Pressed => {
                                     assert!(matches!(original.gesture, Gesture::Pressing { .. }))
                                 }
-                                Release => {
+                                Release { .. } => {
                                     assert!(matches!(original.gesture, Gesture::Held { .. }))
                                 }
                                 Released { .. } => {
@@ -294,7 +410,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 55);
+        assert_eq!(n, 73);
         for code in [0, 14, u32::MAX] {
             assert!(decode(code, false, 0).is_none());
         }
