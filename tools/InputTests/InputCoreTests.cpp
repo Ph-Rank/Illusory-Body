@@ -355,6 +355,17 @@ void TestReentrantReports() {
 		"only a complete matching pair can be withdrawn together");
 }
 
+void TestReleaseProgress() {
+	RelaySession pointer;
+	Check(!pointer.CanCheckPump(0) && pointer.Select(true, true) &&
+		pointer.BeginPress(false) && pointer.ConfirmPress() &&
+		pointer.BeginRelease(false) && pointer.ConfirmRelease(false, 300), "uncaptured release");
+	Check(!pointer.CanCheckPump(299) && !pointer.CanCheckPump(303) && pointer.CanCheckPump(304) &&
+		pointer.CanCheckPump(331) && !pointer.CanCheckPump(332), "bound native pump checks");
+	pointer.Invalidate();
+	Check(!pointer.CanCheckPump(304), "invalidation clears a native pump request");
+}
+
 void TestTapDeadlines() {
 	using Relay = Magpie::VnPointerRelay;
 	auto down = Event(WM_LBUTTONDOWN, 1234);
@@ -832,6 +843,7 @@ void TestInputCore() {
 	TestLayout();
 	TestBacklog();
 	TestBacklogTapBoundary();
+	TestReleaseProgress();
 	TestTapDeadlines();
 	TestReentrantReports();
 	TestRelayIntent();

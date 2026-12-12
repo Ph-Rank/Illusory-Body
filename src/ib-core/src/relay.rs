@@ -148,6 +148,21 @@ impl Session {
         }
     }
 
+    // The target may still be handling the up after Windows has accepted
+    // it. Only a native gesture with no capture evidence may consult the
+    // target pump, and only inside the existing bounded release interval.
+    pub fn can_check_pump(&self, now: u64) -> bool {
+        if let Gesture::Draining {
+            capture: Capture::Unobserved,
+            acknowledged,
+        } = self.gesture
+        {
+            return self.owner == Owner::LocalNative
+                && (DISPATCH_MS..RELEASE_MS).contains(&now.saturating_sub(acknowledged));
+        }
+        false
+    }
+
     fn drain(&self, capture: Capture, captured: bool, acknowledged: u64, now: u64) -> Gesture {
         let elapsed = now.saturating_sub(acknowledged);
         // A new capture may first become visible after the up acknowledgement
@@ -292,6 +307,47 @@ pub fn decode(code: u32, captured: bool, tick: u64) -> Option<Action> {
 #[cfg(test)]
 mod tests {
     use super::{Action::*, *};
+
+    #[test]
+    fn pump_checks_are_native_uncaptured_and_time_bounded() {
+        for owner in [Owner::Remote, Owner::LocalTouch, Owner::LocalNative] {
+            for before in [false, true] {
+                for during in [false, true] {
+                    for after in [false, true] {
+                        let mut p = delivered(owner, before, during, after);
+                        for tick in 95..=150 {
+                            assert_eq!(
+                                p.can_check_pump(tick),
+                                owner == Owner::LocalNative
+                                    && !before
+                                    && !during
+                                    && !after
+                                    && (100 + DISPATCH_MS..100 + RELEASE_MS).contains(&tick)
+                            );
+                        }
+                        assert!(!p.can_check_pump(u64::MAX));
+                        p.step(Disarm);
+                        assert!(!p.can_check_pump(110));
+                    }
+                }
+            }
+        }
+        let mut p = delivered(Owner::LocalNative, false, false, false);
+        p.step(Observe {
+            captured: true,
+            now: 101,
+        });
+        p.step(Observe {
+            captured: false,
+            now: 102,
+        });
+        assert!(!p.can_check_pump(105));
+        p.step(Observe {
+            captured: false,
+            now: 105,
+        });
+        assert_eq!(p.view(true).stage, Stage::Idle);
+    }
 
     fn delivered(owner: Owner, before: bool, during: bool, after: bool) -> Session {
         let mut p = Session::default();
