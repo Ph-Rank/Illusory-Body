@@ -1,10 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
+#include <chrono>
 #include <cstdint>
 #include <cstddef>
 #include <windows.h>
 
 namespace Magpie::InputCore {
+
+// Millisecond intervals used by the deterministic input states. The
+// hardware tick in Stamp::time can wrap and multiple reports can share it.
+// Never subtract a device or GetTickCount64 timestamp from this clock.
+inline uint64_t MonotonicMillis() noexcept {
+    using namespace std::chrono;
+    return uint64_t(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
 
 struct Epoch {
     DWORD layout, physical, unrouted;

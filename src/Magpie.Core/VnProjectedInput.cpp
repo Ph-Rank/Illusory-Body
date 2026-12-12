@@ -3,6 +3,7 @@
 #include "VnProjectedInput.h"
 #include "VnPointerImage.h"
 #include "VnPointerRelay.h"
+#include "VnInputCore.h"
 #include "VnInputQueue.h"
 #include "VnRelaySession.h"
 #include "VnPressHits.h"
@@ -2483,11 +2484,6 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		return true;
 	}
 
-	static uint64_t InputClockMs() noexcept {
-		using namespace std::chrono;
-		return uint64_t(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
-	}
-
 	bool AdvanceRelay() {
 		if (FinishRelayTakeover()) return true;
 		if (relayPointerReturn && relayPointerReturn->cursorSampleWindow && AdvanceGameCursorRead()) return true;
@@ -2552,7 +2548,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 					nativeButton.reset();
 					bool captured = false;
 					if (pointerSession.IsLocal() && !ReadGameCapture(captured)) { Cancel(); return true; }
-					if (!pointerSession.ConfirmRelease(captured, InputClockMs())) { Cancel(); return true; }
+					if (!pointerSession.ConfirmRelease(captured, InputCore::MonotonicMillis())) { Cancel(); return true; }
 				} else if (!relay->OwnsButtonPress()) {
 					nativeButton.reset();
 				}
@@ -2583,7 +2579,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		if (pointerSession.Draining()) {
 			bool captured = false;
 			if (!ReadGameCapture(captured)) { Cancel(); return true; }
-			pointerSession.Observe(captured, InputClockMs());
+			pointerSession.Observe(captured, InputCore::MonotonicMillis());
 			if (pointerSession.Draining()) {
 				// Publish a fresh idle ticket after a stationary release. New
 				// input wakes the relay immediately, independent of this timer.

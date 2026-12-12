@@ -847,7 +847,7 @@ struct Broker {
 		const auto* released = RawLocalRelease(mouse.usButtonFlags);
 		const POINT absolutePoint = absolute ? Win32Helper::AbsoluteRawMousePoint(mouse) : POINT{};
 		if (localStream.Deadline() || released) {
-			const auto stamp = LocalStamp(currentLayout, inputTime, GetTickCount64());
+			const auto stamp = LocalStamp(currentLayout, inputTime);
 			InputCore::Edge edge{};
 			if (released) edge = {released->up, DWORD(MAKELONG(0, released->data)), {}};
 			const auto commands = localStream.Raw(stamp,
@@ -873,7 +873,7 @@ struct Broker {
 			view->layout != move.layout || state.stop || (!move.followsReturn && !InPicture(move.visual, *view))) return;
 
 		if (move.retireTouch)
-			localStream.RememberDevice(LocalStamp(move.layout, inputTime, now).epoch, absolute);
+			localStream.RememberDevice(LocalEpoch(move.layout), absolute);
 		POINT delta = move.displacement;
 		if (!absolute && move.latestHardwareMotion)
 			ConfirmRelativeDelta(delta, *move.latestHardwareMotion, {mouse.lLastX, mouse.lLastY});
@@ -1198,8 +1198,10 @@ struct Broker {
 		DWORD wait = 70;
 		if (deferredMove)
 			wait = now < deferredMove->deadline ? DWORD(deferredMove->deadline - now) : 0;
-		if (const auto deadline = localStream.Deadline())
-			wait = std::min(wait, now < deadline ? DWORD(deadline - now) : 0);
+		if (const auto deadline = localStream.Deadline()) {
+			const auto streamTime = InputCore::MonotonicMillis();
+			wait = std::min(wait, streamTime < deadline ? DWORD(deadline - streamTime) : 0);
+		}
 		if (localDesktopExit) wait = std::min(wait, 2ul);
 		if (now < localCursorMaskUntil) wait = std::min(wait, DWORD(localCursorMaskUntil - now));
 		if (desktopCursorRefreshAt)
@@ -1364,7 +1366,7 @@ struct Broker {
 					recentLocalPlacement = mouse.pt;
 					localPlacementTime = GetTickCount64();
 					nativePlacement = InputCore::NativePlacement{
-						LocalStamp(packet.request.layout, mouse.time, localPlacementTime), *packet.request.moveFrom, mouse.pt};
+						LocalStamp(packet.request.layout, mouse.time), *packet.request.moveFrom, mouse.pt};
 				}
 			}
 			packet.passedHook = step == NativeDelivery::Step::Complete;
@@ -1782,17 +1784,20 @@ struct Broker {
 		return nullptr;
 	}
 
-	InputCore::Stamp LocalStamp(DWORD layout, DWORD time, ULONGLONG now) const noexcept {
-		return {now, time, {layout, state.physical.load(std::memory_order_relaxed),
-			state.unroutedHardwareSequence.load(std::memory_order_relaxed)}};
+	InputCore::Epoch LocalEpoch(DWORD layout) const noexcept {
+		return {layout, state.physical.load(std::memory_order_relaxed),
+			state.unroutedHardwareSequence.load(std::memory_order_relaxed)};
+	}
+
+	InputCore::Stamp LocalStamp(DWORD layout, DWORD time) const noexcept {
+		return {InputCore::MonotonicMillis(), time, LocalEpoch(layout)};
 	}
 
 	void AdvanceLocalMotion() noexcept {
 		const auto deadline = localStream.Deadline();
 		if (!deadline) return;
-		const auto now = GetTickCount64();
-		if (now < deadline) return;
-		const auto stamp = LocalStamp(currentLayout, 0, now);
+		const auto stamp = LocalStamp(currentLayout, 0);
+		if (stamp.now < deadline) return;
 		ApplyLocal(localStream.Advance(stamp), stamp.epoch);
 	}
 
@@ -1804,7 +1809,7 @@ struct Broker {
 		const auto now = GetTickCount64();
 		const auto view = ReadViewForInput(now, true);
 		if (!view || !view->active || (!view->IsFresh(now) && !CanBufferLocal(*view, now)) || state.stop ||
-			LocalStamp(view->layout, 0, now).epoch != epoch || GetForegroundWindow() != state.game) {
+			LocalEpoch(view->layout) != epoch || GetForegroundWindow() != state.game) {
 			lastLocal.reset();
 			localStream.Reset();
 			return;
@@ -1812,7 +1817,7 @@ struct Broker {
 		if (moved) CommitLocalMotion(command, *view, now);
 		const auto& up = command.release;
 		if (up.message && lastLocal && !state.stop && state.layout == epoch.layout &&
-			LocalStamp(view->layout, 0, now).epoch == epoch && GetForegroundWindow() == state.game)
+			LocalEpoch(view->layout) == epoch && GetForegroundWindow() == state.game)
 			QueueLogicalInput(up.message, up.data, *lastLocal, up.physical, *view, now, true);
 	}
 
@@ -1983,7 +1988,7 @@ struct Broker {
 		if (message != WM_MOUSEMOVE) {
 			const auto* button = FindButtonTransition(message, HIWORD(mouse.mouseData));
 			const bool heldUp = button && message == button->up && lastLocal && (held & ButtonBit(*button));
-			const auto stamp = LocalStamp(view.layout, mouse.time, now);
+			const auto stamp = LocalStamp(view.layout, mouse.time);
 			const auto commands = localStream.Button(stamp, {message, mouse.mouseData, mouse.pt}, heldUp);
 			ApplyLocal(commands, stamp.epoch);
 			if (commands.route == InputCore::Route::ReleaseFirst && lastLocal)
@@ -2021,7 +2026,7 @@ struct Broker {
 			}
 		}
 		if (!origin) return std::nullopt;
-		const auto stamp = LocalStamp(view.layout, mouse.time, now);
+		const auto stamp = LocalStamp(view.layout, mouse.time);
 		auto sample = RecordHardwareMotion(mouse.pt, *origin, view.layout);
 		if (nativePlacement && !localPlacement && !pendingReturn && state.localGameCursorMasked) {
 			const auto other = nativePlacement->OtherOrigin(stamp, *origin);
