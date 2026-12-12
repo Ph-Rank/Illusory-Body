@@ -2576,9 +2576,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		// before the helper has invalidated it. Wait for that slot, not for
 		// another mouse movement, before taking ownership of the next edge.
 		if (!relayedInput.empty() && relay->CheckDelivery() == Result::Pending) {
-			const auto& queuedReport = relayedInput.front();
-			const auto ageLimit = queuedReport.localMouse ? VnPointerRelay::LocalMaxPressAge : VnPointerRelay::MaxPressAge;
-			if (GetTickCount64() > queuedReport.enqueuedAt + ageLimit) Cancel();
+			if (GetTickCount64() > relayedInput.FrontDeadline(pointerSession.IsNative() && !pointerSession.Pressed())) Cancel();
 			else Schedule(4);
 			return true;
 		}
@@ -2692,10 +2690,11 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		const auto button = RelayedButton(report.message, report.data);
 		const bool down = report.message == WM_LBUTTONDOWN || report.message == WM_RBUTTONDOWN ||
 			report.message == WM_MBUTTONDOWN || report.message == WM_XBUTTONDOWN;
-		// A local press retains its scoped pixel while Windows queues and
-		// validates the injection, including under high renderer load.
-		const auto pressDeadline = report.enqueuedAt +
-			(report.localMouse ? VnPointerRelay::LocalMaxPressAge : VnPointerRelay::MaxPressAge);
+		// A complete local tap can outlive a short consumer stall. An
+		// unpaired edge, drag, touch or ownership transition cannot.
+		const bool stableLocal = wasNative && previousLocal && pointerSession.IsNative() &&
+			!pointerSession.Pressed() && !nativeButton && relay->LocalGameCursorMasked();
+		const auto pressDeadline = relayedInput.FrontDeadline(down && stableLocal);
 		if (down && !report.originalButton && GetTickCount64() > pressDeadline) {
 			// A stale press can outlive the user's release. Do not turn it into a drag.
 			relayedInput.pop_front();
@@ -2864,7 +2863,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 				const auto deliveryDeadline = GetTickCount64() +
 					(relayedRelease ? VnPointerRelay::MaxPressAge : RelayDeliveryTimeout);
 				auto request = VnPointerRelay::DeliveryRequest{at, hit, report.physicalSequence, report.layout,
-					relayedPress ? pressDeadline : deliveryDeadline,
+					relayedPress ? std::min(pressDeadline, GetTickCount64() + VnPointerRelay::LocalMaxPressAge) : deliveryDeadline,
 					report.message, LOWORD(data), report.position,
 					relayedPress, relay->HardwareSequence(), originalRelease};
 				if (report.localMouse &&

@@ -233,6 +233,65 @@ void TestBacklog() {
 	Check(inbox.empty(), "inbox drained");
 }
 
+void TestTapDeadlines() {
+	using Relay = Magpie::VnPointerRelay;
+	auto down = Event(WM_LBUTTONDOWN, 1234);
+	auto up = down;
+	up.message = WM_LBUTTONUP;
+	up.enqueuedAt += 22;
+	const auto ordinary = down.enqueuedAt + Relay::LocalMaxPressAge;
+	const auto extended = down.enqueuedAt + Relay::LocalTapBudget;
+	ReportInbox queue;
+	// Put the two records on opposite sides of the ring boundary.
+	for (unsigned i = 1; i < ReportChannel::Capacity; ++i) {
+		Check(queue.Push(down, false), "prime tap ring");
+		queue.pop_front();
+	}
+	Check(queue.Push(down, false) && queue.FrontDeadline(true) == ordinary, "open press retains its deadline");
+	Check(queue.Push(up, false) && queue.FrontDeadline(true) == extended &&
+		queue.FrontDeadline(false) == ordinary, "only a stable owner can drain a late completed tap");
+	queue.pop_front();
+	Check(queue.FrontDeadline(true) == up.enqueuedAt + Relay::LocalMaxPressAge, "release has no extra budget");
+
+	auto deadline = [&](Report press, Report release) {
+		queue.clear();
+		Check(queue.Push(press, false) && queue.Push(release, false), "enqueue tap policy inputs");
+		return queue.FrontDeadline(true);
+	};
+	for (int k = 0; k < 10; ++k) {
+		auto altered = up;
+		switch (k) {
+		case 0: ++altered.layout; break;
+		case 1: ++altered.physicalSequence; break;
+		case 2: ++altered.unroutedHardwareSequence; break;
+		case 3: ++altered.position.x; break;
+		case 4: ++altered.position.y; break;
+		case 5: altered.localMouse = false; break;
+		case 6: altered.originalButton = true; break;
+		case 7: altered.message = WM_RBUTTONUP; break;
+		case 8: altered.enqueuedAt = ordinary + 1; break;
+		case 9: altered.enqueuedAt = down.enqueuedAt - 1; break;
+		}
+		Check(deadline(down, altered) == ordinary, "reject a broken local tap");
+	}
+	auto movement = up;
+	movement.message = WM_MOUSEMOVE;
+	Check(deadline(down, movement) == ordinary && queue.Push(up, false) &&
+		queue.FrontDeadline(true) == ordinary, "motion is a drag boundary");
+	down.originalButton = true;
+	Check(deadline(down, up) == ordinary, "direct down cannot become a replay");
+	down.originalButton = false;
+	down.localMouse = up.localMouse = false;
+	Check(deadline(down, up) == down.enqueuedAt + Relay::MaxPressAge, "remote age unchanged");
+	down.localMouse = up.localMouse = true;
+	down.message = WM_XBUTTONDOWN;
+	up.message = WM_XBUTTONUP;
+	down.data = up.data = MAKELONG(0, XBUTTON1);
+	Check(deadline(down, up) == extended, "matching X button");
+	up.data = MAKELONG(0, XBUTTON2);
+	Check(deadline(down, up) == ordinary, "distinct X buttons");
+}
+
 void TestNativePlacement() {
 	const Stamp at{5000, 0xfffffffau, {3, 7, 12}};
 	const NativePlacement placement{at, {586,445}, {591,447}};
@@ -389,6 +448,7 @@ void TestInputCore() {
 	Check(!pointer.Pressed() && !pointer.Hovering() && !pointer.IsLocal(), "adapter reset");
 	TestLayout();
 	TestBacklog();
+	TestTapDeadlines();
 	TestNativePlacement();
 	TestNativeDelivery();
 	TestConcurrentChannel();

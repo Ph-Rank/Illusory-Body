@@ -948,12 +948,34 @@ struct Broker {
 		return true;
 	}
 
+	bool LocalRouteAvailable(ULONGLONG now) const noexcept {
+		return rawMouse && !lastRemote && now >= localAllowedAt && !remoteDesktopCursorHidden &&
+			(!desktopCursorRefreshAt || desktopCursorRefreshFromLocalSample) && !deferredMove && !pendingReturn;
+	}
+
+	// A late player heartbeat must not split a gesture between Windows and
+	// the relay. This only admits hardware into an existing local queue.
+	// Native dispatch and direct edges still require a fresh publication.
+	bool CanBufferLocal(const View& view, ULONGLONG now) const noexcept {
+		if (!view.active || state.stop || !state.active || !view.time ||
+			(now > view.time && now - view.time > VnPointerRelay::LocalTapBudget) ||
+			view.layout != currentLayout || view.layout != state.layout ||
+			!lastLocal || !localCursorMaskUntil || !state.localGameCursorMasked || localDesktopExit ||
+			!LocalRouteAvailable(now) || !OwnsGameWindow(state.game) || GetForegroundWindow() != state.game ||
+			!IsWindowVisible(state.picture) || IsIconic(state.picture) || IsIconic(state.game) ||
+			!InPicture(*lastLocal, view)) return false;
+		GUITHREADINFO game{sizeof(game)};
+		return GetGUIThreadInfo(0, &game) && !game.hwndMenuOwner && !game.hwndMoveSize &&
+			(!game.hwndCapture || OwnsGameWindow(game.hwndCapture));
+	}
+
 	std::optional<View> ReadViewForInput(ULONGLONG now, bool allowPrevious) noexcept {
 		auto view = ReadView();
 		if (view) {
 			lastCompleteView = view;
 		} else if (allowPrevious && lastCompleteView && lastCompleteView->active && state.active &&
-			lastCompleteView->layout == state.layout && lastCompleteView->IsFresh(now)) {
+			lastCompleteView->layout == state.layout &&
+			(lastCompleteView->IsFresh(now) || CanBufferLocal(*lastCompleteView, now))) {
 			// Publication can overlap a physical report. The last view is
 			// usable for that same active layout.
 			view = lastCompleteView;
@@ -1717,7 +1739,7 @@ struct Broker {
 		}
 		// Both edges keep the same owner, including when motion between
 		// them has to go through the projection.
-		const bool originalButton = !waiting && (!local || inPhysicalHook) &&
+		const bool originalButton = !waiting && (!local || (inPhysicalHook && view.IsFresh(now))) &&
 			((down && !held && !state.buttonToRelease) || up) &&
 			CanPassOriginalButton(message, mouseData, physical, logical, view, up, local);
 		if (originalButton && down) {
@@ -1781,7 +1803,7 @@ struct Broker {
 		if ((!moved && !command.release.message) || !lastLocal) return;
 		const auto now = GetTickCount64();
 		const auto view = ReadViewForInput(now, true);
-		if (!view || !view->active || !view->IsFresh(now) || state.stop ||
+		if (!view || !view->active || (!view->IsFresh(now) && !CanBufferLocal(*view, now)) || state.stop ||
 			LocalStamp(view->layout, 0, now).epoch != epoch || GetForegroundWindow() != state.game) {
 			lastLocal.reset();
 			localStream.Reset();
@@ -1806,6 +1828,8 @@ struct Broker {
 			QueueLogicalInput(WM_MOUSEMOVE, 0, visual, motion.before, view, now, true);
 			return;
 		}
+		// Never schedule a desktop exit using an old picture boundary.
+		if (!view.IsFresh(now)) return;
 		if (!MonitorFromPoint(visual, MONITOR_DEFAULTTONULL)) {
 			MONITORINFO monitor{sizeof(monitor)};
 			if (GetMonitorInfoW(MonitorFromPoint(visual, MONITOR_DEFAULTTONEAREST), &monitor)) {
@@ -1955,8 +1979,7 @@ struct Broker {
 
 	std::optional<Disposition> RouteLocalMouse(UINT message, const MSLLHOOKSTRUCT& mouse,
 		const std::optional<POINT>& origin, const View& view, ULONGLONG now) noexcept {
-		if (!rawMouse || lastRemote || now < localAllowedAt || remoteDesktopCursorHidden ||
-			(desktopCursorRefreshAt && !desktopCursorRefreshFromLocalSample) || deferredMove || pendingReturn) return std::nullopt;
+		if (!LocalRouteAvailable(now)) return std::nullopt;
 		if (message != WM_MOUSEMOVE) {
 			const auto* button = FindButtonTransition(message, HIWORD(mouse.mouseData));
 			const bool heldUp = button && message == button->up && lastLocal && (held & ButtonBit(*button));
@@ -1971,14 +1994,14 @@ struct Broker {
 			// A parked game pixel is already in source coordinates. If the local
 			// history was lost, recover its displayed position before routing a click.
 			const auto& parked = view.parked;
-			const bool recovered = parked && !parked->dragging && !held && !state.buttonToRelease &&
+			const bool recovered = view.IsFresh(now) && parked && !parked->dragging && !held && !state.buttonToRelease &&
 				(!lastLocal || (SamePoint(*lastLocal, mouse.pt) && !SamePoint(*lastLocal, parked->visual))) &&
 				!state.channel.Waiting() &&
 				SamePoint(mouse.pt, parked->native) && AtPoint(mouse.pt) &&
 				OwnsGameWindow(WindowFromPoint(mouse.pt)) && InPicture(parked->visual, view);
 			if (recovered) {
 				lastLocal = parked->visual;
-			} else if (!lastLocal && InPicture(mouse.pt, view)) {
+			} else if (!lastLocal && view.IsFresh(now) && InPicture(mouse.pt, view)) {
 				QueueLogicalInput(WM_MOUSEMOVE, 0, mouse.pt, mouse.pt, view, now, true);
 			}
 			if (!lastLocal) return std::nullopt;
@@ -2086,7 +2109,8 @@ struct Broker {
 			if (hardware && lastRemote) ReportPhysicalInput(message);
 			return false;
 		}
-		if (!view || !view->active || !view->IsFresh(viewTime) || foreground != state.game) {
+		if (!view || !view->active || foreground != state.game ||
+			(!view->IsFresh(viewTime) && !(hardware && CanBufferLocal(*view, viewTime)))) {
 			lastRemote.reset();
 			lastLocal.reset();
 			localStream.Reset();

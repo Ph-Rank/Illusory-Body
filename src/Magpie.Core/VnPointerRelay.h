@@ -23,6 +23,9 @@ public:
 	enum class DeliveryResult : uint8_t { Pending, Delivered, Outside, Rejected };
 	static constexpr ULONGLONG MaxPressAge = 90;
 	static constexpr ULONGLONG LocalMaxPressAge = 180;
+	// Extra time is only for buffering a complete, stationary local tap.
+	// Neither the hit-test lease nor an open drag can borrow this budget.
+	static constexpr ULONGLONG LocalTapBudget = 440;
 	static constexpr ULONGLONG LocalButtonAckGrace = 32;
 
 	struct DeliveryRequest {

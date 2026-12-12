@@ -92,6 +92,34 @@ class ReportInbox {
 public:
 	bool empty() const noexcept { return _size == 0; }
 	const Report& front() const noexcept { return _data[_head]; }
+
+	// Only adjacent, matching edges constitute a delayed tap. A motion,
+	// another button, a new owner or a direct edge keeps the short deadline.
+	// The consumer still revalidates the live projection and both native hits.
+	ULONGLONG FrontDeadline(bool allowTap) const noexcept {
+		const auto& first = front();
+		if (!first.localMouse) return first.enqueuedAt + VnPointerRelay::MaxPressAge;
+		const auto ordinary = first.enqueuedAt + VnPointerRelay::LocalMaxPressAge;
+		if (!allowTap || _size < 2 || first.originalButton) return ordinary;
+		const auto& second = _data[(_head + 1) % _data.size()];
+		if (second.originalButton || !SameRoute(first, second) || first.position.x != second.position.x ||
+			first.position.y != second.position.y || second.enqueuedAt < first.enqueuedAt || second.enqueuedAt > ordinary)
+			return ordinary;
+
+		UINT release = 0;
+		switch (first.message) {
+		case WM_LBUTTONDOWN: release = WM_LBUTTONUP; break;
+		case WM_RBUTTONDOWN: release = WM_RBUTTONUP; break;
+		case WM_MBUTTONDOWN: release = WM_MBUTTONUP; break;
+		case WM_XBUTTONDOWN:
+			if ((HIWORD(first.data) != XBUTTON1 && HIWORD(first.data) != XBUTTON2) ||
+				HIWORD(first.data) != HIWORD(second.data)) return ordinary;
+			release = WM_XBUTTONUP;
+			break;
+		default: return ordinary;
+		}
+		return second.message == release ? first.enqueuedAt + VnPointerRelay::LocalTapBudget : ordinary;
+	}
 	void clear() noexcept { _head = _size = 0; }
 	void pop_front() noexcept {
 		_head = (_head + 1) % _data.size();
