@@ -24,8 +24,12 @@ function Test-NativeWorker {
     $exe = Join-Path $out "$Name.exe"
     $compiler += @("/Fo$out\$Name.obj", "/Fe$exe", "tools/shader_tests/$Name.cpp", '/link')
     Invoke-CoreCheck 'cl.exe' ($compiler + $Libraries)
-    Invoke-CoreCheck $exe @()
-    if ($Gpu) { Invoke-CoreCheck $exe @('--warp') }
+    if ($Gpu) {
+        Invoke-CoreCheck $exe @('--plans')
+        Invoke-CoreCheck $exe @('--warp','--plans')
+    } else {
+        Invoke-CoreCheck $exe @()
+    }
 }
 
 Push-Location -LiteralPath (Resolve-Path -LiteralPath "$PSScriptRoot/../..")
@@ -56,7 +60,7 @@ try {
     Test-NativeWorker 'CaptureRetirementTests' @('User32.lib','WindowsApp.lib','RuntimeObject.lib','OleAut32.lib')
     Test-NativeWorker 'DispatcherTests' @('User32.lib','WindowsApp.lib','RuntimeObject.lib','CoreMessaging.lib')
     if ($Graphics) {
-        Test-NativeWorker 'GpuFrameTests' @('D3D11.lib','DXGI.lib') -Gpu
+        Test-NativeWorker 'GpuFrameTests' @('D3D11.lib','DXGI.lib','D3DCompiler.lib') -Gpu
     }
 } finally {
     Pop-Location

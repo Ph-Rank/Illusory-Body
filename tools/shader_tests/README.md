@@ -123,7 +123,7 @@ It needs only MSVC and the Windows SDK. It opens no windows and captures no desk
 
 ```powershell
 New-Item -ItemType Directory -Force work/shader_tests | Out-Null
-cl.exe /nologo /utf-8 /std:c++20 /O2 /EHsc /W4 /WX /permissive- /Fowork/shader_tests/GpuFrameTests.obj /Fework/shader_tests/GpuFrameTests.exe tools/shader_tests/GpuFrameTests.cpp /link D3D11.lib DXGI.lib
+cl.exe /nologo /utf-8 /std:c++20 /O2 /EHsc /W4 /WX /permissive- /Fowork/shader_tests/GpuFrameTests.obj /Fework/shader_tests/GpuFrameTests.exe tools/shader_tests/GpuFrameTests.cpp /link D3D11.lib DXGI.lib D3DCompiler.lib
 if ($LASTEXITCODE) { throw "Compilation failed" }
 & .\work\shader_tests\GpuFrameTests.exe
 if ($LASTEXITCODE) { throw "Hardware transfer failed" }
@@ -194,6 +194,15 @@ and reads no PNGs while measuring. This exercises the GPU and capture
 protocol without launching a game or creating live capture sessions.
 
 ## Sparse changes and dispatch bounds
+
+Run the transfer test above with `--plans` to exercise the two production
+planning shaders on 512 patterns per graph. Use `--all-plans` to cover all
+65,536 occupancy masks on the 4 by 4 grid. Add `--warp` for software rendering.
+The test sends one changing tile per occupied cell, including clipped edges.
+It checks every pass against the union of single-tile dispatches, validates
+packed row counts and ensures rectangles fit the complete draw. This isolates
+partitioning errors. Use the image test below for pixel and filter correctness.
+
 
 Use the same model, device and precision for both sides of the comparison.
 Point `$effects` at the shader source directory and choose a new output path.

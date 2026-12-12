@@ -18,6 +18,7 @@
 #include <string_view>
 #include <vector>
 #include "../../src/Magpie.Core/GraphicsFence.h"
+#include "PlanCoverage.h"
 
 namespace {
 using Microsoft::WRL::ComPtr;
@@ -142,7 +143,9 @@ void Exercise(Gpu& writer, Gpu& reader, UINT width, UINT height) {
 		width, height, timings.size(), timings[19], timings[37], timings.back());
 }
 
-void Run(IDXGIAdapter1* adapter, const wchar_t* name) {
+enum class Plans { None, Sample, All };
+
+void Run(IDXGIAdapter1* adapter, const wchar_t* name, Plans plans) {
 	std::printf("adapter=%ls\n", name);
 	Gpu writer(adapter), reader(adapter);
 	Check(Graphics::AwaitSignal(writer.event, 0) == HRESULT_FROM_WIN32(ERROR_TIMEOUT), "timeout cannot signal success");
@@ -152,15 +155,26 @@ void Run(IDXGIAdapter1* adapter, const wchar_t* name) {
 	Exercise(writer, reader, 1920, 1080);
 	Exercise(writer, reader, 2560, 1440);
 	Exercise(writer, reader, 853, 479);
+	if (plans != Plans::None) {
+		PlanCoverage::Exercise(writer.device.Get(), writer.context.Get(), plans == Plans::All);
+	}
 }
 } // namespace
 
 int main(int argc, char** argv) {
 	try {
-		if (argc == 2 && std::string_view(argv[1]) == "--warp") {
-			Run(nullptr, L"WARP");
+		bool warp = false;
+		Plans plans = Plans::None;
+		for (int i = 1; i < argc; ++i) {
+			const std::string_view arg = argv[i];
+			if (arg == "--warp" && !warp) warp = true;
+			else if (arg == "--plans" && plans == Plans::None) plans = Plans::Sample;
+			else if (arg == "--all-plans" && plans == Plans::None) plans = Plans::All;
+			else throw std::invalid_argument("usage: GpuFrameTests.exe [--warp] [--plans|--all-plans]");
+		}
+		if (warp) {
+			Run(nullptr, L"WARP", plans);
 		} else {
-			Check(argc == 1, "usage: GpuFrameTests.exe [--warp]");
 			ComPtr<IDXGIFactory1> factory;
 			Ok(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "factory");
 			std::set<uint64_t> ids;
@@ -175,7 +189,7 @@ int main(int argc, char** argv) {
 				const auto luid = (uint64_t(uint32_t(desc.AdapterLuid.HighPart)) << 32) | desc.AdapterLuid.LowPart;
 				std::printf("index=%u vendor=%04x device=%04x luid=%016llx\n", idx, desc.VendorId, desc.DeviceId,
 					static_cast<unsigned long long>(luid));
-				if (ids.insert(luid).second) Run(adapter.Get(), desc.Description);
+				if (ids.insert(luid).second) Run(adapter.Get(), desc.Description, plans);
 			}
 			Check(!ids.empty(), "no hardware adapters tested");
 		}
