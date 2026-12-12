@@ -40,8 +40,16 @@ public:
 	bool Move(POINT at) noexcept {
 		if (!_shape) return false;
 		const POINT pos{at.x-_hot.x,at.y-_hot.y};
-		if (_window && SetWindowPos(_window.get(),HWND_TOPMOST,pos.x,pos.y,0,0,SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW))
+		if (!_window) return false;
+		// A press or a shape sample often repeats the last hover. Avoid a
+		// redundant z-order change immediately before a native mouse button.
+		const bool visible = IsWindowVisible(_window.get()) &&
+			(GetWindowLongPtrW(_window.get(), GWL_EXSTYLE) & WS_EX_TOPMOST);
+		RECT current{};
+		if (visible && GetWindowRect(_window.get(), &current) && current.left == pos.x && current.top == pos.y)
 			return true;
+		const UINT flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | (visible ? SWP_NOZORDER : SWP_SHOWWINDOW);
+		if (SetWindowPos(_window.get(), HWND_TOPMOST, pos.x, pos.y, 0, 0, flags)) return true;
 		Hide();
 		return false;
 	}

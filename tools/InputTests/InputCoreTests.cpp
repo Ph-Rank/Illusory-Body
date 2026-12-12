@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "VnInputCore.h"
 #include "VnRelaySession.h"
+#include "VnPressHits.h"
 #include "PlaybackSession.h"
 #include "VnInputQueue.h"
 #include "VnProjection.h"
@@ -19,6 +20,37 @@ void Check(bool ok, const char* message) {
 
 Report Event(UINT message, LONG n) {
 	return {{n, -n}, message, 0, 1, 9, false, ULONGLONG(n), true, 1};
+}
+
+void TestPressHits() {
+	PressHits hits;
+	const RECT picture{-90, -10, 10, 10};
+	const auto pixels = [&](uint64_t now, LONG radius = -1) {
+		return hits.ExtraPixels(picture, {0, 0}, radius, now);
+	};
+	const PressHits::Shape empty{};
+	hits.Remember({0, 0}, 40);
+	Check(pixels(0, 0) == empty, "open pixel is not an extra hit");
+	hits.Remember({0, 0}, 41);
+	Check(pixels(40, 0) == empty && pixels(40) != empty && pixels(41) == empty, "renewed lease");
+	hits.Remember({1, -1}, 45);
+	Check(pixels(0, 1) == empty && pixels(0, 0) != empty, "padding covers adjacent pixels only");
+	const auto pair = pixels(0);
+	hits.Remember({0, 0}, 46);
+	hits.Remember({10, 0}, 47);
+	hits.Remember({1, 10}, 48);
+	Check(pixels(0) == pair, "order and hits outside the picture do not change the region");
+	hits.Clear();
+	Check(pixels(0) == empty, "layout invalidation drops retained pixels");
+	for (LONG x = 0; x != 8; ++x) hits.Remember({x, 0}, 50 + x);
+	hits.Remember({0, 0}, 60);
+	hits.Remember({8, 0}, 70);
+	const auto bounded = pixels(0);
+	Check(bounded.end() - bounded.begin() == 8 && bounded.begin()->x == 2, "replace oldest without exposing a gap");
+	Check(pixels(57) != empty && pixels(70) == empty, "expiry without new input");
+	hits.Remember({-90, -10}, 74);
+	const auto edge = hits.ExtraPixels(picture, {LONG_MAX, LONG_MIN}, 1, 70);
+	Check(edge != empty && edge.begin()->x == -90, "left and top are inclusive at negative origins");
 }
 
 void TestPlayback() {
@@ -166,6 +198,7 @@ void TestConcurrentChannel() {
 void TestInputCore() {
 	TestAbi();
 	TestPlayback();
+	TestPressHits();
 	RelaySession pointer;
 	Check(!pointer.IsLocal() && !pointer.Hovering() && !pointer.Pressed(), "idle input adapter");
 	Check(!pointer.BeginPress(false) && pointer.Select(true, true), "source required");
