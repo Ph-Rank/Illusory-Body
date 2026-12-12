@@ -52,25 +52,21 @@ uint Area(int4 rect) {
 // The first layer writes a 16x16 tile. The final 16x16 output tile covers
 // 8x8 source pixels. Bounds are half-open and always clipped at the image edge.
 int4 AnimeFootprint(uint passIndex, int4 dirty, int2 source) {
-    if (AnimePasses == 4u) {
+    // VL and UL retain each feature layer across frames. Only changed
+    // samples and their accumulated filter radius need to be rebuilt.
+    int4 pixels = Expand(dirty, int(passIndex + 1u), source);
+    if (AnimePasses == 4u && passIndex < 3u) {
         // L overwrites layer 1 with layer 3. Restore every scratch pixel
         // overwritten by layer 1, using the persistent layer 2 texture.
         const int4 middle = Aligned(Expand(dirty, 2, source), 8, source);
         const int4 scratch = Aligned(Expand(middle, 1, source), 16, source);
-        if (passIndex == 0u) return InGroups(scratch, 16);
-        if (passIndex == 1u) return InGroups(middle, 8);
-        if (passIndex == 2u) return InGroups(scratch, 8);
-        return InGroups(Expand(dirty, 4, source), 8);
+        pixels = passIndex == 1u ? middle : scratch;
     }
-    // VL and UL retain each feature layer between frames. Only changed
-    // samples and their accumulated filter radius need to be rebuilt.
-    const int4 rect = Expand(dirty, int(passIndex + 1u), source);
-    return InGroups(rect, passIndex == 0u ? 16 : 8);
+    return InGroups(pixels, passIndex == 0u ? 16 : 8);
 }
 
-int4 PassFootprint(uint passIndex, int4 dirty) {
+int4 CuNNyFootprint(uint passIndex, int4 dirty) {
     const int2 source = int2(SourceSize);
-    if (AnimePasses != 0u) return AnimeFootprint(passIndex, dirty, source);
     const int2 output = int2(FitSize);
     const int2 doubled = 2 * source;
     const int4 native = Aligned(Expand(dirty, 6, source) * 2, 16, doubled);
@@ -98,6 +94,10 @@ int4 PassFootprint(uint passIndex, int4 dirty) {
 #else
     return 0;
 #endif
+}
+
+int4 PassFootprint(uint passIndex, int4 dirty) {
+    return AnimePasses != 0u ? AnimeFootprint(passIndex, dirty, int2(SourceSize)) : CuNNyFootprint(passIndex, dirty);
 }
 
 void DirectPlan(uint passIndex, int4 rect, uint depth) {
