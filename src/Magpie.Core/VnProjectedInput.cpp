@@ -2556,9 +2556,9 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		// before the helper has invalidated it. Wait for that slot, not for
 		// another mouse movement, before taking ownership of the next edge.
 		if (!relayedInput.empty() && relay->CheckDelivery() == Result::Pending) {
-			const auto& next = relayedInput.front();
-			const auto ageLimit = next.localMouse ? VnPointerRelay::LocalMaxPressAge : VnPointerRelay::MaxPressAge;
-			if (GetTickCount64() > next.enqueuedAt + ageLimit) Cancel();
+			const auto& queuedReport = relayedInput.front();
+			const auto ageLimit = queuedReport.localMouse ? VnPointerRelay::LocalMaxPressAge : VnPointerRelay::MaxPressAge;
+			if (GetTickCount64() > queuedReport.enqueuedAt + ageLimit) Cancel();
 			else Schedule(4);
 			return true;
 		}
