@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "VnInputCore.h"
 #include "VnRelaySession.h"
+#include "PlaybackSession.h"
 #include "VnInputQueue.h"
 #include "VnProjection.h"
 #include <cstdio>
@@ -18,6 +19,32 @@ void Check(bool ok, const char* message) {
 
 Report Event(UINT message, LONG n) {
 	return {{n, -n}, message, 0, 1, 9, false, ULONGLONG(n), true, 1};
+}
+
+void TestPlayback() {
+	using Action = Vn::PlaybackSession::Action;
+	Vn::PlaybackSession run;
+	Check(!run.Active() && !run.Presented(0), "idle run cannot present");
+	Check(run.Begin(true), "start automatic high-performance attempt");
+	const auto first = run.Ticket();
+	Check(run.Failed(first, true, true) == Action::RetryOnDisplay, "prefer display to capture retry");
+	const auto display = run.Ticket();
+	Check(!run.Presented(first) && run.Starting() && run.Matches(display), "stale first frame cannot activate retry");
+	Check(run.Failed(display, true, true) == Action::RetryWithGdi, "capture retry is last");
+	Check(run.Failed(display, false, true) == Action::Ignore && run.Starting(), "late error cannot fail fallback");
+	Check(run.Failed(run.Ticket(), true, true) == Action::Fail && !run.Active(), "never loop over fallbacks");
+	Check(run.Begin(false), "new start after failure");
+	const auto next = run.Ticket();
+	Check(next > display && run.Presented(next) && run.Playing(), "presentation belongs to current attempt");
+	Check(!run.Presented(next) && run.Playing(), "one activation per run");
+	Check(run.Failed(next, true, true) == Action::Fail, "runtime error cannot restart a playing session");
+	Check(run.Begin(true), "new source");
+	const auto cancel = run.Ticket();
+	run.Stop();
+	Check(run.Begin(false) && !run.Presented(cancel) && run.Starting(), "late ready after stop and restart");
+	Check(run.Failed(cancel, true, true) == Action::Ignore, "old error cannot retry newer run");
+	run.Stop();
+	Check(!run.Active() && !run.Matches(run.Ticket()), "retired generation cannot accept messages");
 }
 
 void TestAbi() {
@@ -138,6 +165,7 @@ void TestConcurrentChannel() {
 
 void TestInputCore() {
 	TestAbi();
+	TestPlayback();
 	RelaySession pointer;
 	Check(!pointer.IsLocal() && !pointer.Hovering() && !pointer.Pressed(), "idle input adapter");
 	Check(!pointer.BeginPress(false) && pointer.Select(true, true), "source required");
@@ -161,5 +189,5 @@ void TestInputCore() {
 	TestLayout();
 	TestBacklog();
 	TestConcurrentChannel();
-	std::puts("PASS: Rust ABI, projection, channel saturation and 20000 concurrent press/release pairs");
+	std::puts("PASS: Rust ABI, playback, projection, channel saturation and 20000 concurrent press/release pairs");
 }

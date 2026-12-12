@@ -34,6 +34,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="main.cpp" />
+    <ClInclude Include="PlaybackSession.h" />
     <ClInclude Include="Profiles.h" />
     <ClInclude Include="Presets.h" />
     <ClCompile Include="Presets.cpp" />

@@ -100,13 +100,13 @@ pub extern "C" fn ib_relay_step(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn ib_run_init(storage: &mut MaybeUninit<playback::Run>) -> playback::Run {
-    *storage.write(playback::Run::default())
+pub extern "C" fn ib_run_init() -> playback::Run {
+    playback::Run::default()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ib_run_command(
-    state: &mut playback::Run,
+    mut state: playback::Run,
     observed: u64,
     code: u32,
     capabilities: u32,
