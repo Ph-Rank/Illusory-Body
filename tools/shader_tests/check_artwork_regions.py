@@ -27,7 +27,7 @@ SIZES = {
 }
 
 
-def stimuli(folder, size):
+def stimuli(folder, size, grid=False):
     """Damage known pixels near tile boundaries, then alternate distant strokes."""
     width, height = size
     rng = np.random.default_rng(1312)
@@ -76,6 +76,32 @@ def stimuli(folder, size):
         pixels[y - 1:y + 1, x - 1:x + 1, :3] ^= 255
         emit("revisit")
     emit("repeat")
+    if grid:
+        # Keep the original 51-frame sequence stable. Add adversarial
+        # transitions on the actual 16-pixel tile grid, including odd tails.
+        def centers(extent):
+            groups = (extent + 15) // 16
+            cuts = [(groups * i + 3) // 4 for i in range(5)]
+            return [min(extent - 1, 8 + 16 * ((lo + hi - 1) // 2))
+                    for lo, hi in zip(cuts, cuts[1:])]
+
+        cells = [(x, y) for y in centers(height) for x in centers(width)]
+        for x, y in cells:
+            pixels[y, x, 1] ^= 1
+            emit("one-bit")
+        # Exercise compacted cells, horizontal and vertical bands,
+        # quadrants, and the fallback to one enclosing region.
+        masks = (0x8421, 0x1248, 0x0033, 0x3333, 0x009F, 0x9111, 0xF00F, 0x9999, 0x5A5A, 0xFFFF)
+        for mask in masks:
+            for i, (x, y) in enumerate(cells):
+                if mask & (1 << i):
+                    pixels[y, x, :3] ^= 253
+            emit(f"cells-{mask:04x}")
+        pixels[::15, ::17, 3] ^= 255
+        emit("alpha")
+        pixels[height - 1, width - 1, :3] ^= 22
+        emit("tail")
+        emit("repeat")
     return kinds
 
 
@@ -223,6 +249,7 @@ def main():
     parser.add_argument("--output", required=True, type=lambda p: Path(p).resolve())
     parser.add_argument("--check-capture", action="store_true", help="Verify BGRA, alpha and confirmed grid transitions instead of animated cases")
     parser.add_argument("--bgra", action="store_true", help="Compare BGRA regional updates against original RGBA frames")
+    parser.add_argument("--grid", action="store_true", help="Append isolated cells, sparse patterns and alpha changes")
     parser.add_argument("--fused", action="store_true", help="Share a capture comparison with the regional graph")
     parser.add_argument("--rotate", action="store_true", help="Keep the committed BGRA crop and reuse the spare for new frames")
     parser.add_argument("--model", choices=NETWORKS, action="append")
@@ -237,6 +264,8 @@ def main():
         parser.error("--fused requires --rotate")
     if args.rotate and not args.bgra:
         parser.error("--rotate requires --bgra")
+    if args.check_capture and args.grid:
+        parser.error("--grid requires animated comparisons")
     if args.check_capture and args.bgra:
         parser.error("--check-capture already tests both formats")
     if args.check_capture and (args.case or args.laps):
@@ -254,7 +283,7 @@ def main():
         folder = args.output / case
         folder.mkdir()
         inputs = folder / "frames"
-        kinds = stimuli(inputs, size)
+        kinds = stimuli(inputs, size, args.grid)
         for model in dict.fromkeys(args.model or NETWORKS):
             result = compare(args, case, model, args.output, inputs, target, kinds)
             result["rotate_capture"] = args.rotate

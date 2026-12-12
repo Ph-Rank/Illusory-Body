@@ -192,3 +192,20 @@ idle redraw, discarded input and an unused full plan. For timing, use the
 same source and a positive repeat count. The timing run omits these faults
 and reads no PNGs while measuring. This exercises the GPU and capture
 protocol without launching a game or creating live capture sessions.
+
+## Sparse changes and dispatch bounds
+
+Use the same model, device and precision for both sides of the comparison.
+Point `$effects` at the shader source directory and choose a new output path.
+
+~~~powershell
+python tools/shader_tests/check_artwork_regions.py --lab $lab --effects $effects --output $out --adapter nvidia --case fractional --case hd --bgra --rotate --fused --grid
+~~~
+
+The first 51 frames stay unchanged. The 29 additional frames vary individual
+cells, sparse cross-cell patterns, alpha and a corner texel on the last tile.
+The test checks the final RGBA bytes, the initial and repeated dispatch counts
+and the localized work for a one-bit change. It can catch a lost update even
+when the final scene contains very little motion. Run with `--adapter intel`
+or `--adapter warp` to cover other devices. The timing workload, if requested
+with `--laps`, remains the original resident subset for comparability.
