@@ -14,6 +14,7 @@ public:
 		ID3D11Texture2D* workingImage = nullptr, bool allowIndirect = false) noexcept;
 	ID3D11Texture2D* Draw(const VnIndirectState* changes = nullptr) const noexcept;
 	ID3D11Texture2D* Output() const noexcept { return _output.Get(); }
+	void BindOriginal(ID3D11ShaderResourceView* original) noexcept { _source = original; }
 	bool SupportsRegions() const noexcept { return _regionGeometry != nullptr; }
 
 private:

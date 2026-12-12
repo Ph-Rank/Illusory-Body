@@ -19,6 +19,8 @@ public:
 	// The capture itself is the working surface until a grid is proven.
 	ID3D11Texture2D* Output() const noexcept { return _recovery ? _recovery->output.texture.Get() : _source.Get(); }
 	SIZE RecoveredSize() const noexcept { return _recovery ? _recovery->size : SIZE{}; }
+	bool CanRotate(ID3D11Texture2D* original) const noexcept { return !_recovery && Matches(original); }
+	void BindOriginal(ID3D11Texture2D* source) noexcept { _source = source; }
 	bool Poll() noexcept;
 	void Draw() noexcept;
 

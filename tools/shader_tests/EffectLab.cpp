@@ -291,8 +291,8 @@ void CheckCapture(DeviceResources& resources, const fs::path& file, const fs::pa
 }
 
 void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& frames, const fs::path& folder,
-    ID3D11Texture2D* source, const std::vector<EffectDrawer>& graph, const VnAutoDialogue& ink,
-    VnIndirectState* changes, const DXGI_ADAPTER_DESC3& adapter, bool noFp16, unsigned repeats) {
+    ID3D11Texture2D* source, std::vector<EffectDrawer>& graph, VnAutoDialogue& ink,
+    VnIndirectState* changes, const DXGI_ADAPTER_DESC3& adapter, bool noFp16, unsigned repeats, bool rotate) {
     auto* device = resources.GetD3DDevice();
     auto* context = resources.GetD3DDC();
     D3D11_TEXTURE2D_DESC original{};
@@ -328,6 +328,17 @@ void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& fra
             "All sequence frames must have the same extent and format");
         return frame;
     };
+    VnSamplingRestore sampling;
+    auto* probe = rotate && sampling.Initialize(context, source) == S_OK ? &sampling : nullptr;
+    const VnCaptureInputs readers{graph.front(), &ink, probe};
+    const auto acquire = [&](ID3D11Texture2D* pixels) {
+        auto* spare = changes ? changes->SpareCapture() : nullptr;
+        context->CopyResource(spare ? spare : source, pixels);
+        if (spare) {
+            Require(changes->AcceptCapture(spare, readers), "Could not rotate the capture");
+            source = spare;
+        }
+    };
     const auto draw = [&] {
         if (changes) {
             Require(changes->Plan() && changes->DrawArtwork(graph), "Verified effect graph did not dispatch");
@@ -336,7 +347,7 @@ void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& fra
             for (const auto& effect : graph) effect.Draw(unused);
         }
         auto* output = ink.Draw(changes);
-        if (changes) changes->Commit();
+        if (changes) changes->Commit(rotate ? source : nullptr);
         return output;
     };
 
@@ -350,18 +361,33 @@ void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& fra
         for (size_t i = 0; i < frames.size(); ++i) resident.push_back(loadFrame(i));
         for (size_t i = 0; i < std::max<size_t>(frames.size(), 16u); ++i) {
             context->ClearState();
-            context->CopyResource(source, resident[i % frames.size()].get());
+            acquire(resident[i % frames.size()].get());
             draw();
         }
         // Re-establish the same last -> first transition for every lap.
         context->ClearState();
-        context->CopyResource(source, resident.back().get());
+        acquire(resident.back().get());
         draw();
     }
     for (size_t i = 0; i < frames.size() * (repeats ? repeats : 1u); ++i) {
         auto frame = repeats ? resident[i % frames.size()] : loadFrame(i);
         context->ClearState();
-        context->CopyResource(source, frame.get());
+        if (rotate && !repeats && i) {
+            auto* spare = changes->SpareCapture();
+            Require(spare && spare != source && !changes->AcceptCapture(source, readers),
+                    "History accepted the active surface as a spare");
+            if (i % 7 == 1) {
+                draw(); // Idle redraw, no new frame.
+                Require(changes->SpareCapture() == spare, "Redraw consumed the pending capture");
+                context->ClearState();
+            }
+            if (i % 3 == 2) {
+                acquire(loadFrame(0).get()); // An undrawn intermediate capture.
+                Require(!changes->SpareCapture(), "Uncommitted input replaced history");
+            }
+        }
+        acquire(frame.get());
+        Require(!probe || probe->CanRotate(source), "Sampling probe retained an obsolete input");
         context->Begin(clock.get());
         context->End(begin.get());
         auto* output = draw();
@@ -413,6 +439,8 @@ int wmain(int argc, wchar_t** argv) {
         --argc;
     }
     std::wstring_view tail = argc > 1 ? std::wstring_view(argv[argc - 1]) : std::wstring_view{};
+    const bool rotate = tail == L"--sequence-regions-bgra-rotate";
+    if (rotate) tail.remove_suffix(7);
     const bool captureBgra = tail == L"--sequence-regions-bgra" || tail == L"--sequence-full-bgra";
     if (captureBgra) tail.remove_suffix(5);
     const bool partialSequence = tail == L"--sequence-regions";
@@ -435,6 +463,7 @@ int wmain(int argc, wchar_t** argv) {
                      "Use --check-capture to verify an exact 2x bilinear grid and RGBA/BGRA handoff.\n"
                      "For a directory of PNG frames and a new output directory, append --sequence-full or --sequence-regions.\n"
                      "Append -bgra to either sequence option to use the capture format.\n"
+                     "Use --sequence-regions-bgra-rotate to keep the committed WGC crop.\n"
                      "Use zero samples for per-frame comparisons or a positive lap count for resident GPU timings.\n";
         return 2;
     }
@@ -594,7 +623,7 @@ int wmain(int argc, wchar_t** argv) {
                     "Cannot plan verified artwork and ink changes");
             }
             RenderSequence(resources, frames, outputFile, input.get(), graph, dialogue, partialSequence ? &changes : nullptr,
-                           adapter, flags == EffectCompilerFlags::NoFP16, samples);
+                           adapter, flags == EffectCompilerFlags::NoFP16, samples, rotate);
             return 0;
         }
         if (player) {

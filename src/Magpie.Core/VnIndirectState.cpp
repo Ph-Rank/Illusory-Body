@@ -3,6 +3,8 @@
 #include "pch.h"
 #include "VnIndirectState.h"
 #include "VnAnimeModel.h"
+#include "VnAutoDialogue.h"
+#include "VnSamplingRestore.h"
 #include "EffectDrawer.h"
 #include "EffectsProfiler.h"
 #include "Logger.h"
@@ -209,7 +211,7 @@ bool VnIndirectState::Plan(bool forceFull) noexcept {
 	if (!_context) {
 		return false;
 	}
-	forceFull |= !_referenceValid;
+	forceFull |= _history == History::Empty;
 
 	// Drawer binds its own origin SRV after the planner unbinds write access.
 	ID3D11ShaderResourceView* nullInput = nullptr;
@@ -226,7 +228,9 @@ bool VnIndirectState::Plan(bool forceFull) noexcept {
 		UINT32_MAX, UINT32_MAX, 0, 0, UINT32_MAX, UINT32_MAX, 0, 0, 0};
 	_context->UpdateSubresource(_bounds.resource.Get(), 0, nullptr, clear, 0, 0);
 	if (!forceFull) {
-		ID3D11ShaderResourceView* textures[]{_referenceView.Get(), _sourceView.Get()};
+		// A redraw without another capture still targets the committed image.
+		auto* previous = _history == History::Current ? _sourceView.Get() : _referenceView.Get();
+		ID3D11ShaderResourceView* textures[]{previous, _sourceView.Get()};
 		_context->CSSetShaderResources(0, 2, textures);
 		_context->CSSetUnorderedAccessViews(0, 1, _bounds.write.GetAddressOf(), nullptr);
 		_context->CSSetUnorderedAccessViews(3, 1, _compareArguments.write.GetAddressOf(), nullptr);
@@ -262,11 +266,33 @@ bool VnIndirectState::DrawArtwork(std::span<const EffectDrawer> drawers) const n
 	return true;
 }
 
-void VnIndirectState::Commit() noexcept {
-	if (_context) {
-		_context->CopyResource(_reference.Get(), _source.Get());
-		_referenceValid = true;
+void VnIndirectState::Commit(ID3D11Texture2D* retainCapture) noexcept {
+	if (!_context) return;
+	if (retainCapture && retainCapture == _source.Get()) {
+		_history = History::Current;
+		return;
 	}
+	_context->CopyResource(_reference.Get(), _source.Get());
+	_history = History::Reference;
+}
+
+ID3D11Texture2D* VnIndirectState::SpareCapture() const noexcept {
+	return _history == History::Current ? _reference.Get() : nullptr;
+}
+
+bool VnIndirectState::AcceptCapture(ID3D11Texture2D* written, VnCaptureInputs inputs) noexcept {
+	if (!written || written != SpareCapture() || inputs.network.GetTexture(0) != _source.Get()) return false;
+	if (inputs.sampling && !inputs.sampling->CanRotate(_source.Get())) return false;
+	if (!inputs.network.RebindSource(written)) return false;
+	if (inputs.sampling) inputs.sampling->BindOriginal(written);
+	if (inputs.dialogue) inputs.dialogue->BindOriginal(_referenceView.Get());
+
+	// More captures can arrive while presentation is back-pressured.
+	// Overwrite the new input until a draw actually commits it.
+	_reference.Swap(_source);
+	_referenceView.Swap(_sourceView);
+	_history = History::Reference;
+	return true;
 }
 
 }

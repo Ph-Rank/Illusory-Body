@@ -10,6 +10,15 @@
 namespace Magpie {
 
 class EffectDrawer;
+class VnAutoDialogue;
+class VnSamplingRestore;
+
+// Readers of the raw WGC crop, before any independent working surface.
+struct VnCaptureInputs {
+	EffectDrawer& network;
+	VnAutoDialogue* dialogue = nullptr;
+	VnSamplingRestore* sampling = nullptr;
+};
 
 // GPU-owned dispatch for verified CuNNy and Anime4K networks.
 // Source texture, planner and effect draws must share one immediate context.
@@ -35,8 +44,13 @@ public:
 	// draw. A newly enabled or invalidated session always plans a full draw.
 	bool Plan(bool forceFull = false) noexcept;
 	bool DrawArtwork(std::span<const EffectDrawer> drawers) const noexcept;
-	void Commit() noexcept;
-	void Invalidate() noexcept { _referenceValid = false; }
+	// Fixed sources copy on commit. With a replaceable capture, keep the
+	// just-rendered pixels and offer the other texture to the next writer.
+	// A failed or empty acquisition must not advance history.
+	void Commit(ID3D11Texture2D* retainCapture = nullptr) noexcept;
+	ID3D11Texture2D* SpareCapture() const noexcept;
+	bool AcceptCapture(ID3D11Texture2D* written, VnCaptureInputs inputs) noexcept;
+	void Invalidate() noexcept { _history = History::Empty; }
 
 	ID3D11Buffer* Arguments() const noexcept { return _arguments.resource.Get(); }
 	ID3D11Buffer* CompareArguments() const noexcept { return _compareArguments.resource.Get(); }
@@ -78,7 +92,8 @@ private:
 	UINT _animePasses = 0;
 	UINT _fitPasses = 0;
 	bool _plansDialogue = false;
-	bool _referenceValid = false;
+	enum class History { Empty, Reference, Current };
+	History _history = History::Empty;
 };
 
 }
