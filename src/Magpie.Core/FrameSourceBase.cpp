@@ -38,7 +38,9 @@ FrameSourceBase::~FrameSourceBase() noexcept {
 	}
 }
 
-bool FrameSourceBase::Initialize(DeviceResources& deviceResources, BackendDescriptorStore& descriptorStore) noexcept {
+bool FrameSourceBase::Initialize(DeviceResources& deviceResources, BackendDescriptorStore& descriptorStore,
+	FrameDetection detection) noexcept {
+	_detection = detection;
 	_deviceResources = &deviceResources;
 	_descriptorStore = &descriptorStore;
 
@@ -79,10 +81,7 @@ FrameSourceState FrameSourceBase::UpdateInto(ID3D11Texture2D* spare) noexcept {
 FrameSourceState FrameSourceBase::Update() noexcept {
 	const FrameSourceState state = _Update();
 
-	const ScalingOptions& options = ScalingWindow::Get().Options();
-	const auto duplicateFrameDetectionMode = options.duplicateFrameDetectionMode;
-	if (state != FrameSourceState::NewFrame || options.Is3DGameMode() ||
-		duplicateFrameDetectionMode == DuplicateFrameDetectionMode::Never) {
+	if (state != FrameSourceState::NewFrame || _detection.mode == DuplicateFrameDetectionMode::Never) {
 		return state;
 	}
 
@@ -100,7 +99,7 @@ FrameSourceState FrameSourceBase::Update() noexcept {
 		return FrameSourceState::NewFrame;
 	}
 
-	if (duplicateFrameDetectionMode == DuplicateFrameDetectionMode::Always) {
+	if (_detection.mode == DuplicateFrameDetectionMode::Always) {
 		// 总是检查重复帧
 		if (_IsDuplicateFrame()) {
 			return FrameSourceState::Waiting;
@@ -116,7 +115,7 @@ FrameSourceState FrameSourceBase::Update() noexcept {
 	//
 	///////////////////////////////////////////////
 
-	const bool isStatisticsEnabled = options.IsStatisticsForDynamicDetectionEnabled();
+	const bool isStatisticsEnabled = _detection.statistics;
 
 	if (_isCheckingForDuplicateFrame) {
 		if (--_framesLeft == 0) {
@@ -294,7 +293,7 @@ bool FrameSourceBase::_InitCheckingForDuplicateFrame() {
 	}
 	// The small probe avoids most texture reads when it detects a change.
 	// Keep the original exhaustive pass available on every capture backend.
-	if (ScalingWindow::Get().Options().isolatedCapture && uint64_t(td.Width) * td.Height >= 1280u * 720u) {
+	if (_detection.isolated && uint64_t(td.Width) * td.Height >= 1280u * 720u) {
 		hr = d3dDevice->CreateComputeShader(DuplicateFrameProbeCS, sizeof(DuplicateFrameProbeCS),
 			nullptr, _dupFrameProbeCS.put());
 		if (FAILED(hr)) Logger::Get().ComInfo("Frame change probe unavailable", hr);

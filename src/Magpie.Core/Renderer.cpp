@@ -698,7 +698,8 @@ const RECT& Renderer::SrcRect() const noexcept {
 }
 
 bool Renderer::_InitFrameSource() noexcept {
-	switch (ScalingWindow::Get().Options().captureMethod) {
+	const auto& options = ScalingWindow::Get().Options();
+	switch (options.captureMethod) {
 	case CaptureMethod::GraphicsCapture:
 		_frameSource = std::make_unique<GraphicsCaptureFrameSource>();
 		break;
@@ -718,7 +719,11 @@ bool Renderer::_InitFrameSource() noexcept {
 
 	Logger::Get().Info(StrHelper::Concat("当前捕获模式: ", _frameSource->Name()));
 
-	if (!_frameSource->Initialize(_backendResources, _backendDescriptorStore)) {
+	const FrameDetection detection{
+		options.Is3DGameMode() ? DuplicateFrameDetectionMode::Never : options.duplicateFrameDetectionMode,
+		options.IsStatisticsForDynamicDetectionEnabled(), options.isolatedCapture
+	};
+	if (!_frameSource->Initialize(_backendResources, _backendDescriptorStore, detection)) {
 		Logger::Get().Error("初始化 FrameSource 失败");
 		_backendInitError = ScalingError::CaptureFailed;
 		return false;

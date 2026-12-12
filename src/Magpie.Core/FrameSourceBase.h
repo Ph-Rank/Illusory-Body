@@ -6,6 +6,15 @@ namespace Magpie {
 
 class DeviceResources;
 class BackendDescriptorStore;
+enum class DuplicateFrameDetectionMode;
+
+// Immutable decisions made when constructing the capture pipeline. The
+// detector does not need a live ScalingWindow (also true in EffectLab).
+struct FrameDetection {
+	DuplicateFrameDetectionMode mode{};
+	bool statistics = false;
+	bool isolated = false;
+};
 
 enum class FrameSourceWaitType {
 	NoWait,
@@ -35,7 +44,7 @@ public:
 	FrameSourceBase(const FrameSourceBase&) = delete;
 	FrameSourceBase(FrameSourceBase&&) = delete;
 
-	bool Initialize(DeviceResources& deviceResources, BackendDescriptorStore& descriptorStore) noexcept;
+	bool Initialize(DeviceResources& deviceResources, BackendDescriptorStore& descriptorStore, FrameDetection detection) noexcept;
 
 	virtual bool Start() noexcept { return true; }
 
@@ -96,6 +105,7 @@ protected:
 	std::pair<uint32_t, uint32_t> _dispatchCount;
 
 private:
+	FrameDetection _detection{};
 	bool _InitCheckingForDuplicateFrame();
 
 	bool _IsDuplicateFrame();

@@ -9,6 +9,8 @@
 #include "Logger.h"
 #include "LabAdapter.h"
 #include "Presets.h"
+#include "ScalingOptions.h"
+#include <chrono>
 #include "StrHelper.h"
 #include "TextureHelper.h"
 #include "VnAutoDialogue.h"
@@ -268,7 +270,8 @@ void CheckCropHistory(DeviceResources& resources, ID3D11Texture2D* capture) {
     winrt::check_hresult(device->CreateTexture2D(&desc, nullptr, spare.put()));
     context->CopyResource(spare.get(), capture);
     CropSource source(capture);
-    Require(source.Initialize(resources, descriptors) && source.Update() == State::NewFrame && source.Reads(capture),
+    Require(source.Initialize(resources, descriptors, {DuplicateFrameDetectionMode::Dynamic, false, true}) &&
+        source.Update() == State::NewFrame && source.Reads(capture),
         "Could not seed capture history");
     source.enabled = false;
     Require(source.UpdateInto(spare.get()) == State::Error && source.Reads(capture), "Fixed source accepted a spare");
@@ -348,9 +351,13 @@ void CheckCapture(DeviceResources& resources, const fs::path& file, const fs::pa
     std::cout << "{\"direct\":true,\"recovered\":true,\"alpha\":true,\"restored\":true,\"rotation\":true}\n";
 }
 
+// Source timings include a resident GPU copy and the real duplicate gate.
+// They deliberately exclude WGC, composition and presentation.
+enum class SourceTiming { Off, Detect, Submit };
+
 void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& frames, const fs::path& folder,
     ID3D11Texture2D* source, std::vector<EffectDrawer>& graph, VnAutoDialogue& ink,
-    VnIndirectState* changes, const DXGI_ADAPTER_DESC3& adapter, bool noFp16, unsigned repeats, bool rotate) {
+    VnIndirectState* changes, const DXGI_ADAPTER_DESC3& adapter, bool noFp16, unsigned repeats, bool rotate, SourceTiming measure) {
     auto* device = resources.GetD3DDevice();
     auto* context = resources.GetD3DDC();
     D3D11_TEXTURE2D_DESC original{};
@@ -389,13 +396,31 @@ void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& fra
     VnSamplingRestore sampling;
     auto* probe = rotate && sampling.Initialize(context, source) == S_OK ? &sampling : nullptr;
     const VnCaptureInputs readers{graph.front(), &ink, probe};
+    const bool timedSource = measure != SourceTiming::Off;
+    BackendDescriptorStore store;
+    std::optional<CropSource> capture;
+    if (timedSource) {
+        Require(repeats && changes && original.Format == DXGI_FORMAT_B8G8R8A8_UNORM,
+                "Source timings require a positive repeat count and a region graph with BGRA input");
+        store.Initialize(device);
+        capture.emplace(source);
+        const auto mode = measure == SourceTiming::Detect ? DuplicateFrameDetectionMode::Dynamic :
+            DuplicateFrameDetectionMode::Never;
+        Require(capture->Initialize(resources, store, {mode, false, true}), "Cannot initialize the capture timer");
+    }
     const auto acquire = [&](ID3D11Texture2D* pixels) {
         auto* spare = changes ? changes->SpareCapture() : nullptr;
         context->CopyResource(spare ? spare : source, pixels);
+        if (capture) {
+            const auto result = spare ? capture->UpdateInto(spare) : capture->Update();
+            if (result == FrameSourceState::Waiting) return false;
+            Require(result == FrameSourceState::NewFrame, "Capture benchmark failed to acquire the surface");
+        }
         if (spare) {
             Require(changes->AcceptCapture(spare, readers), "Could not rotate the capture");
             source = spare;
         }
+        return true;
     };
     const auto draw = [&] {
         if (changes) {
@@ -419,13 +444,11 @@ void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& fra
         for (size_t i = 0; i < frames.size(); ++i) resident.push_back(loadFrame(i));
         for (size_t i = 0; i < std::max<size_t>(frames.size(), 16u); ++i) {
             context->ClearState();
-            acquire(resident[i % frames.size()].get());
-            draw();
+            if (acquire(resident[i % frames.size()].get())) draw();
         }
         // Re-establish the same last -> first transition for every lap.
         context->ClearState();
-        acquire(resident.back().get());
-        draw();
+        if (acquire(resident.back().get())) draw();
     }
     for (size_t i = 0; i < frames.size() * (repeats ? repeats : 1u); ++i) {
         auto frame = repeats ? resident[i % frames.size()] : loadFrame(i);
@@ -444,11 +467,16 @@ void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& fra
                 Require(!changes->SpareCapture(), "Uncommitted input replaced history");
             }
         }
-        acquire(frame.get());
-        Require(!probe || probe->CanRotate(source), "Sampling probe retained an obsolete input");
+        using Timer = std::chrono::steady_clock;
+        if (!timedSource) acquire(frame.get());
+        const auto issued = Timer::now();
         context->Begin(clock.get());
         context->End(begin.get());
-        auto* output = draw();
+        const bool changed = !timedSource || acquire(frame.get());
+        const auto acquired = Timer::now();
+        Require(!probe || probe->CanRotate(source), "Sampling probe retained an obsolete input");
+        auto* output = changed ? draw() : ink.Output();
+        const auto submitted = Timer::now();
         context->End(end.get());
         context->End(clock.get());
         if (arguments) context->CopyResource(arguments.get(), changes->Arguments());
@@ -456,9 +484,15 @@ void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& fra
         context->Flush();
         const auto stamp = ReadQuery<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>(context, clock.get());
         const uint64_t start = ReadQuery<uint64_t>(context, begin.get()), finish = ReadQuery<uint64_t>(context, end.get());
+        const auto completed = Timer::now();
         const auto elapsed = stamp.Frequency && !stamp.Disjoint && finish >= start ?
             fmt::format("{:.6f}", double(finish - start) * 1000.0 / double(stamp.Frequency)) : "null";
         std::cout << (i ? "," : "") << fmt::format(R"({{"i":{},"gpu_ms":{})", i, elapsed);
+        if (timedSource) {
+            auto micros = [&](auto t) { return std::chrono::duration<double, std::micro>(t - issued).count(); };
+            std::cout << fmt::format(R"(,"draw":{},"acquire_us":{:.3f},"issued_us":{:.3f},"complete_us":{:.3f})",
+                                     changed, micros(acquired), micros(submitted), micros(completed));
+        }
         if (arguments) {
             D3D11_MAPPED_SUBRESOURCE mapped{};
             winrt::check_hresult(context->Map(arguments.get(), 0, D3D11_MAP_READ, 0, &mapped));
@@ -497,6 +531,11 @@ int wmain(int argc, wchar_t** argv) {
         --argc;
     }
     std::wstring_view tail = argc > 1 ? std::wstring_view(argv[argc - 1]) : std::wstring_view{};
+    auto measure = SourceTiming::Off;
+    if (tail.starts_with(L"--sequence-regions-bgra") && (tail.ends_with(L"-detect") || tail.ends_with(L"-submit"))) {
+        measure = tail.ends_with(L"-detect") ? SourceTiming::Detect : SourceTiming::Submit;
+        tail.remove_suffix(7);
+    }
     const bool rotate = tail == L"--sequence-regions-bgra-rotate";
     if (rotate) tail.remove_suffix(7);
     const bool captureBgra = tail == L"--sequence-regions-bgra" || tail == L"--sequence-full-bgra";
@@ -522,6 +561,7 @@ int wmain(int argc, wchar_t** argv) {
                      "For a directory of PNG frames and a new output directory, append --sequence-full or --sequence-regions.\n"
                      "Append -bgra to either sequence option to use the capture format.\n"
                      "Use --sequence-regions-bgra-rotate to keep the committed WGC crop.\n"
+                     "For resident BGRA region timings append -detect or -submit to include capture with or without duplicate detection.\n"
                      "Use zero samples for per-frame comparisons or a positive lap count for resident GPU timings.\n";
         return 2;
     }
@@ -681,7 +721,7 @@ int wmain(int argc, wchar_t** argv) {
                     "Cannot plan verified artwork and ink changes");
             }
             RenderSequence(resources, frames, outputFile, input.get(), graph, dialogue, partialSequence ? &changes : nullptr,
-                           adapter, flags == EffectCompilerFlags::NoFP16, samples, rotate);
+                           adapter, flags == EffectCompilerFlags::NoFP16, samples, rotate, measure);
             return 0;
         }
         if (player) {
