@@ -323,6 +323,38 @@ void TestBacklogTapBoundary() {
 	}
 }
 
+void TestReentrantReports() {
+	ReportInbox inbox, other;
+	const auto move = Event(WM_MOUSEMOVE, 11);
+	const auto down = Event(WM_LBUTTONDOWN, 11);
+	auto up = down;
+	up.message = WM_LBUTTONUP;
+	up.enqueuedAt += 22;
+	up.ordinal = down.ordinal + 1;
+	Check(!inbox.Peek() && inbox.Push(move, false) && other.Push(move, false), "capture pending report");
+	const auto first = inbox.Peek();
+	Check(first && !other.Consume(*first), "a ticket belongs to its session");
+	inbox.clear();
+	Check(!inbox.Consume(*first) && inbox.empty(), "cancel during a sent window message");
+	Check(inbox.Push(move, false) && !inbox.Consume(*first), "a requeued identical report is new work");
+	const auto stale = inbox.Peek();
+	Check(stale && inbox.Push(move, false) && !inbox.Consume(*stale), "coalescing invalidates the old motion");
+	const auto entered = inbox.Peek();
+	Check(entered && inbox.Push(move, true) && inbox.Consume(*entered) && !inbox.Consume(*entered),
+		"keep a pending entry while a second move arrives");
+	const auto crowded = inbox.Peek();
+	for (unsigned i = 1; i < ReportChannel::Capacity; ++i)
+		Check(inbox.Push(down, false), "fill behind a pending hover");
+	Check(crowded && inbox.Push(up, false) && !inbox.Consume(*crowded) &&
+		inbox.front().message == WM_LBUTTONDOWN, "eviction must not steal the following edge");
+	inbox.clear();
+	Check(inbox.Push(down, false), "queue a delayed press");
+	const auto tap = inbox.Peek();
+	Check(tap && !inbox.Consume(*tap, up.ordinal) && inbox.Push(up, false) &&
+		!inbox.Consume(*tap, up.ordinal + 1) && inbox.Consume(*tap, up.ordinal) && inbox.empty(),
+		"only a complete matching pair can be withdrawn together");
+}
+
 void TestTapDeadlines() {
 	using Relay = Magpie::VnPointerRelay;
 	auto down = Event(WM_LBUTTONDOWN, 1234);
@@ -801,6 +833,7 @@ void TestInputCore() {
 	TestBacklog();
 	TestBacklogTapBoundary();
 	TestTapDeadlines();
+	TestReentrantReports();
 	TestRelayIntent();
 	TestDeliveryShape();
 	TestSubmissionRace();

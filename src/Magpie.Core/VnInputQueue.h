@@ -98,6 +98,28 @@ public:
 	bool empty() const noexcept { return _size == 0; }
 	const Report& front() const noexcept { return _data[_head]; }
 
+	// Windows may process a sent message while the player is choosing a
+	// cursor or verifying a hit. A resumed operation must not consume a
+	// replacement, even when the next report has identical coordinates.
+	struct Pending {
+		Report report;
+		const ReportInbox* owner;
+		uint64_t revision;
+	};
+	std::optional<Pending> Peek() const noexcept {
+		if (empty()) return {};
+		return Pending{front(), this, _revision};
+	}
+	bool Current(const Pending& pending) const noexcept {
+		return !empty() && pending.owner == this && _revision == pending.revision;
+	}
+	[[nodiscard]] bool Consume(const Pending& pending, std::optional<uint32_t> release = {}) noexcept {
+		if (!Current(pending) || (release && FrontTiming(true).pairedRelease != release)) return false;
+		pop_front();
+		if (release) pop_front();
+		return true;
+	}
+
 	struct Timing {
 		ULONGLONG deadline;
 		std::optional<uint32_t> pairedRelease;
@@ -150,14 +172,17 @@ public:
 		return true;
 	}
 
-	void clear() noexcept { _head = _size = 0; }
+	void clear() noexcept { _head = _size = 0; ++_revision; }
 	void pop_front() noexcept {
+		if (empty()) return;
+		++_revision;
 		_head = (_head + 1) % _data.size();
 		--_size;
 	}
 
 	bool Push(const Report& event, bool entering) noexcept {
 		if (_size && !(_size == 1 && entering) && SameMotionRun(At(_size - 1), event)) {
+			if (_size == 1) ++_revision;
 			At(_size - 1) = event;
 			return true;
 		}
@@ -166,6 +191,7 @@ public:
 			size_t i = entering ? 1 : 0;
 			while (i < _size && At(i).message != WM_MOUSEMOVE) ++i;
 			if (i == _size) return false;
+			if (!i) ++_revision;
 			for (; i + 1 < _size; ++i) At(i) = At(i + 1);
 			--_size;
 		}
@@ -177,5 +203,6 @@ private:
 	Report& At(size_t i) noexcept { return _data[(_head + i) % _data.size()]; }
 	std::array<Report, ReportChannel::Capacity> _data{};
 	size_t _head = 0, _size = 0;
+	uint64_t _revision = 0;
 };
 } // namespace Magpie::InputCore

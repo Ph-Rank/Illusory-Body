@@ -2498,15 +2498,17 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			relayFinishDue = 0;
 			return false;
 		}
-		if (relayedInput.front().message == WM_MOUSELEAVE) {
-			relayedInput.pop_front();
+		const auto next = relayedInput.Peek();
+		if (!next) return true;
+		if (next->report.message == WM_MOUSELEAVE) {
+			ConsumeRelay(*next);
 			if (relayedInput.empty() && pending.empty() && !tracking && !nativeButton && !pointerSession.Pressed() && pointerSession.Hovering())
 				relayFinishDue = GetTickCount64() + 1;
 			if (!relayedInput.empty() || relayFinishDue) Schedule(1);
 			return true;
 		}
 		if (!pending.empty() || tracking || restoring || (nativeButton && !pointerSession.Pressed())) return false;
-		ProcessRelayReport(canDrainTap);
+		ProcessRelayReport(*next, canDrainTap);
 		return true;
 	}
 
@@ -2691,9 +2693,10 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 
 	// One report keeps its projection and device ownership across the
 	// placement and hit checks. No Windows call stores a reference to it.
+	using PendingReport = InputCore::ReportInbox::Pending;
 	using RelayAction = InputCore::RelayIntent::Kind;
 	struct RelayPoint {
-		const VnPointerRelay::Report& report;
+		const PendingReport& pending;
 		const VnProjection& projection;
 		POINT at;
 		POINT current;
@@ -2707,14 +2710,23 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		bool moveWithPacket;
 	};
 
-	void ProcessRelayReport(bool canDrainTap) {
+	[[noreturn]] void AbandonRelayReport() {
+		if (!relayedInput.empty()) Schedule(1);
+		throw InteractionCanceled{};
+	}
+
+	void ConsumeRelay(const PendingReport& next, std::optional<uint32_t> release = {}) {
+		if (!relayedInput.Consume(next, release)) AbandonRelayReport();
+	}
+
+	void ProcessRelayReport(const PendingReport& next, bool canDrainTap) {
 		gameCursorHover.reset();
 		const auto& player = ScalingWindow::Get();
 		const auto projection = player.InputProjection();
 		const auto& view = projection.picture;
 		// Keep movement ahead of a same-pixel button. The coordinates
 		// describe intent, not a native position acknowledged by Windows.
-		const auto report = relayedInput.front();
+		const auto& report = next.report;
 		// Do not reinterpret queued coordinates using a later window layout.
 		if (!relay->MatchesProjection(report, projection)) {
 			Cancel();
@@ -2722,7 +2734,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		}
 		const auto coordinate = projection.ToGame(report.position, pointerSession.Pressed());
 		if (!coordinate || (!pointerSession.Pressed() && player.PlayerToolbarCanRevealAt(report.position, view))) {
-			relayedInput.pop_front();
+			ConsumeRelay(next);
 			if (!relayedInput.empty()) Schedule(1);
 			return;
 		}
@@ -2732,18 +2744,18 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		const bool previousLocal = pointerSession.IsLocal();
 		const bool wasNative = pointerSession.IsNative();
 		if (!SelectRelayOwner(report, wasNative, previousLocal)) return;
+		if (!relayedInput.Current(next)) AbandonRelayReport();
 		const DWORD held = nativeButton && pointerSession.Pressed() ?
 			DWORD(MAKELONG(ButtonMessage(nativeButton->down), nativeButton->data)) : 0;
 		const auto intent = InputCore::RelayIntent::Classify(report, held);
 		if (intent.kind == RelayAction::Invalid) { Cancel(); return; }
-		const RelayPoint point{report, projection, at, current, wasNative, intent};
+		const RelayPoint point{next, projection, at, current, wasNative, intent};
 		// A complete local tap can outlive a short consumer stall. An
 		// unpaired edge, drag, touch or ownership transition cannot.
 		const auto timing = relayedInput.FrontTiming(intent.StartsPress() && canDrainTap && previousLocal && pointerSession.IsNative());
 		if (intent.kind == RelayAction::Press && timing.Expired(GetTickCount64())) {
 			// A stale press can outlive the user's release. Do not turn it into a drag.
-			relayedInput.pop_front();
-			if (timing.pairedRelease) relayedInput.pop_front();
+			ConsumeRelay(next, timing.pairedRelease);
 			relayPressReady = 0;
 			if (!relayedInput.empty() || relayFinishDue) Schedule(1);
 			return;
@@ -2791,13 +2803,13 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			Cancel();
 			return;
 		}
-		relayedInput.pop_front();
+		ConsumeRelay(point.pending);
 		relayPressReady = 0;
-		if (!pointerSession.BeginPress(!point.report.localMouse) || !pointerSession.ConfirmPress()) {
+		if (!pointerSession.BeginPress(!point.pending.report.localMouse) || !pointerSession.ConfirmPress()) {
 			Cancel();
 			return;
 		}
-		if (point.report.localMouse) localPressHits.Remember(point.at, GetTickCount64() + PressHitLifetime);
+		if (point.pending.report.localMouse) localPressHits.Remember(point.at, GetTickCount64() + PressHitLifetime);
 		nativeButton = NativeButton(*point.intent.button);
 		relayFinishDue = GetTickCount64() + 8;
 		PublishRelay();
@@ -2805,7 +2817,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	}
 
 	void PlaceNativeCursor(const RelayPoint& point) {
-		const auto& report = point.report;
+		const auto& report = point.pending.report;
 		const POINT at = point.at;
 		// Position directly over a verified game pixel when the local
 		// cursor is already masked. Closing the old hit and then opening
@@ -2817,7 +2829,9 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			Cancel(true);
 			return;
 		}
+		if (!relayedInput.Current(point.pending)) AbandonRelayReport();
 		PublishRelay();
+		if (!relayedInput.Current(point.pending)) AbandonRelayReport();
 		const VnPointerRelay::PointerReturn request{.target=at, .observed=point.current, .layout=report.layout,
 			.deadline=GetTickCount64() + RelayDeliveryTimeout, .localPositionTarget=target,
 			.physicalSequence=report.physicalSequence};
@@ -2826,7 +2840,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	}
 
 	bool PlaceTouchCursor(const RelayPoint& point) {
-		const auto& report = point.report;
+		const auto& report = point.pending.report;
 		const POINT at = point.at, current = point.current;
 		std::optional<TouchPosition::OutsideEntry> entering;
 		if (report.message == WM_MOUSEMOVE && !nativeButton && !SamePoint(current, at) && !point.projection.Contains(current) &&
@@ -2847,6 +2861,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		if (!touchInRange || parkedTouch || entering) {
 			if (!OpenAt(at, true) || WindowFromPoint(at) != guard.get()) { Cancel(); return false; }
 			if (entering && !OutsideEntryCurrent(*entering)) { Cancel(); return false; }
+			if (!relayedInput.Current(point.pending)) AbandonRelayReport();
 			if (!report.localMouse) HideTouchCursor();
 			if (transparentCursor) SetCursor(transparentCursor.get());
 			lastNative = at;
@@ -2860,7 +2875,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	}
 
 	std::optional<RelayHit> PrepareRelayHit(const RelayPoint& point) {
-		const auto& report = point.report;
+		const auto& report = point.pending.report;
 		const auto& projection = point.projection;
 		const POINT at = point.at, current = point.current;
 		const bool down = point.intent.kind == RelayAction::Press;
@@ -2922,9 +2937,9 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	}
 
 	void CommitRelayPoint(const RelayPoint& point, const RelayHit& hit) {
-		const auto& report = point.report;
+		const auto& report = point.pending.report;
 		relayPressReady = 0;
-		relayedInput.pop_front();
+		ConsumeRelay(point.pending);
 		lastVisual = report.position;
 		lastNative = point.at;
 		hover.reset();
@@ -2943,7 +2958,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	}
 
 	void SubmitRelayInput(const RelayPoint& point, const RelayHit& hit, InputCore::ReportInbox::Timing timing) {
-		const auto& event = point.report;
+		const auto& event = point.pending.report;
 		switch (point.intent.kind) {
 		case RelayAction::Press:
 			if (!pointerSession.BeginPress(hit.captured)) { Cancel(); return; }
@@ -2974,7 +2989,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	}
 
 	bool QueueRelayDelivery(const RelayPoint& point, const RelayHit& hit, InputCore::ReportInbox::Timing timing) {
-		const auto& report = point.report;
+		const auto& report = point.pending.report;
 		const bool press = point.intent.kind == RelayAction::Press;
 		const bool motion = point.intent.kind == RelayAction::Motion;
 		const auto now = GetTickCount64();
@@ -2994,7 +3009,11 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 
 		// Publish the pressed view before waking the broker. A pending press
 		// cannot advertise a direct hardware release.
-		if (press) PublishRelay();
+		if (press) {
+			const auto before = cancellation;
+			PublishRelay();
+			CheckCancellation(before);
+		}
 		if (!relay->QueueDelivery(request)) {
 			// Only a plain move can be retried at the current pixel.
 			if (!motion || hit.moveWithPacket) return false;
