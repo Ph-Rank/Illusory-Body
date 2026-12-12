@@ -313,7 +313,9 @@ bool VnIndirectState::Plan(bool forceFull) noexcept {
 	_context->CSSetShaderResources(2, 1, _bounds.read.GetAddressOf());
 	ID3D11UnorderedAccessView* plan[]{_origins.write.Get(), _arguments.write.Get()};
 	_context->CSSetUnorderedAccessViews(1, 2, plan, nullptr);
-	_context->Dispatch(PassCount(), 1, 1);
+	// Plan assigns one thread to each pass after reducing all sixteen cells.
+	static_assert(VnDirtyGraph::MaxNetworkPasses + VnDirtyGraph::MaxFitPasses + 3u <= 16);
+	_context->Dispatch(1, 1, 1);
 	_context->CSSetShaderResources(2, 1, nullTextures);
 	_context->CSSetUnorderedAccessViews(1, 2, nullTargets, nullptr);
 	return true;

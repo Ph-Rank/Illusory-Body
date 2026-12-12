@@ -124,49 +124,64 @@ void DirectPlan(uint passIndex, int4 rect, uint depth) {
     Arguments.Store3(passIndex * 12u, uint3(rect.zw - rect.xy, depth));
 }
 
-[numthreads(1, 1, 1)]
-void Plan(uint3 group : SV_GroupID) {
-    const uint passIndex = group.x;
+// One group builds the four candidate partitions and schedules all passes.
+// Quadrants, rows and columns each receive four workers. Four more can keep
+// up to four occupied cells separate, even within a single quadrant.
+groupshared int4 Cells[16];
+groupshared int4 Bins[16];
+groupshared uint Costs[16];
+groupshared uint Occupied;
+
+[numthreads(16, 1, 1)]
+void Plan(uint passIndex : SV_GroupIndex) {
+    uint passes = NetworkPasses() + FitPasses;
+#ifdef VN_PLAN_DIALOGUE
+    passes += 3u;
+#endif
     const uint depth = (passIndex == NetworkPasses() + FitPasses) ? 4u : 1u;
     const int4 canvas = int4(0, 0, SourceSize);
+    const uint p = passIndex * 4u;
+    int4 cell = int4(Decisions[p], Decisions[p + 1], Decisions[p + 2], Decisions[p + 3]);
+    Cells[passIndex] = (cell.z == 0 ? 0 : cell);
+    if (passIndex == 0u) Occupied = 0;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (cell.z > 0) InterlockedOr(Occupied, 1u << passIndex);
+    const uint bin = passIndex & 3u;
+    int4 bounds = 0;
+    if (passIndex < 12u) {
+        [unroll] for (uint j = 0; j < 4; ++j) {
+            const uint quadrant = (bin & 1u) * 2u + (bin >> 1u) * 8u + (j & 1u) + (j >> 1u) * 4u;
+            const uint at = passIndex < 4u ? quadrant : (passIndex < 8u ? bin * 4u + j : j * 4u + bin);
+            bounds = Enclose(bounds, Cells[at]);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (passIndex >= 12u && countbits(Occupied) <= 4u) {
+        uint remaining = Occupied;
+        [unroll] for (uint j = 0; j < 3u; ++j) {
+            if (j < bin) remaining &= remaining - 1u;
+        }
+        if (remaining) bounds = Cells[firstbitlow(remaining)];
+    }
+    Bins[passIndex] = bounds;
+    Costs[passIndex] = bounds.z == 0 ? 0 : Area(InGroups(Expand(bounds, 16, int2(SourceSize)), 16));
+    GroupMemoryBarrierWithGroupSync();
+    if (passIndex >= passes) return;
     if (Decisions[DenseWord] != 0u) {
         DirectPlan(passIndex, PassFootprint(passIndex, canvas), depth);
         return;
     }
-    // Group the same dirty tiles in quadrants, four bands by row or
-    // column, or up to four individual occupied cells. Every pass makes
-    // the same choice in source space before expanding its own filters.
-    int4 candidates[16];
-    [unroll] for (uint k = 0; k < 16; ++k) candidates[k] = 0;
-    int4 envelope = 0;
-    uint occupied = 0;
-    [loop] for (uint i = 0; i < 16u; ++i) {
-        const uint p = i * 4u;
-        const int4 r = int4(Decisions[p], Decisions[p + 1], Decisions[p + 2], Decisions[p + 3]);
-        if (r.z == 0) continue;
-        const uint quadrant = ((i >> 1u) & 1u) | ((i >> 2u) & 2u);
-        const uint row = 4u + (i >> 2u);
-        const uint column = 8u + (i & 3u);
-        candidates[quadrant] = Enclose(candidates[quadrant], r);
-        candidates[row] = Enclose(candidates[row], r);
-        candidates[column] = Enclose(candidates[column], r);
-        if (occupied < 4u) candidates[12u + occupied] = r;
-        ++occupied;
-        envelope = Enclose(envelope, r);
-    }
-    if (occupied <= 1u) {
-        DirectPlan(passIndex, occupied ? PassFootprint(passIndex, envelope) : 0, depth);
+    const int4 envelope = Enclose(Enclose(Bins[0], Bins[1]), Enclose(Bins[2], Bins[3]));
+    if (countbits(Occupied) <= 1u) {
+        DirectPlan(passIndex, Occupied ? PassFootprint(passIndex, envelope) : 0, depth);
         return;
     }
     uint best = 0;
     uint separateArea = 0xffffffffu;
-    [loop] for (uint first = 0; first < (occupied <= 4u ? 16u : 12u); first += 4u) {
-        uint cost = 0;
-        [unroll] for (uint j = 0; j < 4u; ++j) {
-            const int4 r = candidates[first + j];
-            if (r.z > 0) cost += Area(InGroups(Expand(r, 16, int2(SourceSize)), 16));
-        }
-        if (cost < separateArea) {
+    [unroll] for (uint first = 0; first < 16u; first += 4u) {
+        const uint cost = Costs[first] + Costs[first + 1] + Costs[first + 2] + Costs[first + 3];
+        if (cost < separateArea && cost != 0u) {
             separateArea = cost;
             best = first;
         }
@@ -175,7 +190,7 @@ void Plan(uint3 group : SV_GroupID) {
     uint count = 0;
     [unroll] for (uint j = 0; j < 4u; ++j) {
         bins[j] = 0;
-        int4 chosen = candidates[best + j];
+        int4 chosen = Bins[best + j];
         if (chosen.z > 0) bins[count++] = chosen;
     }
     // These costs select a schedule only. A missed sample or an inaccurate
