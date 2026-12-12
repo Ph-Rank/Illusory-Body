@@ -63,7 +63,7 @@ REGIONAL_BUNDLED_EFFECTS = {
         "Bicubic",
     )
     for flags in (0x8, 0xa)
-}
+} | {"Bicubic_000b", "VisualNovel#VnOutputFit_000a"}
 FILE_ISOLATION_PATH = "src/VnUpscaler.Player/Win32Isolation.props"
 GUIDES = ("docs/VN-Upscaler.md", "docs/COMPATIBILITY.md", "docs/UU-REMOTE.md", "docs/ARCHITECTURE.md")
 GUIDE_LINK = re.compile(r"\[([^\[\]\n]+)\]\(([^()\s]+)\)")

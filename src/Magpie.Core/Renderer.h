@@ -98,7 +98,12 @@ private:
 	void _UpdateActiveEffectDescs() noexcept;
 
 	bool _FitOutput(ID3D11Texture2D** inOutTexture) noexcept;
-	bool _ApplyOutputFit(EffectDesc& cache, const EffectOption& option, ID3D11Texture2D** inOutTexture) noexcept;
+	struct OutputFitCache {
+		EffectDesc full;
+		EffectDesc regional;
+		std::string_view digest;
+	};
+	bool _ApplyOutputFit(OutputFitCache& variants, const EffectOption& option, ID3D11Texture2D** inOutTexture) noexcept;
 
 	ID3D11Texture2D* _ResizeEffects(bool useOriginalCapture = false) noexcept;
 	bool _SetComparisonExtent(ID3D11Texture2D* output) noexcept;
@@ -162,6 +167,8 @@ private:
 	bool _useWarpEffects = false;
 	std::vector<EffectOption> _enhancedEffects;
 	std::vector<EffectDrawer> _effectDrawers;
+	// Cached descriptors belong to this renderer and its compilation options.
+	OutputFitCache _bicubicFit, _lanczosFit, _detailFit;
 	const EffectDesc* _outputFitDesc = nullptr;
 	std::unique_ptr<EffectDrawer> _comparisonDrawer;
 	std::optional<EffectDesc> _comparisonDesc;

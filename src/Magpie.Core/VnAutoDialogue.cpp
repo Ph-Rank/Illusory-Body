@@ -84,14 +84,14 @@ ID3D11Texture2D* VnAutoDialogue::Draw(const VnIndirectState* changes) const noex
 	const bool regional = _regionGeometry && changes && changes->PlansDialogue();
 	auto dispatch = [&](UINT pass, UINT x, UINT y, UINT z) {
 		if (regional) {
-			_context->DispatchIndirect(changes->Arguments(), (VnIndirectState::DialogueFirstPass + pass) * 3u * sizeof(UINT));
+			_context->DispatchIndirect(changes->Arguments(), (changes->DialogueFirstPass() + pass) * 3u * sizeof(UINT));
 		} else {
 			_context->Dispatch(x, y, z);
 		}
 	};
 	ID3D11UnorderedAccessView* empty = nullptr;
 	ID3D11ShaderResourceView* emptyViews[5]{};
-	ID3D11ShaderResourceView* origins = regional ? changes->Origins() : nullptr;
+	ID3D11ShaderResourceView* origins = regional ? changes->DialogueOrigins() : nullptr;
 	_context->CSSetShaderResources(4, 1, &origins);
 	_context->CSSetConstantBuffers(0, 1, regional ? _regionGeometry.GetAddressOf() : _geometry.GetAddressOf());
 	_context->CSSetShaderResources(0, 1, _source.GetAddressOf());

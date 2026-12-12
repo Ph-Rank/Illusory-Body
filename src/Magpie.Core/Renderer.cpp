@@ -48,10 +48,6 @@ enum class TakeScreenshotResult {
 	InternalError
 };
 
-// Cache the two filters that can fit the last effect to the viewport.
-static EffectDesc bicubicDesc;
-static EffectDesc lanczosFitDesc;
-static EffectDesc vnOutputFitDesc;
 static constexpr DWORD SharedTextureWaitMilliseconds = 1500;
 static constexpr DWORD RenderFenceWaitMilliseconds = 5000;
 // Limit only control operations, never the interval between captured frames.
@@ -1065,22 +1061,28 @@ bool Renderer::_FitOutput(ID3D11Texture2D** inOutTexture) noexcept {
 	const auto plan = VnQuality::PlanOutputFit(source, target, !_enhancedEffects.empty());
 	if (plan.detail) {
 		const EffectOption fit{ .name = "VisualNovel\\VnOutputFit", .scalingType = scalingType };
-		if (_ApplyOutputFit(vnOutputFitDesc, fit, inOutTexture)) return true;
+		if (_ApplyOutputFit(_detailFit, fit, inOutTexture)) return true;
 		Logger::Get().Warn("VN output fitting unavailable; using the standard filter");
 	}
 
 	if (plan.lanczos) {
 		const EffectOption fit{ .name = "Lanczos", .scalingType = scalingType };
-		if (_ApplyOutputFit(lanczosFitDesc, fit, inOutTexture)) return true;
+		if (_ApplyOutputFit(_lanczosFit, fit, inOutTexture)) return true;
 		Logger::Get().Warn("Lanczos output fitting unavailable; using Bicubic");
 	}
 
-	return _ApplyOutputFit(bicubicDesc, VnQuality::BicubicFit(scalingType), inOutTexture);
+	return _ApplyOutputFit(_bicubicFit, VnQuality::BicubicFit(scalingType), inOutTexture);
 }
 
-bool Renderer::_ApplyOutputFit(EffectDesc& cache, const EffectOption& option, ID3D11Texture2D** inOutTexture) noexcept {
+bool Renderer::_ApplyOutputFit(OutputFitCache& variants, const EffectOption& option, ID3D11Texture2D** inOutTexture) noexcept {
+	const bool anime = _effectDescs.size() == 1 && !_verifiedVnSourceDigests[0].empty() &&
+		FindVnAnimeModel(_effectDescs.front().name);
+	const bool indirect = anime && (option.name == VnDirtyGraph::OutputFitName || option.name == "Bicubic");
+	auto& cache = indirect ? variants.regional : variants.full;
 	if (cache.name.empty()) {
-		auto desc = CompileEffect(option, true, !option.parameters.empty());
+		auto desc = CompileEffect(option, true, !option.parameters.empty(),
+			indirect ? EffectCompilerFlags::VnIndirectDispatch : EffectCompilerFlags::None,
+			indirect ? &variants.digest : nullptr);
 		if (!desc) return false;
 		cache = std::move(*desc);
 	}
@@ -1098,6 +1100,7 @@ bool Renderer::_ApplyOutputFit(EffectDesc& cache, const EffectOption& option, ID
 	}
 
 	if (!reuse) Logger::Get().Info(fmt::format("Output fitting: {}", option.name));
+	if (anime) _verifiedVnSourceDigests[1] = indirect ? variants.digest : std::string_view{};
 	_outputFitDesc = &cache;
 	*inOutTexture = texture;
 	return true;
@@ -1609,9 +1612,16 @@ void Renderer::_InitializeVnRegionState() noexcept {
 	if (_effectDescs.size() == 1 && FindVnAnimeModel(_effectDescs.front().name) &&
 		!_effectDrawers.empty() && _effectDrawers.size() <= 2) {
 		auto state = previous ? std::move(previous) : std::make_unique<VnIndirectState>();
-		if (state->InitializeAnime4K(_backendResources.GetD3DDC(), _effectDrawers.front(), _verifiedVnSourceDigests[0])) {
+		const auto& options = ScalingWindow::Get().Options();
+		const auto* input = _effectDrawers.front().GetTexture(0);
+		const bool samePixels = input == _frameSource->GetOutput() ||
+			(_samplingRestore && input == _samplingRestore->Output() && !_samplingRestore->RecoveredSize().cx);
+		const bool planDialogue = samePixels && !_playSource && options.autoProtectDialogue &&
+			!options.hybridDialogueRegion && !options.bitmapDialogueRegion;
+		if (state->InitializeAnime4K(_backendResources.GetD3DDC(), _effectDrawers,
+			_verifiedVnSourceDigests[0], _verifiedVnSourceDigests[1], planDialogue)) {
 			_vnIndirect = std::move(state);
-			Logger::Get().Info("Enabled GPU region updates for Anime4K with full fitting and dialogue protection");
+			Logger::Get().Info(fmt::format("Enabled {} GPU region passes for Anime4K", _vnIndirect->PassCount()));
 		} else {
 			Logger::Get().Info("Anime4K region planning unavailable for this input; drawing full frames");
 		}
@@ -1754,7 +1764,12 @@ void Renderer::_BackendRender(ID3D11Texture2D* effectsOutput, bool forced) noexc
 			}
 		}
 		_effectsProfiler.OnEndEffects(d3dDC);
-		if (_autoDialogue) effectsOutput = _autoDialogue->Draw(drewIndirect ? _vnIndirect.get() : nullptr);
+		if (_autoDialogue) {
+			// Grid detection can activate after initialization. A recovered
+			// network surface no longer describes every original text pixel.
+			const bool recovering = _samplingRestore && _samplingRestore->RecoveredSize().cx;
+			effectsOutput = _autoDialogue->Draw(drewIndirect && !recovering ? _vnIndirect.get() : nullptr);
+		}
 	}
 
 	HRESULT hr = Graphics::CompleteGpuWork(_backendResources.GetD3DDevice(), d3dDC,

@@ -448,12 +448,13 @@ int wmain(int argc, wchar_t** argv) {
         for (const auto& option : chain) {
             EffectDesc desc;
             desc.name = option.name;
-            const bool regional = partialSequence && (!anime || graph.empty());
-            auto passFlags = regional ? flags | EffectCompilerFlags::VnIndirectDispatch : flags;
+            const bool regional = partialSequence;
+            auto passFlags = flags;
             if ((playerFit || (anime && chain.size() == 2)) && &option == &chain.back()) {
                 passFlags = EffectCompilerFlags::NoFP16;
                 if (!option.parameters.empty()) passFlags |= EffectCompilerFlags::InlineParams;
             }
+            if (regional) passFlags |= EffectCompilerFlags::VnIndirectDispatch;
             Require(EffectCompiler::Compile(desc, passFlags, (player || anime) ? &option.parameters : nullptr,
                 regional ? &digests[graph.size()] : nullptr) == 0, "Magpie effect compile failed");
             Require((desc.flags & EffectFlags::UseDynamic) == 0, "EffectLab requires static effect constants");
@@ -464,7 +465,7 @@ int wmain(int argc, wchar_t** argv) {
 
         VnAutoDialogue dialogue;
         if (protect) {
-            winrt::check_hresult(dialogue.Initialize(resources.GetD3DDC(), input.get(), output, working, partialSequence && !anime));
+            winrt::check_hresult(dialogue.Initialize(resources.GetD3DDC(), input.get(), output, working, partialSequence));
             if (dialogue.Output()) output = dialogue.Output();
         }
         if (sequence) {
@@ -472,7 +473,7 @@ int wmain(int argc, wchar_t** argv) {
                     "Expected an artwork graph and automatic ink");
             VnIndirectState changes;
             if (partialSequence && anime) {
-                Require(changes.InitializeAnime4K(resources.GetD3DDC(), graph.front(), digests[0]),
+                Require(changes.InitializeAnime4K(resources.GetD3DDC(), graph, digests[0], digests[1], true),
                         "Cannot plan verified Anime4K changes");
             } else if (partialSequence) {
                 D3D11_TEXTURE2D_DESC finalTexture{};

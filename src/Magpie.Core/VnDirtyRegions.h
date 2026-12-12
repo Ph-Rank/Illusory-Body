@@ -45,7 +45,15 @@ struct VnDirtyDamage {
 
 struct VnDirtyGraph {
 	static constexpr uint32_t DispatchOriginABI = 1;
-	static constexpr uint32_t IndirectDispatchABI = 2;
+	static constexpr uint32_t IndirectDispatchABI = 3;
+	// One header and four rectangles per pass. Keep in sync with
+	// VnGroupLookup.hlsli and VnPlanArtworkCS.hlsl.
+	static constexpr uint32_t OriginWords = 4u + 4u * 4u;
+	static constexpr uint32_t MaxNetworkPasses = 8;
+	static constexpr uint32_t MaxFitPasses = 2;
+	static constexpr std::string_view OutputFitName = "VisualNovel\\VnOutputFit";
+	static constexpr std::string_view OutputFitSourceSha256 =
+		"79d86f3b5a5d79108d650d21433aaefe3eb2170343ca1d4cc43fd7e22210b2a6";
 	static constexpr std::string_view CuNNySourceSha256 =
 		"052d4b2e5f5b341decd28279a4c7f35e1906142520b0094d1217860587292625";
 	static constexpr std::string_view StockCuNNySourceSha256 =

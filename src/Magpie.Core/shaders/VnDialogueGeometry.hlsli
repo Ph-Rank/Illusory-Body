@@ -13,6 +13,6 @@ ByteAddressBuffer dispatchOrigins : register(t4);
 
 uint3 DialogueGroup(uint passIndex, uint3 group) {
 	// CuNNy and Bicubic occupy the first seven entries.
-	[branch] if (flags & 4u) group = VnResolveGroup(dispatchOrigins, 7u + passIndex, group);
+	[branch] if (flags & 4u) group = VnResolveGroup(dispatchOrigins, passIndex, group);
 	return group;
 }

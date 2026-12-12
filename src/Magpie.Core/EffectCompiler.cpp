@@ -42,15 +42,17 @@ static std::string_view VerifyVnSource(
 	std::string_view name,
 	std::string_view source,
 	bool acceptStockCuNNy,
-	bool acceptAnime
+	bool acceptIndirect
 ) noexcept {
 	std::string_view expected;
 	if (name == "VisualNovel\\CuNNy-4x16-NVL-Dialogue") {
 		expected = VnDirtyGraph::CuNNySourceSha256;
 	} else if (acceptStockCuNNy && name == "CuNNy2\\CuNNy-4x16-NVL") {
 		expected = VnDirtyGraph::StockCuNNySourceSha256;
-	} else if (const auto* anime = FindVnAnimeModel(name); acceptAnime && anime) {
+	} else if (const auto* anime = FindVnAnimeModel(name); acceptIndirect && anime) {
 		expected = anime->sha256;
+	} else if (acceptIndirect && name == VnDirtyGraph::OutputFitName) {
+		expected = VnDirtyGraph::OutputFitSourceSha256;
 	} else if (name == "Bicubic") {
 		expected = VnDirtyGraph::BicubicSourceSha256;
 	} else {
@@ -1237,10 +1239,9 @@ static uint32_t GeneratePassSource(
 		groupPosition = "(gid.xy + __vnDispatchOrigin)";
 	} else if (EffectCompiler::HasVnIndirectDispatch(desc)) {
 		result.append(fmt::format("ByteAddressBuffer __vnIndirectOrigins : register(t{});\n\n", VnOriginSlot(desc.name)));
-		const uint32_t globalPass = desc.name == "Bicubic" ? 6 : passIdx - 1;
 		result.append(VN_GROUP_LOOKUP);
 		result.append("\n");
-		groupSetup = fmt::format("\tgid = VnResolveGroup(__vnIndirectOrigins, {}u, gid);\n\tif (gid.z == 0xffffffffu) return;\n", globalPass);
+		groupSetup = fmt::format("\tgid = VnResolveGroup(__vnIndirectOrigins, {}u, gid);\n\tif (gid.z == 0xffffffffu) return;\n", passIdx - 1);
 	}
 
 	////////////////////////////////////////////////////////////////////////////////////////////////////////

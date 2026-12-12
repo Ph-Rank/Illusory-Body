@@ -90,29 +90,47 @@ bool VnIndirectState::Initialize(
 	return _Initialize(context, source, graph.source, graph.finalOutput, hasFit, plansDialogue, 0);
 }
 
-bool VnIndirectState::InitializeAnime4K(ID3D11DeviceContext* context, const EffectDrawer& model,
-	std::string_view verifiedSource) noexcept {
-	if (!context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE || !model.SupportsVnIndirect()) return false;
+bool VnIndirectState::InitializeAnime4K(
+	ID3D11DeviceContext* context, std::span<const EffectDrawer> drawers,
+	std::string_view verifiedModel, std::string_view verifiedFit, bool planDialogue
+) noexcept {
+	if (!context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE ||
+		drawers.empty() || drawers.size() > 2 || !drawers.front().SupportsVnIndirect()) return false;
+	const auto& model = drawers.front();
 	const UINT passes = model.PassCount();
 	bool recognized = false;
 	for (const auto& candidate : VnAnimeModels) {
-		if (candidate.sha256 == verifiedSource && candidate.passes == passes) recognized = true;
+		if (candidate.sha256 == verifiedModel && candidate.passes == passes) recognized = true;
 	}
 	if (!recognized) return false;
 
-	// Compare the network input itself, including any sampling-grid recovery.
-	// The fit and dialogue compositor can depend on other pixels and stay full.
+	// The planner must compare the actual network input, including any
+	// sampling-grid recovery. An unverified fit remains a full-frame draw.
 	auto* input = model.GetTexture(0);
 	D3D11_TEXTURE2D_DESC src{}, dst{};
 	input->GetDesc(&src);
 	model.GetOutputTexture()->GetDesc(&dst);
 	if (dst.Width != 2 * src.Width || dst.Height != 2 * src.Height) return false;
+	UINT fitPasses = 0;
+	if (drawers.size() == 2) {
+		const auto& fit = drawers.back();
+		if (fit.GetTexture(0) != model.GetOutputTexture()) return false;
+		if (fit.SupportsVnIndirect() &&
+			((verifiedFit == VnDirtyGraph::BicubicSourceSha256 && fit.PassCount() == 1) ||
+			(verifiedFit == VnDirtyGraph::OutputFitSourceSha256 && fit.PassCount() == 2))) {
+			fitPasses = fit.PassCount();
+			fit.GetOutputTexture()->GetDesc(&dst);
+		} else {
+			planDialogue = false;
+		}
+	}
+	const bool ink = planDialogue && dst.Width >= src.Width && dst.Height >= src.Height;
 	return _Initialize(context, input, {int(src.Width), int(src.Height)}, {int(dst.Width), int(dst.Height)},
-		false, false, passes);
+		fitPasses, ink, passes);
 }
 
 bool VnIndirectState::_Initialize(ID3D11DeviceContext* context, ID3D11Texture2D* source, VnDirtySize input,
-	VnDirtySize target, bool hasFit, bool plansDialogue, UINT animePasses) noexcept {
+	VnDirtySize target, UINT fitPasses, bool plansDialogue, UINT animePasses) noexcept {
 	D3D11_TEXTURE2D_DESC texture{};
 	source->GetDesc(&texture);
 	if (texture.Width != UINT(input.width) || texture.Height != UINT(input.height)
@@ -128,7 +146,7 @@ bool VnIndirectState::_Initialize(ID3D11DeviceContext* context, ID3D11Texture2D*
 		return false;
 	}
 
-	if (context == _context.Get() && source == _source.Get() && hasFit == _hasFit &&
+	if (context == _context.Get() && source == _source.Get() && fitPasses == _fitPasses &&
 		plansDialogue == _plansDialogue && animePasses == _animePasses) {
 		// The reference and buffers belong to the capture, not to the resized
 		// destination. New output textures still need one complete first draw.
@@ -141,7 +159,7 @@ bool VnIndirectState::_Initialize(ID3D11DeviceContext* context, ID3D11Texture2D*
 	candidate._source = source;
 	candidate._size = input;
 	candidate._animePasses = animePasses;
-	candidate._hasFit = hasFit;
+	candidate._fitPasses = fitPasses;
 	candidate._fit = target;
 	candidate._plansDialogue = plansDialogue;
 	const auto planCode = plansDialogue ? std::span<const BYTE>(VnPlanArtworkTextCS) : std::span<const BYTE>(VnPlanArtworkCS);
@@ -159,10 +177,22 @@ bool VnIndirectState::_Initialize(ID3D11DeviceContext* context, ID3D11Texture2D*
 		|| !CreateShader(device.Get(), planCode, &candidate._planShader)
 		|| !candidate._CreatePlanBuffer(device.Get(), 17 * sizeof(uint32_t), false, false, candidate._bounds)
 		|| !candidate._CreatePlanBuffer(device.Get(), 3 * sizeof(uint32_t), true, true, candidate._compareArguments)
-		|| !candidate._CreatePlanBuffer(device.Get(), 80u + passes * 64u, true, false, candidate._origins)
+		|| !candidate._CreatePlanBuffer(device.Get(), passes * VnDirtyGraph::OriginWords * 4u, true, false, candidate._origins)
 		|| !candidate._CreatePlanBuffer(device.Get(), passes * 3 * sizeof(uint32_t), true, true, candidate._arguments)) {
 		return false;
 	}
+	// Expose an independent, zero-based pass range to each drawer.
+	// The shaders use local indices, while the argument buffer stays global.
+	const auto originRange = [&](UINT first, UINT count, ID3D11ShaderResourceView** view) {
+		D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
+		candidate._origins.read->GetDesc(&desc);
+		desc.BufferEx.FirstElement = first * VnDirtyGraph::OriginWords;
+		desc.BufferEx.NumElements = count * VnDirtyGraph::OriginWords;
+		return Check(device->CreateShaderResourceView(candidate._origins.resource.Get(), &desc, view),
+			"Create VN GPU origin range");
+	};
+	if (fitPasses && !originRange(candidate.NetworkPasses(), fitPasses, &candidate._fitOrigins)) return false;
+	if (plansDialogue && !originRange(candidate.DialogueFirstPass(), 3, &candidate._dialogueOrigins)) return false;
 	D3D11_BUFFER_DESC geometry{};
 	geometry.Usage = D3D11_USAGE_DEFAULT;
 	geometry.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
@@ -185,7 +215,7 @@ bool VnIndirectState::Plan(bool forceFull) noexcept {
 	ID3D11ShaderResourceView* nullInput = nullptr;
 	_context->CSSetShaderResources(PlansAnime4K() ? VnAnimeOriginSlot : VnCuNNyOriginSlot, 1, &nullInput);
 	const uint32_t limits[]{UINT(_size.width), UINT(_size.height), UINT(_fit.width),
-		UINT(_fit.height), _hasFit, forceFull, 60, _animePasses};
+		UINT(_fit.height), _fitPasses, forceFull, 60, _animePasses};
 	_context->UpdateSubresource(_geometry.Get(), 0, nullptr, limits, 0, 0);
 	_context->CSSetConstantBuffers(0, 1, _geometry.GetAddressOf());
 
@@ -221,11 +251,12 @@ bool VnIndirectState::Plan(bool forceFull) noexcept {
 
 bool VnIndirectState::DrawArtwork(std::span<const EffectDrawer> drawers) const noexcept {
 	if (drawers.empty() || drawers.size() > 2 || drawers.front().GetTexture(0) != _source.Get() ||
-		drawers.front().PassCount() != (_animePasses ? _animePasses : 6u)) return false;
-	if (!PlansAnime4K() && _hasFit != (drawers.size() == 2)) return false;
+		drawers.front().PassCount() != NetworkPasses()) return false;
+	if (_fitPasses && (drawers.size() != 2 || drawers.back().PassCount() != _fitPasses)) return false;
+	if (!_fitPasses && !PlansAnime4K() && drawers.size() == 2) return false;
 	if (!drawers.front().DrawIndirect(Arguments(), Origins(), 0)) return false;
 	if (drawers.size() == 1) return true;
-	if (!PlansAnime4K()) return drawers.back().DrawIndirect(Arguments(), Origins(), 6);
+	if (_fitPasses) return drawers.back().DrawIndirect(Arguments(), _fitOrigins.Get(), NetworkPasses());
 	EffectsProfiler unused;
 	drawers.back().Draw(unused);
 	return true;

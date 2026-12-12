@@ -24,13 +24,12 @@ public:
 	bool Initialize(ID3D11DeviceContext* context, ID3D11Texture2D* source,
 		const VnDirtyGraph& graph, bool planDialogue = false) noexcept;
 
-	bool InitializeAnime4K(ID3D11DeviceContext* context, const EffectDrawer& model,
-		std::string_view verifiedSource) noexcept;
+	bool InitializeAnime4K(ID3D11DeviceContext* context, std::span<const EffectDrawer> drawers,
+		std::string_view verifiedModel, std::string_view verifiedFit, bool planDialogue) noexcept;
 	bool PlansAnime4K() const noexcept { return _animePasses != 0; }
-	UINT PassCount() const noexcept {
-		if (_animePasses) return _animePasses;
-		return _plansDialogue ? DialogueFirstPass + 3u : 6u + UINT(_hasFit);
-	}
+	UINT NetworkPasses() const noexcept { return _animePasses ? _animePasses : 6u; }
+	UINT DialogueFirstPass() const noexcept { return NetworkPasses() + _fitPasses; }
+	UINT PassCount() const noexcept { return DialogueFirstPass() + (_plansDialogue ? 3u : 0u); }
 
 	// Prepares arguments and origins without readback. False asks for a full
 	// draw. A newly enabled or invalidated session always plans a full draw.
@@ -43,7 +42,7 @@ public:
 	ID3D11Buffer* CompareArguments() const noexcept { return _compareArguments.resource.Get(); }
 	ID3D11ShaderResourceView* Origins() const noexcept { return _origins.read.Get(); }
 	bool PlansDialogue() const noexcept { return _plansDialogue; }
-	static constexpr UINT DialogueFirstPass = 7;
+	ID3D11ShaderResourceView* DialogueOrigins() const noexcept { return _dialogueOrigins.Get(); }
 
 private:
 	struct PlanBuffer {
@@ -53,7 +52,7 @@ private:
 	};
 
 	bool _Initialize(ID3D11DeviceContext* context, ID3D11Texture2D* input, VnDirtySize source,
-		VnDirtySize target, bool hasFit, bool plansDialogue, UINT animePasses) noexcept;
+		VnDirtySize target, UINT fitPasses, bool plansDialogue, UINT animePasses) noexcept;
 
 	bool _CreatePlanBuffer(ID3D11Device* device, UINT bytes, bool raw, bool arguments,
 		PlanBuffer& buffer) noexcept;
@@ -70,12 +69,14 @@ private:
 	PlanBuffer _bounds;
 	PlanBuffer _compareArguments;
 	PlanBuffer _origins;
+	Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> _fitOrigins;
+	Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> _dialogueOrigins;
 	PlanBuffer _arguments;
 
 	VnDirtySize _size{};
 	VnDirtySize _fit{};
 	UINT _animePasses = 0;
-	bool _hasFit = false;
+	UINT _fitPasses = 0;
 	bool _plansDialogue = false;
 	bool _referenceValid = false;
 };

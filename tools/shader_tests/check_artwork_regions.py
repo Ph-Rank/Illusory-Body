@@ -15,10 +15,12 @@ from PIL import Image
 
 # Use names understood by EffectLab. The ordinary full-graph compilation must
 # not include the indirect shader wrapper.
-NETWORKS = {"anime4k-denoise": 4, "anime4k-vl": 8, "anime4k-ul": 8, "cunny": 10}
+NETWORKS = {"anime4k-denoise": 4, "anime4k-vl": 8, "anime4k-ul": 8, "cunny": 6}
 SIZES = {
     "fractional": ((641, 359), (997, 558)),
     "integer": ((369, 237), (738, 474)),
+    "enlarge": ((211, 123), (599, 349)),
+    "stride2": ((165, 2171), (254, 3342)),
     "portrait": ((155, 287), (206, 381)),
     "native": ((513, 193), (513, 193)),
     "hd": ((1920, 1080), (2880, 1620)),
@@ -97,6 +99,20 @@ def device(run):
     return {key: run[key] for key in ("adapter_vendor", "adapter_device", "no_fp16")}
 
 
+def pass_count(case, model):
+    source, target = SIZES[case]
+    double = tuple(n * 2 for n in source)
+    # CuNNy always fits. An exact 2x Anime4K output bypasses the fit stage.
+    fit = 1
+    if model != "cunny" and double == target:
+        fit = 0
+    elif model in ("anime4k-vl", "anime4k-ul"):
+        if (all(a < b < 2 * a for a, b in zip(source, target)) or
+                all(a < b for a, b in zip(double, target))):
+            fit = 2
+    return NETWORKS[model] + fit + 3  # classify, resolve, composite
+
+
 def compare(args, case, model, work, inputs, target, kinds):
     folder = work / case / model
     folder.mkdir()
@@ -114,7 +130,7 @@ def compare(args, case, model, work, inputs, target, kinds):
             b = np.asarray(opt.convert("RGBA"))
         changed = int(np.any(a != b, axis=2).sum())
         groups = [math.prod(g) for g in partial["frames"][index]["groups"]]
-        if len(groups) != NETWORKS[model]:
+        if len(groups) != pass_count(case, model):
             raise RuntimeError("Wrong number of regional passes")
         records.append({"kind": kind, "different_pixels": changed, "groups": groups,
                         "sha256_rgba": hashlib.sha256(a).hexdigest()})

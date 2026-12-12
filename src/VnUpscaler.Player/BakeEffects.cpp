@@ -50,9 +50,14 @@ int wmain(int argc, wchar_t** argv) {
 			}
 		}
 		const phmap::flat_hash_map<std::string, float> bicubicParameters{ {"paramB", 0.0f}, {"paramC", 0.5f} };
-		EffectDesc bicubic{ .name = "Bicubic" };
-		if (EffectCompiler::Compile(bicubic, EffectCompilerFlags::NoFP16 | EffectCompilerFlags::InlineParams,
-			&bicubicParameters)) return ERROR_INVALID_DATA;
+		for (const auto flags : { EffectCompilerFlags::None, EffectCompilerFlags::VnIndirectDispatch }) {
+			EffectDesc bicubic{ .name = "Bicubic" };
+			if (EffectCompiler::Compile(bicubic, EffectCompilerFlags::NoFP16 | EffectCompilerFlags::InlineParams | flags,
+				&bicubicParameters)) return ERROR_INVALID_DATA;
+		}
+		EffectDesc fit{ .name = "VisualNovel\\VnOutputFit" };
+		if (EffectCompiler::Compile(fit, EffectCompilerFlags::NoFP16 | EffectCompilerFlags::VnIndirectDispatch,
+			nullptr)) return ERROR_INVALID_DATA;
 
 		fs::rename(payload / L"cache", payload / L"compiled-effects");
 		return ERROR_SUCCESS;

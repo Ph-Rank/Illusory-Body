@@ -104,8 +104,8 @@ private:
 	winrt::com_ptr<ID3D11Buffer> _vnOriginZero;
 	winrt::com_ptr<ID3D11Buffer> _vnOriginDynamic;
 	winrt::com_ptr<ID3D11ShaderResourceView> _vnIndirectZero;
-	uint32_t _vnIndirectFirstPass = 0;
 	uint32_t _vnOriginSlot = 15;
+	bool _vnFitPass = false;
 
 	SmallVector<winrt::com_ptr<ID3D11ComputeShader>> _shaders;
 

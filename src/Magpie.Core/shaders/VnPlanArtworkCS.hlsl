@@ -21,12 +21,12 @@ int FitStart(int texel, int inputWidth, int outputWidth) {
     return int((uint(max(numerator, 0)) + denominator - 1u) / denominator);
 }
 
-int4 FitFootprint(int4 rect, int2 source, int2 output) {
+int4 FitFootprint(int4 rect, int2 source, int2 output, int radius) {
     const int4 affected = clamp(int4(
-        FitStart(rect.x - 2, source.x, output.x),
-        FitStart(rect.y - 2, source.y, output.y),
-        FitStart(rect.z + 1, source.x, output.x),
-        FitStart(rect.w + 1, source.y, output.y)
+        FitStart(rect.x - radius, source.x, output.x),
+        FitStart(rect.y - radius, source.y, output.y),
+        FitStart(rect.z + radius - 1, source.x, output.x),
+        FitStart(rect.w + radius - 1, source.y, output.y)
     ), 0, output.xyxy);
     return Aligned(Expand(affected, 1, output), 16, output);
 }
@@ -65,50 +65,69 @@ int4 AnimeFootprint(uint passIndex, int4 dirty, int2 source) {
     return InGroups(pixels, passIndex == 0u ? 16 : 8);
 }
 
-int4 CuNNyFootprint(uint passIndex, int4 dirty) {
+uint NetworkPasses() {
+    return AnimePasses == 0u ? 6u : AnimePasses;
+}
+
+// A pass sees one shared rectangle list in the order used by the drawers.
+// Every filter reads the working surface unless the renderer explicitly
+// excludes its stage from the regional plan.
+int4 PassFootprint(uint passIndex, int4 dirty) {
     const int2 source = int2(SourceSize);
     const int2 output = int2(FitSize);
     const int2 doubled = 2 * source;
-    const int4 native = Aligned(Expand(dirty, 6, source) * 2, 16, doubled);
-    if (passIndex < 6u) {
-        // Each earlier layer reads one more texel beyond an aligned block.
-        // Rounding that halo to the next full block adds exactly one group.
-        return Expand(InGroups(native, 16), int(5u - passIndex), int2((SourceSize + 7u) / 8u));
-    }
-    const int4 art = FitFootprint(native, doubled, output);
-    if (passIndex == 6) return InGroups(art, 16);
+    const uint network = NetworkPasses();
+    const int4 native = Aligned(Expand(dirty, int(network), source) * 2, 16, doubled);
+    int4 result = 0;
+    [branch] if (passIndex < network) {
+        if (AnimePasses != 0u) {
+            result = AnimeFootprint(passIndex, dirty, source);
+        } else {
+            // CuNNy reuses feature maps. Include every source group needed
+            // by the aligned 2x output, growing one group per earlier pass.
+            result = Expand(InGroups(native, 16), 5 - int(passIndex), int2((SourceSize + 7u) / 8u));
+        }
+    } else {
+        // Bicubic has four taps. The two-pass reconstruction filter uses
+        // up to eight taps per axis, including its downscale cutoff.
+        const int4 art = FitPasses == 0u ? native :
+            FitFootprint(native, doubled, output, FitPasses == 2u ? 4 : 2);
+        if (passIndex < network + FitPasses) {
+            // Horizontal reconstruction preserves the input row index.
+            const int4 rows = int4(art.x, native.y, art.z, native.w);
+            result = InGroups(FitPasses == 2u && passIndex == network ? rows : art, 16);
+        }
 #ifdef VN_PLAN_DIALOGUE
-    const int stride = int(max(1u, (SourceSize.y + 720u) / 1440u));
-    const int pitch = stride * 32;
-    const int2 tileCount = int2((SourceSize + uint(pitch) - 1u) / uint(pitch));
-    const uint halfPitch = uint(pitch) >> 1;
-    const int2 maskSize = int2((SourceSize + halfPitch - 1u) / halfPitch);
-    const int4 fragments = InGroups(Expand(dirty, 3 * stride, source), pitch);
-    if (passIndex == 7) return fragments;
-    const int4 neighbors = Expand(fragments, 1, tileCount);
-    if (passIndex == 8) return InGroups(min(neighbors * 2, maskSize.xyxy), 8);
-    const int4 pixels = min(neighbors * pitch, source.xyxy);
-    const int4 ink = int4(uint2(pixels.xy) * FitSize / SourceSize,
-        (uint2(pixels.zw) * FitSize + SourceSize - 1u) / SourceSize);
-    return InGroups(Enclose(art, Expand(ink, 1, output)), 8);
-#else
-    return 0;
+        else {
+            const uint stage = passIndex - network - FitPasses;
+            const int stride = int(max(1u, (SourceSize.y + 720u) / 1440u));
+            const int pitch = stride * 32;
+            const int2 tileCount = int2((SourceSize + uint(pitch) - 1u) / uint(pitch));
+            const uint halfPitch = uint(pitch) >> 1;
+            const int2 maskSize = int2((SourceSize + halfPitch - 1u) / halfPitch);
+            const int4 fragments = InGroups(Expand(dirty, 3 * stride, source), pitch);
+            const int4 neighbors = Expand(fragments, 1, tileCount);
+            const int4 pixels = min(neighbors * pitch, source.xyxy);
+            const int4 ink = int4(uint2(pixels.xy) * FitSize / SourceSize,
+                (uint2(pixels.zw) * FitSize + SourceSize - 1u) / SourceSize);
+            result = stage == 0u ? fragments :
+                (stage == 1u ? InGroups(min(neighbors * 2, maskSize.xyxy), 8) :
+                InGroups(Enclose(art, Expand(ink, 1, output)), 8));
+        }
 #endif
-}
-
-int4 PassFootprint(uint passIndex, int4 dirty) {
-    return AnimePasses != 0u ? AnimeFootprint(passIndex, dirty, int2(SourceSize)) : CuNNyFootprint(passIndex, dirty);
+    }
+    return result;
 }
 
 void DirectPlan(uint passIndex, int4 rect, uint depth) {
-    Origins.Store2(passIndex * 8u, uint2(rect.xy));
+    Origins.Store2(passIndex * 80u, uint2(rect.xy));
     Arguments.Store3(passIndex * 12u, uint3(rect.zw - rect.xy, depth));
 }
 
 [numthreads(1, 1, 1)]
 void Plan(uint3 group : SV_GroupID) {
     const uint passIndex = group.x;
-    const uint depth = (AnimePasses == 0u && passIndex == 7u) ? 4u : 1u;
+    const uint depth = (passIndex == NetworkPasses() + FitPasses) ? 4u : 1u;
     const int4 canvas = int4(0, 0, SourceSize);
     if (ForceFull != 0u || Decisions[16] != 0u) {
         DirectPlan(passIndex, PassFootprint(passIndex, canvas), depth);
@@ -150,10 +169,10 @@ void Plan(uint3 group : SV_GroupID) {
     uint groups = 0;
     [loop] for (uint region = 0; region < count; ++region) {
         int4 rect = PassFootprint(passIndex, bins[region]);
-        Origins.Store4(80u + (passIndex * 4u + region) * 16u, uint4(rect.xy, rect.zw - rect.xy));
+        Origins.Store4(passIndex * 80u + (region + 1u) * 16u, uint4(rect.xy, rect.zw - rect.xy));
         groups += Area(rect);
     }
     const uint row = min(groups, max(64u, (groups + 65534u) / 65535u));
-    Origins.Store2(passIndex * 8u, uint2(0xffffffffu, (row << 3u) | count));
+    Origins.Store2(passIndex * 80u, uint2(0xffffffffu, (row << 3u) | count));
     Arguments.Store3(passIndex * 12u, uint3(row, (groups + row - 1u) / row, depth));
 }

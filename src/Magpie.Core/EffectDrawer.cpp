@@ -59,10 +59,12 @@ bool EffectDrawer::Initialize(
 	}
 	if (EffectCompiler::HasVnIndirectDispatch(desc)) {
 		const auto* anime = FindVnAnimeModel(desc.name);
-		const uint32_t passCount = anime ? anime->passes : (desc.name == "Bicubic" ? 1u : 6u);
+		const uint32_t passCount = anime ? anime->passes :
+			(desc.name == "Bicubic" ? 1u : (desc.name == VnDirtyGraph::OutputFitName ? 2u : 6u));
 		if (desc.passes.size() != passCount) return false;
+		_vnFitPass = desc.name == "Bicubic" || desc.name == VnDirtyGraph::OutputFitName;
 		_vnOriginSlot = VnOriginSlot(desc.name);
-		const uint32_t zero[2 * 8]{};
+		const uint32_t zero[VnDirtyGraph::OriginWords * VnDirtyGraph::MaxNetworkPasses]{};
 		const D3D11_BUFFER_DESC buffer{
 			.ByteWidth = sizeof(zero),
 			.Usage = D3D11_USAGE_IMMUTABLE,
@@ -87,7 +89,6 @@ bool EffectDrawer::Initialize(
 			Logger::Get().ComError("创建 VN GPU 调度默认原点 SRV 失败", hr);
 			return false;
 		}
-		_vnIndirectFirstPass = desc.name == "Bicubic" ? 6 : 0;
 	}
 
 	SIZE inputSize{};
@@ -237,8 +238,9 @@ void EffectDrawer::Draw(EffectsProfiler& profiler) const noexcept {
 bool EffectDrawer::DrawIndirect(
 	ID3D11Buffer* arguments, ID3D11ShaderResourceView* origins, uint32_t firstPass
 ) const noexcept {
-	if (!SupportsVnIndirect() || !arguments || !origins || firstPass != _vnIndirectFirstPass
-		|| _dispatches.size() > 8u - firstPass) {
+	if (!SupportsVnIndirect() || !arguments || !origins || _vnFitPass != (firstPass != 0)
+		|| firstPass > VnDirtyGraph::MaxNetworkPasses
+		|| _dispatches.size() > (_vnFitPass ? VnDirtyGraph::MaxFitPasses : VnDirtyGraph::MaxNetworkPasses)) {
 		return false;
 	}
 
@@ -253,7 +255,8 @@ bool EffectDrawer::DrawIndirect(
 	origins->GetDesc(&view);
 	if (view.Format != DXGI_FORMAT_R32_TYPELESS || view.ViewDimension != D3D11_SRV_DIMENSION_BUFFEREX
 		|| !(view.BufferEx.Flags & D3D11_BUFFEREX_SRV_FLAG_RAW)
-		|| view.BufferEx.FirstElement != 0 || view.BufferEx.NumElements < endPass * 2) {
+		|| view.BufferEx.FirstElement != firstPass * VnDirtyGraph::OriginWords
+		|| view.BufferEx.NumElements < PassCount() * VnDirtyGraph::OriginWords) {
 		return false;
 	}
 
