@@ -33,7 +33,18 @@ void StepTimer::Initialize(float minFrameRate, std::optional<float> maxFrameRate
 // ────────▼─────────┬────────┬──────▼─────────
 //    wait │ capture │ render │ wait │ capture
 //
-StepTimerStatus StepTimer::WaitForNextFrame(bool waitMsgForNewFrame, bool& fpsUpdated, HANDLE externalRead) noexcept {
+static StepTimerStatus FrameStatus(Graphics::FrameWake reason,
+	StepTimerStatus fallback = StepTimerStatus::WaitingForNewFrame) noexcept {
+	switch (reason) {
+	case Graphics::FrameWake::Stop: return StepTimerStatus::Stop;
+	case Graphics::FrameWake::Failure: return StepTimerStatus::WaitFailed;
+	case Graphics::FrameWake::External: return StepTimerStatus::ExternalFrameRead;
+	default: return fallback;
+	}
+}
+
+StepTimerStatus StepTimer::WaitForNextFrame(bool waitMsgForNewFrame, bool& fpsUpdated,
+	HANDLE stopEvent, HANDLE externalRead, DWORD firstWaitMs) noexcept {
 	fpsUpdated = false;
 
 	if (externalRead && WaitForSingleObject(externalRead, 0) == WAIT_OBJECT_0) {
@@ -45,7 +56,7 @@ StepTimerStatus StepTimer::WaitForNextFrame(bool waitMsgForNewFrame, bool& fpsUp
 	if (_thisFrameStartTime == time_point<steady_clock>{}) {
 		// 等待第一帧，无需更新 FPS
 		if (waitMsgForNewFrame) {
-			WaitMessage();
+			return FrameStatus(Graphics::WaitForFrame(stopEvent, externalRead, nullptr, firstWaitMs));
 		}
 
 		return StepTimerStatus::WaitingForNewFrame;
@@ -62,26 +73,16 @@ StepTimerStatus StepTimer::WaitForNextFrame(bool waitMsgForNewFrame, bool& fpsUp
 	fpsUpdated = _UpdateFPS(_nextFrameStartTime);
 
 	if (delta < _minInterval) {
-		if (_WaitForMsgAndTimer(_minInterval - delta, externalRead)) {
-			return StepTimerStatus::ExternalFrameRead;
-		}
-		return StepTimerStatus::WaitingForFPSLimiter;
+		return FrameStatus(_WaitForMsgAndTimer(_minInterval - delta, stopEvent, externalRead),
+			StepTimerStatus::WaitingForFPSLimiter);
 	}
 
-	// 有的捕获方法当有新帧时会有消息到达
+	// Keep the existing FPS heartbeat even when the source is static.
 	if (waitMsgForNewFrame) {
 		if (_HasMaxInterval()) {
-			if (_WaitForMsgAndTimer(_maxInterval - delta, externalRead)) {
-				return StepTimerStatus::ExternalFrameRead;
-			}
-		} else {
-			// 没有最小帧率限制则只需等待消息。为了及时更新 FPS，每次等待 500ms
-			const DWORD result = MsgWaitForMultipleObjectsEx(externalRead ? 1 : 0,
-				externalRead ? &externalRead : nullptr, 500, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-			if (externalRead && result == WAIT_OBJECT_0) {
-				return StepTimerStatus::ExternalFrameRead;
-			}
+			return FrameStatus(_WaitForMsgAndTimer(_maxInterval - delta, stopEvent, externalRead));
 		}
+		return FrameStatus(Graphics::WaitForFrame(stopEvent, externalRead, nullptr, 500));
 	}
 
 	return StepTimerStatus::WaitingForNewFrame;
@@ -104,7 +105,8 @@ void StepTimer::PrepareForRender() noexcept {
 	_UpdateFPS(steady_clock::now());
 }
 
-bool StepTimer::_WaitForMsgAndTimer(std::chrono::nanoseconds time, HANDLE externalRead) noexcept {
+Graphics::FrameWake StepTimer::_WaitForMsgAndTimer(
+	std::chrono::nanoseconds time, HANDLE stopEvent, HANDLE externalRead) noexcept {
 	if (_sleepToDeadline || time > 1ms) {
 		if (!_hTimer) {
 			_hTimer.reset(CreateWaitableTimerEx(nullptr, nullptr,
@@ -118,22 +120,14 @@ bool StepTimer::_WaitForMsgAndTimer(std::chrono::nanoseconds time, HANDLE extern
 		const auto delay = _sleepToDeadline ? time : time - 1ms;
 		LARGE_INTEGER liDueTime{ .QuadPart = -std::max<int64_t>(1, ceil<TimerTick>(delay).count()) };
 		if (_hTimer && SetWaitableTimerEx(_hTimer.get(), &liDueTime, 0, NULL, NULL, 0, 0)) {
-			// 新消息到达则中止等待
-			const HANDLE handles[]{ _hTimer.get(), externalRead };
-			const DWORD result = MsgWaitForMultipleObjectsEx(externalRead ? 2 : 1, handles,
-				INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-			return externalRead && result == WAIT_OBJECT_0 + 1;
+			return Graphics::WaitForFrame(stopEvent, externalRead, _hTimer.get(), INFINITE);
 		}
 
 		const auto timeout = std::clamp<int64_t>(ceil<milliseconds>(time).count(), 1, INFINITE - 1);
-		const DWORD result = MsgWaitForMultipleObjectsEx(externalRead ? 1 : 0, externalRead ? &externalRead : nullptr,
-			DWORD(timeout), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-		return externalRead && result == WAIT_OBJECT_0;
-	} else {
-		// 剩余时间在 1ms 以内则“忙等待”
-		Sleep(0);
+		return Graphics::WaitForFrame(stopEvent, externalRead, nullptr, DWORD(timeout));
 	}
-	return false;
+	Sleep(0);
+	return Graphics::FrameWake::Deadline;
 }
 
 // FPS 更新时返回 true

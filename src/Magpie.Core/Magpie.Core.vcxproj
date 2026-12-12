@@ -113,6 +113,7 @@
     <ClInclude Include="pch.h" />
     <ClInclude Include="ScalingWindow.h" />
     <ClInclude Include="SrcTracker.h" />
+    <ClInclude Include="RenderThreadLink.h" />
     <ClInclude Include="StepTimer.h" />
     <ClInclude Include="AdaptivePresenter.h" />
     <ClInclude Include="TextureHelper.h" />

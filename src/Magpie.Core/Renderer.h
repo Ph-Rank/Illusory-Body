@@ -9,6 +9,7 @@
 #include "PresenterBase.h"
 #include "ScalingRuntime.h"
 #include "StepTimer.h"
+#include "RenderThreadLink.h"
 #include "VnSharedViewport.h"
 
 namespace Magpie {
@@ -134,6 +135,7 @@ private:
 		std::wstring& screenshotFileName
 	) noexcept;
 
+	static winrt::fire_and_forget _HideCaptureCursor(uint32_t runId) noexcept;
 	static LRESULT CALLBACK _LowLevelKeyboardHook(int nCode, WPARAM wParam, LPARAM lParam);
 
 	// 只能由前台线程访问
@@ -240,7 +242,7 @@ private:
 	winrt::com_ptr<ID3D11Buffer> _dynamicCB;
 
 	// 用于防止截图时退出
-	uint32_t _pendingScreenshotCount = 0;
+	Graphics::RenderJobs _jobs;
 
 	// 可由所有线程访问
 	std::atomic<uint64_t> _sharedTextureMutexKey = 0;
@@ -248,11 +250,9 @@ private:
 	std::atomic<bool> _measurePlayerProcessing = false;
 	std::atomic<uint32_t> _playerProcessingUs = 0;
 
-	// INVALID_HANDLE_VALUE 表示后端初始化失败
-	std::atomic<HANDLE> _sharedTextureHandle{ NULL };
-	std::atomic<bool> _backendInitialized = false;
+	Graphics::RenderThreadLink _backendLink;
 	std::atomic<bool> _detachedFrameReady = false;
-	// 下面四个成员由 _sharedTextureHandle 同步
+	// Published with the initial backend reply.
 	winrt::Windows::System::DispatcherQueue _backendThreadDispatcher{ nullptr };
 	ScalingError _backendInitError = ScalingError::NoError;
 	std::vector<EffectDesc> _effectDescs;

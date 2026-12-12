@@ -1,4 +1,5 @@
 #pragma once
+#include "RenderThreadLink.h"
 
 namespace Magpie {
 
@@ -6,7 +7,9 @@ enum class StepTimerStatus {
 	WaitingForNewFrame,
 	WaitingForFPSLimiter,
 	ExternalFrameRead,
-	ForceNewFrame
+	ForceNewFrame,
+	Stop,
+	WaitFailed
 };
 
 class StepTimer {
@@ -18,7 +21,8 @@ public:
 
 	void Initialize(float minFrameRate, std::optional<float> maxFrameRate, bool sleepToDeadline = false) noexcept;
 
-	StepTimerStatus WaitForNextFrame(bool waitMsgForNewFrame, bool& fpsUpdated, HANDLE externalRead = nullptr) noexcept;
+	StepTimerStatus WaitForNextFrame(bool waitMsgForNewFrame, bool& fpsUpdated,
+		HANDLE stopEvent, HANDLE externalRead, DWORD firstWaitMs) noexcept;
 
 	void PrepareForRender() noexcept;
 
@@ -35,7 +39,7 @@ private:
 	bool _HasMinInterval() const noexcept;
 	bool _HasMaxInterval() const noexcept;
 
-	bool _WaitForMsgAndTimer(std::chrono::nanoseconds time, HANDLE externalRead) noexcept;
+	Graphics::FrameWake _WaitForMsgAndTimer(std::chrono::nanoseconds time, HANDLE stopEvent, HANDLE externalRead) noexcept;
 
 	bool _UpdateFPS(std::chrono::time_point<std::chrono::steady_clock> now) noexcept;
 

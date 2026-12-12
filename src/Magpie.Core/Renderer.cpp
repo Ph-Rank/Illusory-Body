@@ -52,6 +52,9 @@ static EffectDesc lanczosFitDesc;
 static EffectDesc vnOutputFitDesc;
 static constexpr DWORD SharedTextureWaitMilliseconds = 1500;
 static constexpr DWORD RenderFenceWaitMilliseconds = 5000;
+// Limit only control operations, never the interval between captured frames.
+static constexpr DWORD BackendStartupWaitMilliseconds = 60000;
+static constexpr DWORD BackendResizeWaitMilliseconds = 15000;
 
 void Renderer::CaptureFenceAge::Record(int64_t capture, int64_t fence) noexcept {
 	if (capture > 0 && capture == latestQpc) {
@@ -100,19 +103,8 @@ Renderer::~Renderer() noexcept {
 	_hKeyboardHook.reset();
 
 	if (_backendThread.joinable()) {
-		const HANDLE hThread = _backendThread.native_handle();
-
-		if (!wil::handle_wait(hThread, 0)) {
-			const DWORD threadId = GetThreadId(_backendThread.native_handle());
-
-			// 持续尝试直到 _backendThread 创建了消息队列
-			while (!PostThreadMessage(threadId, WM_QUIT, 0, 0)) {
-				if (wil::handle_wait(hThread, 1)) {
-					break;
-				}
-			}
-		}
-		
+		// Works even if startup has not yet created a Win32 message queue.
+		_backendLink.Stop();
 		_backendThread.join();
 	}
 }
@@ -161,15 +153,26 @@ ScalingError Renderer::Initialize(HWND hwndAttach, OverlayOptions& overlayOption
 		}
 	}
 	Logger::Get().Info(detached ? "Starting detached capture and effects" : "Starting renderer frontend and backend");
-	_backendThread = std::thread(&Renderer::_BackendThreadProc, this);
-
-	if (detached) {
-		_backendInitialized.wait(false, std::memory_order_acquire);
-		if (_sharedTextureHandle.load(std::memory_order_acquire) == INVALID_HANDLE_VALUE) {
-			return _backendInitError == ScalingError::NoError ? ScalingError::ScalingFailedGeneral : _backendInitError;
-		}
-		return ScalingError::NoError;
+	if (!_backendLink.Initialize()) {
+		Logger::Get().Win32Error("Create renderer synchronization events");
+		return ScalingError::ScalingFailedGeneral;
 	}
+	try {
+		_backendThread = std::thread(&Renderer::_BackendThreadProc, this);
+	} catch (const std::exception& ex) {
+		Logger::Get().Error(fmt::format("Start renderer backend: {}", ex.what()));
+		return ScalingError::ScalingFailedGeneral;
+	}
+
+	const auto waitForStartup = [this](HANDLE& texture) {
+		const auto status = _backendLink.Receive(_backendThread.native_handle(), BackendStartupWaitMilliseconds, texture);
+		if (SUCCEEDED(status)) return ScalingError::NoError;
+		Logger::Get().ComError("Wait for renderer startup", status);
+		return status == E_FAIL && _backendInitError != ScalingError::NoError ?
+			_backendInitError : ScalingError::ScalingFailedGeneral;
+	};
+	HANDLE sharedTextureHandle{};
+	if (detached) return waitForStartup(sharedTextureHandle);
 
 	if (!_frontendResources.Initialize(true)) {
 		Logger::Get().Error("初始化前端资源失败");
@@ -194,13 +197,8 @@ ScalingError Renderer::Initialize(HWND hwndAttach, OverlayOptions& overlayOption
 	}
 
 	Logger::Get().Info("Presenter initialized; waiting for backend texture");
-	_sharedTextureHandle.wait(NULL, std::memory_order_relaxed);
-	const HANDLE sharedTextureHandle = _sharedTextureHandle.load(std::memory_order_acquire);
-	if (sharedTextureHandle == INVALID_HANDLE_VALUE) {
-		Logger::Get().Error("后端初始化失败");
-		// 一般的错误不会设置 _backendInitError
-		return _backendInitError == ScalingError::NoError ? ScalingError::ScalingFailedGeneral : _backendInitError;
-	}
+	if (const auto result = waitForStartup(sharedTextureHandle); result != ScalingError::NoError) return result;
+	if (!sharedTextureHandle) return ScalingError::ScalingFailedGeneral;
 
 	// 获取共享纹理
 	HRESULT hr = _frontendResources.GetD3DDevice()->OpenSharedResource(
@@ -309,15 +307,11 @@ winrt::fire_and_forget Renderer::TakeScreenshot(
 	uint32_t outputIdx
 ) noexcept {
 	const bool player = ScalingWindow::Get().Options().playerView != VnPlayerView::None;
-	co_await _backendThreadDispatcher;
-
-	// 必须在后端线程修改 _pendingScreenshotCount
-	++_pendingScreenshotCount;
-
-	// 确保即使协程出了问题也能恢复 _pendingScreenshotCount
-	auto se = wil::scope_exit([&] {
-		--_pendingScreenshotCount;
-	});
+	// Reserve before switching threads. Closing the player immediately
+	// after a click must not abandon an already accepted screenshot.
+	if (!_jobs.Begin()) co_return;
+	auto finished = wil::scope_exit([this] { _jobs.Finish(); });
+	if (!(co_await _backendThreadDispatcher)) co_return;
 
 	// Resolve the final output on the rendering thread, where the effect
 	// chain can be resized or reconfigured without racing the toolbar.
@@ -362,16 +356,26 @@ winrt::fire_and_forget Renderer::TakeScreenshot(
 }
 
 void Renderer::CaptureSourceSnapshot(CaptureSnapshotCallback callback) noexcept {
+	if (!_jobs.Begin()) {
+		callback(nullptr);
+		return;
+	}
 	if (!_backendThreadDispatcher.TryEnqueue([this, callback]() {
 		_ReadSourceSnapshot(callback);
 	})) {
+		_jobs.Finish();
 		callback(nullptr);
 	}
 }
 
 void Renderer::ToggleComparison(ComparisonViewCallback callback) noexcept {
+	if (!_jobs.Begin()) {
+		callback(ComparisonView::Unavailable);
+		return;
+	}
 	if (!_backendThreadDispatcher.TryEnqueue([this, callback]() {
-		if (_renderFailed.load()) {
+		const auto done = wil::scope_exit([this] { _jobs.Finish(); });
+		if (_renderFailed.load() || _backendLink.Stopping()) {
 			callback(ComparisonView::Unavailable);
 			return;
 		}
@@ -394,16 +398,16 @@ void Renderer::ToggleComparison(ComparisonViewCallback callback) noexcept {
 		PostMessageW(ScalingWindow::Get().Handle(), CommonSharedConstants::WM_FRONTEND_RENDER, 0, 0);
 		callback(_comparisonDrawer ? ComparisonView::Bilinear : ComparisonView::Enhanced);
 	})) {
+		_jobs.Finish();
 		callback(ComparisonView::Unavailable);
 	}
 }
 
 winrt::fire_and_forget Renderer::_ReadSourceSnapshot(CaptureSnapshotCallback callback) noexcept {
-	++_pendingScreenshotCount;
 	std::unique_ptr<CaptureSnapshot> snapshot;
 	auto complete = wil::scope_exit([&] {
-		--_pendingScreenshotCount;
 		callback(std::move(snapshot));
+		_jobs.Finish();
 	});
 
 	ID3D11Texture2D* source = _frameSource ? _frameSource->GetOutput() : nullptr;
@@ -442,8 +446,7 @@ winrt::fire_and_forget Renderer::_ReadSourceSnapshot(CaptureSnapshotCallback cal
 	}
 	context->Flush();
 	const bool ready = co_await winrt::resume_on_signal(finished.get(), std::chrono::seconds(2));
-	co_await _backendThreadDispatcher;
-	if (!ready || FAILED(Graphics::CheckFence(1, fence->GetCompletedValue(), device))) {
+	if (!(co_await _backendThreadDispatcher) || !ready || FAILED(Graphics::CheckFence(1, fence->GetCompletedValue(), device))) {
 		co_return;
 	}
 
@@ -593,42 +596,36 @@ bool Renderer::OnResize() noexcept {
 		return false;
 	}
 
-	_sharedTextureHandle.store(NULL, std::memory_order_relaxed);
-
 	if (!_backendThreadDispatcher.TryEnqueue([this]() {
+		std::optional<HANDLE> reply;
+		const auto complete = wil::scope_exit([&] { _backendLink.Publish(reply); });
+		if (_backendLink.Stopping() || _renderFailed.load()) return;
 		ID3D11Texture2D* outputTexture = _ResizeEffects();
 		if (!outputTexture) {
 			_StopOnRenderFailure("Resize the effect chain", E_FAIL);
-			_sharedTextureHandle.store(INVALID_HANDLE_VALUE, std::memory_order_relaxed);
-			_sharedTextureHandle.notify_one();
 			return;
 		}
 
 		HANDLE sharedHandle = _CreateSharedTexture(outputTexture);
 		if (!sharedHandle) {
 			_StopOnRenderFailure("Create the resized shared texture", E_FAIL);
-			_sharedTextureHandle.store(INVALID_HANDLE_VALUE, std::memory_order_relaxed);
-			_sharedTextureHandle.notify_one();
 			return;
 		}
 
 		_sharedTextureMutexKey.store(0, std::memory_order_relaxed);
-
-		// 渲染完成再通知前端防止黑屏。前端会自动执行渲染，因此无需发送 WM_FRONTEND_RENDER
+		// Publish the replacement after the first redraw, including when
+		// a static source will not deliver another frame.
 		_BackendRender(outputTexture, true);
-
-		_sharedTextureHandle.store(_renderFailed.load() ? INVALID_HANDLE_VALUE : sharedHandle, std::memory_order_release);
-		_sharedTextureHandle.notify_one();
+		if (!_renderFailed.load()) reply = sharedHandle;
 	})) {
 		_StopOnRenderFailure("Queue a renderer resize", E_FAIL);
 		return false;
 	}
 
-	// 等待后端更改分辨率和渲染
-	_sharedTextureHandle.wait(NULL, std::memory_order_relaxed);
-	// 将三个成员同步到前端线程
-	const HANDLE sharedTextureHandle = _sharedTextureHandle.load(std::memory_order_acquire);
-	if (sharedTextureHandle == INVALID_HANDLE_VALUE) {
+	HANDLE sharedTextureHandle{};
+	const auto status = _backendLink.Receive(_backendThread.native_handle(), BackendResizeWaitMilliseconds, sharedTextureHandle);
+	if (FAILED(status) || !sharedTextureHandle) {
+		_StopOnRenderFailure("Wait for resized texture", FAILED(status) ? status : E_UNEXPECTED);
 		return false;
 	}
 
@@ -1371,37 +1368,34 @@ void Renderer::_BackendThreadProc() noexcept {
 	SetThreadDescription(GetCurrentThread(), L"Magpie-缩放后端线程");
 #endif
 
-	winrt::init_apartment(winrt::apartment_type::single_threaded);
+	try {
+		winrt::init_apartment(winrt::apartment_type::single_threaded);
+	} catch (const winrt::hresult_error& error) {
+		Logger::Get().ComError("Initialize the renderer apartment", error.code());
+		_backendLink.Publish(std::nullopt);
+		return;
+	}
+	if (_backendLink.Stopping()) return;
 	if (ScalingWindow::Get().Options().IsVnMeasureEnabled()) {
 		_vnTimings.emplace();
 	}
 
 	const auto previewHandle = _InitBackend();
-	_sharedTextureHandle.store(previewHandle.value_or(INVALID_HANDLE_VALUE), std::memory_order_release);
-	_sharedTextureHandle.notify_one();
-	_backendInitialized.store(true, std::memory_order_release);
-	_backendInitialized.notify_one();
-	if (previewHandle) {
-		Logger::Get().Info("Backend texture and capture are ready");
-	} else {
+	_backendLink.Publish(previewHandle);
+	if (!previewHandle) {
 		_frameSource.reset();
-
-		// 即使失败也要创建消息循环，否则前端线程将一直等待
-		MSG msg;
-		while (GetMessage(&msg, NULL, 0, 0)) {
-			DispatchMessage(&msg);
-		}
 		return;
 	}
+	Logger::Get().Info("Backend texture and capture are ready");
 
 	auto se = wil::scope_exit([this] {
-		// 等待截图完成
-		MSG msg;
-		while (_pendingScreenshotCount != 0) {
-			// 必须处理消息队列，否则协程无法执行
-			WaitMessage();
-
-			while (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE)) {
+		_jobs.Close();
+		// Service accepted coroutines. A rejected dispatcher switch can also
+		// finish on a pool thread, so do not depend on one last window message.
+		while (_jobs.Pending()) {
+			MsgWaitForMultipleObjectsEx(0, nullptr, 25, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+			MSG msg;
+			while (_jobs.Pending() && PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
 				DispatchMessage(&msg);
 			}
 		}
@@ -1449,42 +1443,34 @@ void Renderer::_BackendThreadProc() noexcept {
 		_frameSource->WaitType() == FrameSourceWaitType::WaitForMessage;
 	_gateDetachedEffectsOnConsumer = waitMsgForNewFrame && bool(ScalingWindow::Get().Options().detachedOutput);
 	const uint32_t firstTimeout = ScalingWindow::Get().Options().firstCaptureTimeoutMs;
-	UINT_PTR firstCaptureTimer = 0;
-	if (waitMsgForNewFrame && firstTimeout) {
-		// A message-based source may never wake the initial WaitMessage.
-		firstCaptureTimer = SetTimer(nullptr, 0, firstTimeout, nullptr);
-		if (!firstCaptureTimer) {
-			Logger::Get().Win32Error("Could not arm the first capture frame timer");
-		}
-	}
-	const auto cancelFirstTimer = [&] {
-		if (const UINT_PTR timer = std::exchange(firstCaptureTimer, 0)) {
-			KillTimer(nullptr, timer);
-		}
-	};
-	const auto releaseTimer = wil::scope_exit([&] { cancelFirstTimer(); });
-	bool firstCaptureExpired = false;
+	// Only the first picture has a deadline. An opening black frame proves
+	// that capture is live and may legitimately wait for user input.
+	ULONGLONG firstDeadline = waitMsgForNewFrame && firstTimeout ? GetTickCount64() + firstTimeout : 0;
 
 	MSG msg;
-	while (true) {
+	while (!_backendLink.Stopping()) {
+		const auto now = GetTickCount64();
+		const DWORD firstWait = !firstDeadline ? INFINITE :
+			now >= firstDeadline ? 0 : DWORD(firstDeadline - now);
 		bool fpsUpdated = false;
 		const bool needReadNotification = _detachedSlotOccupied || bool(_externalPendingOutput);
 		HANDLE readEvent = needReadNotification && _externalTexture ? _externalTexture->ConsumedEvent() : nullptr;
 		stepTimerStatus = _stepTimer.WaitForNextFrame(
 			waitMsgForNewFrame && stepTimerStatus != StepTimerStatus::WaitingForFPSLimiter &&
 				stepTimerStatus != StepTimerStatus::ExternalFrameRead,
-			fpsUpdated, readEvent
+			fpsUpdated, _backendLink.StopEvent(), readEvent, firstWait
 		);
+		if (stepTimerStatus == StepTimerStatus::Stop) return;
+		if (stepTimerStatus == StepTimerStatus::WaitFailed) {
+			_StopOnRenderFailure("Wait for the next frame", HRESULT_FROM_WIN32(GetLastError()));
+			return;
+		}
 
 		while (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE)) {
 			if (msg.message == WM_QUIT) {
 				return;
 			}
-			if (firstCaptureTimer && !msg.hwnd && msg.message == WM_TIMER && msg.wParam == firstCaptureTimer) {
-				firstCaptureExpired = true;
-				cancelFirstTimer();
-				continue;
-			}
+			if (_backendLink.Stopping()) return;
 			DispatchMessage(&msg);
 		}
 
@@ -1511,15 +1497,14 @@ void Renderer::_BackendThreadProc() noexcept {
 		FrameSourceState frameState = _frameSource->Update();
 		if (frameState == FrameSourceState::NewFrame) {
 			_waitingForCapturedFrame = false;
-			cancelFirstTimer();
+			firstDeadline = 0;
 		} else if (frameState == FrameSourceState::BlackOpening) {
 			// The capture channel is live. A dark prologue may wait for input.
-			cancelFirstTimer();
-		} else if (frameState == FrameSourceState::Waiting && firstCaptureExpired) {
+			firstDeadline = 0;
+		} else if (frameState == FrameSourceState::Waiting && firstDeadline && GetTickCount64() >= firstDeadline) {
 			Logger::Get().Error("Timed out waiting for the first captured frame");
 			frameState = FrameSourceState::Error;
 		}
-		firstCaptureExpired = false;
 		if (_vnTimings) {
 			++_vnTimings->sourceUpdates;
 			_vnTimings->newFrames += frameState == FrameSourceState::NewFrame;
@@ -1565,11 +1550,8 @@ void Renderer::_BackendThreadProc() noexcept {
 		}
 		case FrameSourceState::Error:
 			// 捕获出错，退出缩放
+			_renderFailed.store(true);
 			_QueueScalingFailure(ScalingError::CaptureFailed);
-
-			while (GetMessage(&msg, NULL, 0, 0)) {
-				DispatchMessage(&msg);
-			}
 			return;
 		}
 	}
@@ -2226,8 +2208,7 @@ winrt::IAsyncOperation<int> Renderer::_TakeScreenshotImpl(
 	// 转到后台等待 GPU 以防止卡顿
 	co_await winrt::resume_background();
 	const DWORD waited = WaitForSingleObject(localFenceEvent.get(), RenderFenceWaitMilliseconds);
-	co_await _backendThreadDispatcher;
-	if (waited != WAIT_OBJECT_0 || FAILED(Graphics::CheckFence(1, localFence->GetCompletedValue(), d3dDevice))) {
+	if (!(co_await _backendThreadDispatcher) || waited != WAIT_OBJECT_0 || FAILED(Graphics::CheckFence(1, localFence->GetCompletedValue(), d3dDevice))) {
 		Logger::Get().Error("The screenshot GPU copy did not complete");
 		co_return (int)TakeScreenshotResult::InternalError;
 	}
@@ -2296,6 +2277,23 @@ winrt::IAsyncOperation<int> Renderer::_TakeScreenshotImpl(
 	co_return (int)TakeScreenshotResult::Success;
 }
 
+winrt::fire_and_forget Renderer::_HideCaptureCursor(uint32_t runId) noexcept {
+	if (ScalingWindow::RunId() != runId || !ScalingWindow::Get().Handle()) co_return;
+	const auto dispatcher = ScalingWindow::Dispatcher();
+	{
+		auto& renderer = ScalingWindow::Get().Renderer();
+		renderer._cursorDrawer.IsCursorVisible(false);
+		renderer._FrontendRender();
+	}
+	co_await 200ms;
+	if (!(co_await dispatcher) || ScalingWindow::RunId() != runId || !ScalingWindow::Get().Handle()) co_return;
+	auto& renderer = ScalingWindow::Get().Renderer();
+	if (!renderer._cursorDrawer.IsCursorVisible()) {
+		renderer._cursorDrawer.IsCursorVisible(true);
+		renderer._FrontendRender();
+	}
+}
+
 // 监听 PrintScreen 实现截屏时隐藏光标
 LRESULT CALLBACK Renderer::_LowLevelKeyboardHook(int nCode, WPARAM wParam, LPARAM lParam) {
 	if (nCode != HC_ACTION || wParam != WM_KEYDOWN) {
@@ -2305,24 +2303,8 @@ LRESULT CALLBACK Renderer::_LowLevelKeyboardHook(int nCode, WPARAM wParam, LPARA
 	KBDLLHOOKSTRUCT* info = (KBDLLHOOKSTRUCT*)lParam;
 	if (info->vkCode == VK_SNAPSHOT) {
 		// 为了缩短钩子处理时间，异步执行所有逻辑
-		ScalingWindow::Dispatcher().TryEnqueue([]() -> winrt::fire_and_forget {
-			// 暂时隐藏光标
-			Renderer& renderer = ScalingWindow::Get().Renderer();
-			renderer._cursorDrawer.IsCursorVisible(false);
-			renderer._FrontendRender();
-
-			const uint32_t runId = ScalingWindow::RunId();
-
-			winrt::DispatcherQueue dispatcher = ScalingWindow::Dispatcher();
-			co_await 200ms;
-			co_await dispatcher;
-
-			if (ScalingWindow::RunId() == runId &&
-				!renderer._cursorDrawer.IsCursorVisible()
-			) {
-				renderer._cursorDrawer.IsCursorVisible(true);
-				renderer._FrontendRender();
-			}
+		ScalingWindow::Dispatcher().TryEnqueue([runId = ScalingWindow::RunId()] {
+			_HideCaptureCursor(runId);
 		});
 	}
 

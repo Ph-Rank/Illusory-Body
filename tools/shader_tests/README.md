@@ -101,7 +101,7 @@ It needs only MSVC and the Windows SDK. It opens no windows and captures no desk
 
 ```powershell
 New-Item -ItemType Directory -Force work/shader_tests | Out-Null
-cl.exe /nologo /utf-8 /std:c++20 /O2 /EHsc /W4 /WX /permissive- /Fo:work/shader_tests/GpuFrameTests.obj /Fe:work/shader_tests/GpuFrameTests.exe tools/shader_tests/GpuFrameTests.cpp /link D3D11.lib DXGI.lib
+cl.exe /nologo /utf-8 /std:c++20 /O2 /EHsc /W4 /WX /permissive- /Fowork/shader_tests/GpuFrameTests.obj /Fework/shader_tests/GpuFrameTests.exe tools/shader_tests/GpuFrameTests.cpp /link D3D11.lib DXGI.lib
 if ($LASTEXITCODE) { throw "Compilation failed" }
 & .\work\shader_tests\GpuFrameTests.exe
 if ($LASTEXITCODE) { throw "Hardware transfer failed" }
@@ -118,3 +118,23 @@ the two GPU fences and the keyed texture exchange. Readback and validation
 happen after the timer stops. These microseconds measure only this synthetic
 transfer. Shader inference, capture, compositor latency and input require
 separate measurements.
+
+## Render worker coordination
+
+From the same Developer PowerShell, restore the solution's WIL dependency
+first. This test also works without a display or D3D device.
+
+~~~powershell
+New-Item -ItemType Directory -Force work/shader_tests | Out-Null
+$wil = (Get-ChildItem -Directory packages/Microsoft.Windows.ImplementationLibrary.* | Sort-Object Name -Descending | Select-Object -First 1).FullName + '/include'
+cl.exe /nologo /utf-8 /std:c++20 /O2 /EHsc /W4 /WX /permissive- /DNOMINMAX /DUNICODE /D_UNICODE /Isrc/Magpie.Core /I"$wil" /Fowork/shader_tests/RenderThreadTests.obj /Fework/shader_tests/RenderThreadTests.exe tools/shader_tests/RenderThreadTests.cpp /link User32.lib
+if ($LASTEXITCODE) { throw "Compilation failed" }
+& .\work\shader_tests\RenderThreadTests.exe
+if ($LASTEXITCODE) { throw "Render thread tests failed" }
+~~~
+
+This exercises the production wait and job admission code with real Win32
+threads and handles. It checks 5,000 consecutive exchanges, an empty detached
+reply, a worker exiting without a reply, a late reply after timeout, concurrent
+shutdown, and pending messages that have already been peeked. Resize and
+screenshot behavior in a live application require a separate test.
