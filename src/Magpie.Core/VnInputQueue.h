@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "VnPointerRelay.h"
+#include "VnMouseButtons.h"
 #include <array>
 #include <atomic>
 
@@ -93,33 +94,42 @@ public:
 	bool empty() const noexcept { return _size == 0; }
 	const Report& front() const noexcept { return _data[_head]; }
 
+	struct Timing {
+		ULONGLONG deadline;
+		bool tap = false;
+
+		// A transaction too close to expiry must not enter a native
+		// dispatch slot. A late rejection there would cancel younger input.
+		bool Expired(ULONGLONG now) const noexcept {
+			return now > deadline || (tap && deadline - now < VnPointerRelay::LocalButtonAckGrace);
+		}
+	};
+
 	// Only adjacent, matching edges constitute a delayed tap. A motion,
 	// another button, a new owner or a direct edge keeps the short deadline.
-	// The consumer still revalidates the live projection and both native hits.
-	ULONGLONG FrontDeadline(bool allowTap) const noexcept {
+	Timing FrontTiming(bool allowTap) const noexcept {
 		const auto& first = front();
-		if (!first.localMouse) return first.enqueuedAt + VnPointerRelay::MaxPressAge;
-		const auto ordinary = first.enqueuedAt + VnPointerRelay::LocalMaxPressAge;
+		if (!first.localMouse) return {first.enqueuedAt + VnPointerRelay::MaxPressAge};
+		const Timing ordinary{first.enqueuedAt + VnPointerRelay::LocalMaxPressAge};
 		if (!allowTap || _size < 2 || first.originalButton) return ordinary;
+		const auto* button = FindButtonTransition(first.message, HIWORD(first.data));
+		if (!button || button->down != first.message) return ordinary;
 		const auto& second = _data[(_head + 1) % _data.size()];
-		if (second.originalButton || !SameRoute(first, second) || first.position.x != second.position.x ||
-			first.position.y != second.position.y || second.enqueuedAt < first.enqueuedAt || second.enqueuedAt > ordinary)
-			return ordinary;
-
-		UINT release = 0;
-		switch (first.message) {
-		case WM_LBUTTONDOWN: release = WM_LBUTTONUP; break;
-		case WM_RBUTTONDOWN: release = WM_RBUTTONUP; break;
-		case WM_MBUTTONDOWN: release = WM_MBUTTONUP; break;
-		case WM_XBUTTONDOWN:
-			if ((HIWORD(first.data) != XBUTTON1 && HIWORD(first.data) != XBUTTON2) ||
-				HIWORD(first.data) != HIWORD(second.data)) return ordinary;
-			release = WM_XBUTTONUP;
-			break;
-		default: return ordinary;
-		}
-		return second.message == release ? first.enqueuedAt + VnPointerRelay::LocalTapBudget : ordinary;
+		if (second.message != button->up || HIWORD(second.data) != button->data || second.originalButton ||
+			!SameRoute(first, second) || first.position.x != second.position.x || first.position.y != second.position.y ||
+			second.enqueuedAt < first.enqueuedAt || second.enqueuedAt > ordinary.deadline) return ordinary;
+		return {first.enqueuedAt + VnPointerRelay::LocalTapBudget, true};
 	}
+
+	bool DiscardExpiredTap(ULONGLONG now) noexcept {
+		if (empty()) return false;
+		const auto timing = FrontTiming(true);
+		if (!timing.tap || !timing.Expired(now)) return false;
+		pop_front();
+		pop_front();
+		return true;
+	}
+
 	void clear() noexcept { _head = _size = 0; }
 	void pop_front() noexcept {
 		_head = (_head + 1) % _data.size();

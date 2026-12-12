@@ -69,6 +69,7 @@
     <ClInclude Include="VnRelaySession.h" />
     <ClInclude Include="VnPressHits.h" />
     <ClInclude Include="VnInputQueue.h" />
+    <ClInclude Include="VnMouseButtons.h" />
     <ClInclude Include="VnNativeDelivery.h" />
     <ClInclude Include="VnShortcutAppearance.h" />
     <ClInclude Include="VnPlayerToolbar.h" />

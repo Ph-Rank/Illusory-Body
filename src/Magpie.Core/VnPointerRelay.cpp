@@ -3,6 +3,7 @@
 #include "VnPointerRelay.h"
 #include "VnInputCore.h"
 #include "VnInputQueue.h"
+#include "VnMouseButtons.h"
 #include "VnNativeDelivery.h"
 #include "VnShortcutAppearance.h"
 #include "Win32Helper.h"
@@ -351,36 +352,11 @@ private:
 	bool _active = false, _unavailable = false;
 };
 
-struct TrackableButton {
-	UINT down, up;
-	WORD data;
-	int virtualKey;
-	DWORD press, release;
-};
-
-constexpr TrackableButton TrackableButtons[] = {
-	{WM_LBUTTONDOWN, WM_LBUTTONUP, 0, VK_LBUTTON, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP},
-	{WM_RBUTTONDOWN, WM_RBUTTONUP, 0, VK_RBUTTON, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP},
-	{WM_MBUTTONDOWN, WM_MBUTTONUP, 0, VK_MBUTTON, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP},
-	{WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, VK_XBUTTON1, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP},
-	{WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON2, VK_XBUTTON2, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP},
-};
-
-const TrackableButton* TrackedButton(DWORD activity) noexcept {
-	for (const auto& button : TrackableButtons)
-		if (LOWORD(activity) == button.down && HIWORD(activity) == button.data) return &button;
-	return nullptr;
-}
-
-const TrackableButton* FindButtonTransition(UINT message, WORD data) noexcept {
-	for (const auto& button : TrackableButtons)
-		if ((message == button.down || message == button.up) && data == button.data) return &button;
-	return nullptr;
-}
-
-uint32_t ButtonBit(const TrackableButton& button) noexcept {
-	return 1u << (&button - TrackableButtons);
-}
+using InputCore::ButtonBit;
+using InputCore::FindButtonTransition;
+using InputCore::TrackableButton;
+using InputCore::TrackableButtons;
+using InputCore::TrackedButton;
 
 bool MatchesNativeInput(const Shared& state, DWORD hardware, DWORD deferred) noexcept {
 	return deferred ? state.physical == deferred && state.deferredPhysical == deferred :
@@ -957,8 +933,13 @@ struct Broker {
 	// the relay. This only admits hardware into an existing local queue.
 	// Native dispatch and direct edges still require a fresh publication.
 	bool CanBufferLocal(const View& view, ULONGLONG now) const noexcept {
+		// The oldest tap may expire while another is already down. Keep
+		// collecting a continuous burst in the bounded channel. Each tap
+		// still has its own expiry, independent of later arrivals.
+		const bool burst = (held || skippedPresses || state.channel.Waiting()) && mostRecentPress &&
+			now - mostRecentPress <= VnPointerRelay::LocalMaxPressAge;
 		if (!view.active || state.stop || !state.active || !view.time ||
-			(now > view.time && now - view.time > VnPointerRelay::LocalTapBudget) ||
+			(!burst && now > view.time && now - view.time > VnPointerRelay::LocalTapBudget) ||
 			view.layout != currentLayout || view.layout != state.layout ||
 			!lastLocal || !localCursorMaskUntil || !state.localGameCursorMasked || localDesktopExit ||
 			!LocalRouteAvailable(now) || !OwnsGameWindow(state.game) || GetForegroundWindow() != state.game ||
@@ -1834,7 +1815,11 @@ struct Broker {
 			return;
 		}
 		// Never schedule a desktop exit using an old picture boundary.
-		if (!view.IsFresh(now)) return;
+		// Give back the next hardware report if the player is unresponsive.
+		if (!view.IsFresh(now)) {
+			ReportPhysicalInput(WM_MOUSEMOVE);
+			return;
+		}
 		if (!MonitorFromPoint(visual, MONITOR_DEFAULTTONULL)) {
 			MONITORINFO monitor{sizeof(monitor)};
 			if (GetMonitorInfoW(MonitorFromPoint(visual, MONITOR_DEFAULTTONEAREST), &monitor)) {
@@ -2116,6 +2101,16 @@ struct Broker {
 		}
 		if (!view || !view->active || foreground != state.game ||
 			(!view->IsFresh(viewTime) && !(hardware && CanBufferLocal(*view, viewTime)))) {
+			if (hardware && lastLocal && view && view->active && !view->IsFresh(viewTime) &&
+				view->layout == currentLayout && foreground == state.game) {
+				// Revoke the stalled queue before handing control to Windows.
+				// A withheld down that never became native owes no Windows up.
+				const auto* button = FindButtonTransition(message, HIWORD(mouse.mouseData));
+				const bool unmatchedUp = button && message == button->up &&
+					((held | skippedPresses) & ButtonBit(*button)) && !state.buttonToRelease;
+				ReportPhysicalInput(message);
+				return unmatchedUp;
+			}
 			lastRemote.reset();
 			lastLocal.reset();
 			localStream.Reset();

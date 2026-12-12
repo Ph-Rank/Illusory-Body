@@ -247,17 +247,27 @@ void TestTapDeadlines() {
 		Check(queue.Push(down, false), "prime tap ring");
 		queue.pop_front();
 	}
-	Check(queue.Push(down, false) && queue.FrontDeadline(true) == ordinary, "open press retains its deadline");
-	Check(queue.Push(up, false) && queue.FrontDeadline(true) == extended &&
-		queue.FrontDeadline(false) == ordinary, "only a stable owner can drain a late completed tap");
+	Check(queue.Push(down, false) && queue.FrontTiming(true).deadline == ordinary, "open press retains its deadline");
+	Check(queue.Push(up, false) && queue.FrontTiming(true).deadline == extended &&
+		queue.FrontTiming(false).deadline == ordinary, "only a stable owner can drain a late completed tap");
 	queue.pop_front();
-	Check(queue.FrontDeadline(true) == up.enqueuedAt + Relay::LocalMaxPressAge, "release has no extra budget");
+	Check(queue.FrontTiming(true).deadline == up.enqueuedAt + Relay::LocalMaxPressAge, "release has no extra budget");
 
 	auto deadline = [&](Report press, Report release) {
 		queue.clear();
 		Check(queue.Push(press, false) && queue.Push(release, false), "enqueue tap policy inputs");
-		return queue.FrontDeadline(true);
+		return queue.FrontTiming(true).deadline;
 	};
+	for (const auto& a : TrackableButtons) {
+		for (const auto& b : TrackableButtons) {
+			Report start = down, finish = up;
+			start.message = a.down;
+			start.data = MAKELONG(0, a.data);
+			finish.message = b.up;
+			finish.data = MAKELONG(0, b.data);
+			Check(deadline(start, finish) == (&a == &b ? extended : ordinary), "pair only identical physical buttons");
+		}
+	}
 	for (int k = 0; k < 10; ++k) {
 		auto altered = up;
 		switch (k) {
@@ -274,10 +284,22 @@ void TestTapDeadlines() {
 		}
 		Check(deadline(down, altered) == ordinary, "reject a broken local tap");
 	}
+	// Queueing a younger tap must neither refresh the older one nor
+	// cause a failed delivery slot to discard the younger one.
+	const auto cutoff = extended - Relay::LocalButtonAckGrace;
+	Check(deadline(down, up) == extended && !queue.DiscardExpiredTap(cutoff), "ack budget inclusive");
+	auto later = down;
+	later.enqueuedAt += 140;
+	auto laterUp = later;
+	laterUp.message = WM_LBUTTONUP;
+	Check(queue.Push(later, false) && queue.Push(laterUp, false) &&
+		queue.DiscardExpiredTap(cutoff + 1) && !queue.empty() && queue.front().enqueuedAt == later.enqueuedAt &&
+		!queue.DiscardExpiredTap(cutoff + 1) && queue.FrontTiming(true).tap, "expire only the older tap");
+	Check(queue.DiscardExpiredTap(extended + 141) && queue.empty(), "no orphan release");
 	auto movement = up;
 	movement.message = WM_MOUSEMOVE;
 	Check(deadline(down, movement) == ordinary && queue.Push(up, false) &&
-		queue.FrontDeadline(true) == ordinary, "motion is a drag boundary");
+		queue.FrontTiming(true).deadline == ordinary, "motion is a drag boundary");
 	down.originalButton = true;
 	Check(deadline(down, up) == ordinary, "direct down cannot become a replay");
 	down.originalButton = false;
