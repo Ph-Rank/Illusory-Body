@@ -61,7 +61,7 @@ struct NativeDelivery {
 	}
 	void Refused(Step step, ULONGLONG now) noexcept {
 		if (receipt == Receipt::Pending && step == Step::Complete && tag && Press() &&
-			request.bufferedTap && request.unroutedHardwareSequence && now > request.deadline)
+			request.pairedRelease && request.unroutedHardwareSequence && now > request.deadline)
 			receipt = Receipt::ExpiredTap;
 	}
 

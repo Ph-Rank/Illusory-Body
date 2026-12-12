@@ -23,7 +23,8 @@ void Check(bool ok, const char* message) {
 }
 
 Report Event(UINT message, LONG n) {
-	return {{n, -n}, message, 0, 1, 9, false, ULONGLONG(n), true, 1};
+	return { .position = {n, -n}, .message = message, .physicalSequence = 1, .layout = 9,
+		.enqueuedAt = ULONGLONG(n), .localMouse = true, .unroutedHardwareSequence = 1 };
 }
 
 void TestPointerHandoff() {
@@ -278,12 +279,56 @@ void TestBacklog() {
 	Check(inbox.empty(), "inbox drained");
 }
 
+// Losing a move must not turn a drag that returned to its starting
+// pixel into a buffered tap. Exercise both sides of the handoff.
+void TestBacklogTapBoundary() {
+	constexpr auto limit = ReportChannel::Capacity - ReportChannel::ReleaseSlots;
+	enum class Path { Tap, ProducerRejectsMotion, ConsumerEvictsMotion };
+	for (const auto path : { Path::Tap, Path::ProducerRejectsMotion, Path::ConsumerEvictsMotion }) {
+		ReportChannel channel;
+		ReportInbox inbox;
+		const auto send = [&](UINT msg) {
+			return channel.Push(Event(msg, msg == WM_MOUSEMOVE ? 101 : 100), msg == WM_LBUTTONUP, false);
+		};
+		const auto drain = [&] {
+			Report e;
+			while (channel.Read(e)) Check(inbox.Push(e, false), "transfer burst");
+		};
+		if (path == Path::ProducerRejectsMotion) {
+			// Press takes the last ordinary slot, the up takes a reserved one.
+			for (unsigned i = 1; i < limit; ++i) Check(send(WM_MOUSEWHEEL), "prime channel");
+		}
+		Check(send(WM_LBUTTONDOWN), "admit drag");
+		if (path != Path::Tap)
+			Check(send(WM_MOUSEMOVE) == (path == Path::ConsumerEvictsMotion), "producer saturation");
+		Check(send(WM_LBUTTONUP), "admit release");
+		drain();
+		if (path == Path::ProducerRejectsMotion) {
+			for (unsigned i = 1; i < limit; ++i) inbox.pop_front();
+		} else if (path == Path::ConsumerEvictsMotion) {
+			// The consumer keeps the edges but evicts the intervening move.
+			for (unsigned i = 2; i < ReportChannel::Capacity; ++i) {
+				Check(send(WM_MOUSEWHEEL), "saturate inbox");
+				drain();
+			}
+		}
+		Check(inbox.front().message == WM_LBUTTONDOWN, "oldest pending press");
+		const auto release = inbox.FrontTiming(true).pairedRelease;
+		if (path == Path::Tap) Check(release == inbox.front().ordinal + 1u, "pair the exact release");
+		else Check(!release, path == Path::ProducerRejectsMotion ?
+			"rejected movement breaks tap" : "evicted movement breaks tap");
+		inbox.pop_front();
+		Check(inbox.front().message == WM_LBUTTONUP, "preserve button order");
+	}
+}
+
 void TestTapDeadlines() {
 	using Relay = Magpie::VnPointerRelay;
 	auto down = Event(WM_LBUTTONDOWN, 1234);
 	auto up = down;
 	up.message = WM_LBUTTONUP;
 	up.enqueuedAt += 22;
+	up.ordinal = down.ordinal + 1;
 	const auto ordinary = down.enqueuedAt + Relay::LocalMaxPressAge;
 	const auto extended = down.enqueuedAt + Relay::LocalTapBudget;
 	ReportInbox queue;
@@ -303,6 +348,12 @@ void TestTapDeadlines() {
 		Check(queue.Push(press, false) && queue.Push(release, false), "enqueue tap policy inputs");
 		return queue.FrontTiming(true).deadline;
 	};
+	auto wrapped = down;
+	wrapped.ordinal = UINT32_MAX;
+	auto wrappedUp = up;
+	wrappedUp.ordinal = 0;
+	Check(deadline(wrapped, wrappedUp) == extended && deadline(wrapped, up) == ordinary,
+		"ordinal rollover admits only consecutive edges");
 	for (const auto& a : TrackableButtons) {
 		for (const auto& b : TrackableButtons) {
 			Report start = down, finish = up;
@@ -330,13 +381,14 @@ void TestTapDeadlines() {
 		Check(deadline(down, altered) == ordinary, "reject a broken local tap");
 	}
 	Relay::DeliveryRequest request{};
-	request.bufferedTap = request.nativePress = true;
+	request.nativePress = true;
+	request.pairedRelease = up.ordinal;
 	request.layout = down.layout;
 	request.physicalSequence = down.physicalSequence;
 	request.unroutedHardwareSequence = down.unroutedHardwareSequence;
 	request.message = down.message;
 	request.visual = down.position;
-	for (unsigned i = 0; i < 11; ++i) {
+	for (unsigned i = 0; i < 12; ++i) {
 		auto altered = request;
 		switch (i) {
 		case 0: ++altered.layout; break;
@@ -344,12 +396,13 @@ void TestTapDeadlines() {
 		case 2: ++*altered.unroutedHardwareSequence; break;
 		case 3: ++altered.visual.x; break;
 		case 4: ++altered.visual.y; break;
-		case 5: altered.bufferedTap = false; break;
+		case 5: altered.pairedRelease.reset(); break;
 		case 6: altered.nativePress = false; break;
 		case 7: altered.message = WM_RBUTTONDOWN; break;
 		case 8: altered.buttonData = XBUTTON1; break;
 		case 9: altered.unroutedHardwareSequence.reset(); break;
 		case 10: altered.message = WM_LBUTTONUP; break;
+		case 11: ++*altered.pairedRelease; break;
 		}
 		queue.clear();
 		Check(queue.Push(up, false) && queue.Push(down, false), "pending tap and next press");
@@ -357,17 +410,24 @@ void TestTapDeadlines() {
 		Check(queue.WithdrawRelease(request) && !queue.WithdrawRelease(request) && queue.front().message == down.message,
 			"withdraw exactly the paired release");
 	}
+	queue.clear();
+	request.pairedRelease = wrappedUp.ordinal;
+	Check(queue.Push(wrappedUp, false) && queue.WithdrawRelease(request) && queue.empty(),
+		"a real ordinal zero can be withdrawn");
+
 	// Queueing a younger tap must neither refresh the older one nor
 	// cause a failed delivery slot to discard the younger one.
 	const auto cutoff = extended - Relay::LocalAckGrace;
 	Check(deadline(down, up) == extended && !queue.DiscardExpiredTap(cutoff), "ack budget inclusive");
 	auto later = down;
 	later.enqueuedAt += 140;
+	later.ordinal = up.ordinal + 1;
 	auto laterUp = later;
 	laterUp.message = WM_LBUTTONUP;
+	laterUp.ordinal = later.ordinal + 1;
 	Check(queue.Push(later, false) && queue.Push(laterUp, false) &&
 		queue.DiscardExpiredTap(cutoff + 1) && !queue.empty() && queue.front().enqueuedAt == later.enqueuedAt &&
-		!queue.DiscardExpiredTap(cutoff + 1) && queue.FrontTiming(true).tap, "expire only the older tap");
+		!queue.DiscardExpiredTap(cutoff + 1) && queue.FrontTiming(true).pairedRelease, "expire only the older tap");
 	Check(queue.DiscardExpiredTap(extended + 141) && queue.empty(), "no orphan release");
 	auto movement = up;
 	movement.message = WM_MOUSEMOVE;
@@ -474,7 +534,7 @@ void TestNativeDelivery() {
 	Check(down.Inspect(2, WM_XBUTTONDOWN, XBUTTON1) == Step::Reject, "different button rejected");
 	Check(down.Inspect(2, WM_XBUTTONDOWN, XBUTTON2) == Step::Complete, "press received");
 	auto delayed = down;
-	delayed.request.bufferedTap = true;
+	delayed.request.pairedRelease = 0;
 	const auto limit = delayed.request.deadline;
 	delayed.Refused(Step::Reject, limit + 1);
 	delayed.Refused(Step::MoveBeforeEdge, limit + 1);
@@ -488,7 +548,7 @@ void TestNativeDelivery() {
 	down.Refused(Step::Complete, down.request.deadline + 1);
 	Check(!down.DeniedTap(), "an open press cannot be withdrawn");
 	down.Applied(Step::Complete);
-	down.request.bufferedTap = true;
+	down.request.pairedRelease = 0;
 	down.Refused(Step::Complete, down.request.deadline + 1);
 	Check(down.Accepted() && !down.DeniedTap(), "an accepted down stays an obligation");
 	Check(down.Inspect(2, WM_XBUTTONDOWN, XBUTTON2) == Step::Reject && !down.CanSendRelease(30), "no duplicate press");
@@ -667,6 +727,7 @@ void TestInputCore() {
 	Check(!pointer.Pressed() && !pointer.Hovering() && !pointer.IsLocal(), "adapter reset");
 	TestLayout();
 	TestBacklog();
+	TestBacklogTapBoundary();
 	TestTapDeadlines();
 	TestSubmissionRace();
 	TestNativePlacement();

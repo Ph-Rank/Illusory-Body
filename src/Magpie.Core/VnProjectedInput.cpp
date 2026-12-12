@@ -2718,7 +2718,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		if (down && !report.originalButton && timing.Expired(GetTickCount64())) {
 			// A stale press can outlive the user's release. Do not turn it into a drag.
 			relayedInput.pop_front();
-			if (timing.tap) relayedInput.pop_front();
+			if (timing.pairedRelease) relayedInput.pop_front();
 			relayPressReady = 0;
 			if (!relayedInput.empty() || relayFinishDue) Schedule(1);
 			return true;
@@ -2890,7 +2890,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 				if (report.localMouse &&
 					(relayedPress || relayedRelease || (pointerSession.IsNative() && report.message == WM_MOUSEMOVE)))
 					request.unroutedHardwareSequence = report.unroutedHardwareSequence;
-				request.bufferedTap = relayedPress && timing.tap;
+				if (relayedPress) request.pairedRelease = timing.pairedRelease;
 				if (moveWithPacket) request.moveFrom = current;
 				// A tap can be ready as soon as a stalled consumer catches
 				// up. Publish the pressed view before waking the broker. A

@@ -43,7 +43,9 @@ public:
 		// Present only for a native move from a masked, already owned position.
 		// The button still requires the exact final position in the hook.
 		std::optional<POINT> moveFrom;
-		bool bufferedTap = false;
+		// A withdrawal retires only the exact release verified at admission.
+		// A zero ordinal is valid after wraparound.
+		std::optional<uint32_t> pairedRelease;
 
 		// A local packet can expire while the broker is reporting its
 		// outcome. Keep that slot until acknowledgement or its watchdog.
@@ -87,6 +89,7 @@ public:
 		DWORD data{};
 		DWORD physicalSequence{}, layout{};
 		bool originalButton = false;
+		uint32_t ordinal = 0; // producer order, including rejected attempts
 		ULONGLONG enqueuedAt = 0;
 		bool localMouse = false;
 		DWORD unroutedHardwareSequence = 0;

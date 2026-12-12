@@ -43,7 +43,10 @@ public:
 			Waiting() == 0;
 	}
 
-	bool Push(const Report& event, bool release, bool hovering) noexcept {
+	bool Push(Report event, bool release, bool hovering) noexcept {
+		// Count attempts before coalescing or reserving space for releases.
+		// Two edges may become neighbors later in either bounded queue.
+		event.ordinal = _nextOrdinal++;
 		const auto next = _written.load(std::memory_order_relaxed);
 		const auto waiting = next - _seen.load(std::memory_order_acquire);
 		// Preserve the very first entry sample. A held drag is a path.
@@ -83,6 +86,7 @@ private:
 	};
 
 	std::atomic<uint32_t> _written{0};
+	uint32_t _nextOrdinal = 0; // only touched by the producer
 	std::array<Slot, Capacity> _slots{};
 	std::atomic<uint32_t> _seen{0};
 };
@@ -96,12 +100,12 @@ public:
 
 	struct Timing {
 		ULONGLONG deadline;
-		bool tap = false;
+		std::optional<uint32_t> pairedRelease;
 
 		// A transaction too close to expiry must not enter a native
 		// dispatch slot. A late rejection there would cancel younger input.
 		bool Expired(ULONGLONG now) const noexcept {
-			return now > deadline || (tap && deadline - now < VnPointerRelay::LocalAckGrace);
+			return now > deadline || (pairedRelease && deadline - now < VnPointerRelay::LocalAckGrace);
 		}
 	};
 
@@ -115,21 +119,22 @@ public:
 		const auto* button = FindButtonTransition(first.message, HIWORD(first.data));
 		if (!button || button->down != first.message) return ordinary;
 		const auto& second = _data[(_head + 1) % _data.size()];
-		if (second.message != button->up || HIWORD(second.data) != button->data || second.originalButton ||
+		if (second.ordinal != first.ordinal + 1u || second.originalButton ||
+			second.message != button->up || HIWORD(second.data) != button->data ||
 			!SameRoute(first, second) || first.position.x != second.position.x || first.position.y != second.position.y ||
 			second.enqueuedAt < first.enqueuedAt || second.enqueuedAt > ordinary.deadline) return ordinary;
-		return {first.enqueuedAt + VnPointerRelay::LocalTapBudget, true};
+		return {first.enqueuedAt + VnPointerRelay::LocalTapBudget, second.ordinal};
 	}
 
 	// Only the prevalidated local pair may lose its release after the
 	// broker has positively withdrawn the corresponding unissued press.
 	bool WithdrawRelease(const VnPointerRelay::DeliveryRequest& press) noexcept {
-		if (empty() || !press.bufferedTap || !press.nativePress || !press.unroutedHardwareSequence)
+		if (empty() || !press.pairedRelease || !press.nativePress || !press.unroutedHardwareSequence)
 			return false;
 		const auto* button = TrackedButton(MAKELONG(press.message, press.buttonData));
 		const auto& up = front();
-		if (!button || up.message != button->up || HIWORD(up.data) != button->data ||
-			up.originalButton || !up.localMouse || up.layout != press.layout ||
+		if (!button || *press.pairedRelease != up.ordinal || up.originalButton || !up.localMouse ||
+			up.message != button->up || HIWORD(up.data) != button->data || up.layout != press.layout ||
 			up.physicalSequence != press.physicalSequence || up.unroutedHardwareSequence != *press.unroutedHardwareSequence ||
 			up.position.x != press.visual.x || up.position.y != press.visual.y) return false;
 		pop_front();
@@ -139,7 +144,7 @@ public:
 	bool DiscardExpiredTap(ULONGLONG now) noexcept {
 		if (empty()) return false;
 		const auto timing = FrontTiming(true);
-		if (!timing.tap || !timing.Expired(now)) return false;
+		if (!timing.pairedRelease || !timing.Expired(now)) return false;
 		pop_front();
 		pop_front();
 		return true;

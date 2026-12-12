@@ -20,7 +20,7 @@
 namespace Magpie {
 namespace {
 // 0x64 publishes the layout and input scope with the selected view.
-constexpr uint32_t Protocol = 0x56524C64;
+constexpr uint32_t Protocol = 0x56524C65;
 constexpr size_t ButtonReserve = 4;
 constexpr size_t EchoCapacity = 16;
 using View = InputCore::RelayView;
@@ -100,6 +100,11 @@ struct Shared {
 	VnPointerRelay::DeliveryResult returnResult = VnPointerRelay::DeliveryResult::Outside;
 };
 
+static_assert(sizeof(VnPointerRelay::DeliveryRequest) == 88 &&
+	offsetof(VnPointerRelay::DeliveryRequest, pairedRelease) == 80,
+	"Changing the delivery layout requires a new broker protocol");
+static_assert(sizeof(VnPointerRelay::Report) == 48 && offsetof(VnPointerRelay::Report, ordinal) == 28,
+	"Changing the report layout requires a new broker protocol");
 static_assert(sizeof(VnPointerRelay::PointerReturn) == 72 &&
 	offsetof(VnPointerRelay::PointerReturn, correctionUntil) == 64,
 	"Changing the pointer return layout requires a new broker protocol");
@@ -424,7 +429,7 @@ private:
 
 	bool Submit(Job job) noexcept {
 		if (Busy()) return false;
-		if (job.request && job.request->bufferedTap) _tap.Prepare();
+		if (job.request && job.request->pairedRelease) _tap.Prepare();
 		_job = job;
 		_submitted.fetch_add(1, std::memory_order_release);
 		SubmitThreadpoolWork(_work);
@@ -455,7 +460,7 @@ private:
 				WindowFromPoint(request.position) == request.hit;
 		}
 		bool inserted = false;
-		if (valid && (!job.request || !job.request->bufferedTap || dispatch._tap.Claim())) {
+		if (valid && (!job.request || !job.request->pairedRelease || dispatch._tap.Claim())) {
 			const bool prefix = job.request && job.request->unroutedHardwareSequence && job.request->message != WM_MOUSEMOVE;
 			auto pointer = prefix ? PointerPacket(job.request->position) : std::nullopt;
 			if (pointer) {
@@ -967,7 +972,7 @@ struct Broker {
 			const auto& job = state.delivery;
 			auto result = DeliverMouse(job);
 			if (result != Result::Pending && result != Result::Delivered &&
-				job.bufferedTap && job.nativePress && job.unroutedHardwareSequence) {
+				job.pairedRelease && job.nativePress && job.unroutedHardwareSequence) {
 				const auto now = GetTickCount64();
 				if (now > job.deadline && (!delivery || (delivery->Press() && !delivery->Accepted()))) {
 					// Retire exactly this pair on proof that the sender never
@@ -1626,8 +1631,8 @@ struct Broker {
 
 		// Retire the worker's touch even when the destination belongs to an
 		// unrelated desktop window and no leave reaches our input surface.
-		const VnPointerRelay::Report leave{point, WM_MOUSELEAVE, 0,
-			state.physical.load(std::memory_order_relaxed), view.layout, false, now};
+		const VnPointerRelay::Report leave{ .position = point, .message = WM_MOUSELEAVE,
+			.physicalSequence = state.physical.load(std::memory_order_relaxed), .layout = view.layout, .enqueuedAt = now };
 		if (state.channel.Push(leave, false, false)) SetEvent(notify);
 	}
 
@@ -1731,9 +1736,10 @@ struct Broker {
 			pointer = logical;
 			if (local) MaskLocalCursor(now + View::Lifetime);
 		}
-		const VnPointerRelay::Report event{logical, message, data,
-			state.physical.load(std::memory_order_relaxed), view.layout, originalButton, now, local,
-			state.unroutedHardwareSequence.load(std::memory_order_relaxed)};
+		const VnPointerRelay::Report event{ .position = logical, .message = message, .data = data,
+			.physicalSequence = state.physical.load(std::memory_order_relaxed), .layout = view.layout,
+			.originalButton = originalButton, .enqueuedAt = now, .localMouse = local,
+			.unroutedHardwareSequence = state.unroutedHardwareSequence.load(std::memory_order_relaxed) };
 		if (!state.channel.Push(event, up, message == WM_MOUSEMOVE && !held)) {
 			if (down && !(held & bit)) skippedPresses |= bit;
 			if (up || originalButton) {
