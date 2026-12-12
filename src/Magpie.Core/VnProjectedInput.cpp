@@ -6,6 +6,7 @@
 #include "VnInputCore.h"
 #include "VnInputQueue.h"
 #include "VnRelaySession.h"
+#include "VnPointerHandoff.h"
 #include "VnPressHits.h"
 #include "Win32Helper.h"
 #include "Logger.h"
@@ -19,6 +20,7 @@
 namespace Magpie {
 namespace {
 using namespace winrt::Windows::UI::Input::Preview::Injection;
+using InputCore::HandoffDecision;
 using Mouse = InjectedInputMouseOptions;
 constexpr wchar_t SurfaceClass[] = L"VN_Upscaler_PointerSurface";
 constexpr size_t MaxPath = 32;
@@ -171,16 +173,9 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	std::optional<VnPointerRelay::DeliveryRequest> relayDelivery;
 	ULONGLONG relayPressReady = 0;
 	std::optional<VnPointerRelay::PointerReturn> relayPointerReturn;
-	struct RetiredPointer {
-		POINT target;
-		DWORD hardwareSequence;
-		ULONGLONG settleAt;
-		bool returnAttempted = false;
-	};
-	std::optional<RetiredPointer> retiredPointer;
+	InputCore::PointerHandoff handoff;
 	struct LocalCursorRestore {
-		POINT point;
-		DWORD hardwareSequence, layout;
+		InputCore::CursorAnchor anchor;
 		ULONGLONG readyAt;
 	};
 	std::optional<LocalCursorRestore> pendingLocalCursor;
@@ -195,8 +190,6 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	// Meaningful only for the current native move while awaiting its
 	// stationary sample, or until the next edge revokes that sample.
 	HWND deliveredHoverHit{};
-	std::chrono::steady_clock::time_point relayTakeoverStarted{};
-	ULONGLONG localDesktopPresentAfter = 0;
 	bool relayAdvertised = false;
 	InputCore::RelaySession pointerSession;
 	wil::unique_hwnd guard;
@@ -1724,10 +1717,8 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		relayDelivery.reset();
 		relayPointerReturn.reset();
 		gameCursorHover.reset();
-		retiredPointer.reset();
+		handoff.Reset();
 		relayFinishDue = relayPressReady = localTakeoverUntil = 0;
-		relayTakeoverStarted = {};
-		localDesktopPresentAfter = 0;
 		const bool heldByRelay = pointerSession.Pressed();
 		pointerSession.Reset();
 		++cancellation;
@@ -1934,7 +1925,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			return true;
 		if (relay && origin.originId == IMO_HARDWARE && info.ButtonChangeType == POINTER_CHANGE_NONE &&
 			(message == WM_POINTERUPDATE || message == WM_POINTERENTER) &&
-			(relayTakeoverStarted != std::chrono::steady_clock::time_point{} ||
+			(handoff.Tracking() ||
 				(relay->PhysicalSequence() != relayPhysical && relay->PhysicalEvent() == WM_MOUSEMOVE &&
 					(pointerSession.Pressed() || relay->DeferredPhysicalMove() == relay->PhysicalSequence())))) {
 			// The guarded native point is only a temporary location during the
@@ -2124,7 +2115,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			(pointerSession.Pressed() || (pointerSession.Hovering() && relayedInput.empty() && !relayDelivery && !nativeButton && !restoring));
 		const bool directEdge = parked && pointerSession.NativeEdgeReady() && !relayPointerReturn &&
 			!relayDelivery && relayedInput.empty() && pending.empty() && !tracking && !restoring &&
-			!relayPressReady && relayTakeoverStarted == std::chrono::steady_clock::time_point{} && !touchInRange;
+			!relayPressReady && !handoff.Tracking() && !touchInRange;
 		// A game that owns a press keeps receiving motion through the hidden toolbar area.
 		const RECT revealArea = pointerSession.Pressed() ? RECT{} : player.PlayerToolbarRevealArea(projection.picture);
 		relay->Publish(projection, revealArea, guard.get(), player.VisiblePlayerToolbar(),
@@ -2156,12 +2147,12 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			relayLayout = layout;
 			pointerSession.Invalidate();
 			localPressHits.Clear();
-			localDesktopPresentAfter = 0;
+			handoff.EndTracking();
 			relayedInput.clear();
 			gameCursorHover.reset();
 			relayFinishDue = relayPressReady = 0;
 			if (physicalMove && (pointerSession.Pressed() || relay->DeferredPhysicalMove() == revision))
-				relayTakeoverStarted = std::chrono::steady_clock::now();
+				handoff.Begin(InputCore::MonotonicMillis());
 			else if (pointerSession.Pressed()) Cancel();
 		}
 		while (relay->Read(report)) {
@@ -2172,12 +2163,11 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 				return false;
 			}
 		}
-		return !relayedInput.empty() || relayDelivery.has_value() || relayPointerReturn.has_value() || retiredPointer ||
-			relayTakeoverStarted != std::chrono::steady_clock::time_point{};
+		return !relayedInput.empty() || relayDelivery.has_value() || relayPointerReturn.has_value() || handoff.Settling() ||
+			handoff.Tracking();
 	}
 
 	void FinishDeferredTakeover(POINT physical, DWORD hardware) {
-		relayTakeoverStarted = {};
 		relayDelivery.reset();
 		hover.reset();
 		KillTimer(window, HoverTimerId);
@@ -2191,7 +2181,10 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		issuedReturn.reset();
 		lastVisual = physical;
 		const auto before = cancellation;
-		retiredPointer = RetiredPointer{physical, hardware, GetTickCount64() + 18};
+		if (!handoff.Retire(InputCore::MonotonicMillis(), {physical, {relayLayout, relayPhysical, hardware}})) {
+			Cancel(true);
+			return;
+		}
 		POINT cursor{};
 		if (transparentCursor && hardware == relay->HardwareSequence() && GetPhysicalCursorPos(&cursor) &&
 			SamePoint(cursor, lastNative) && !SamePoint(physical, lastNative) && OpenAt(cursor, true) &&
@@ -2202,35 +2195,46 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		Schedule(2);
 	}
 
-	bool SettleRetiredPointer() {
-		if (!retiredPointer) return false;
-		POINT actual{};
-		if (!RelayAllowed() || !GetPhysicalCursorPos(&actual)) { Cancel(); return true; }
+	InputCore::CursorStamp CurrentStamp() const noexcept {
+		return {relay->Layout(), relay->PhysicalSequence(), relay->HardwareSequence()};
+	}
 
-		const auto state = *retiredPointer;
-		const bool untouched = state.hardwareSequence == relay->HardwareSequence();
-		if (!state.returnAttempted && untouched && SamePoint(actual, lastNative) && !SamePoint(state.target, lastNative) &&
-			ScalingWindow::Get().InputProjection().Contains(state.target)) {
-			// Windows may promote one last touch movement during device
-			// teardown. Keep the already witnessed mouse point in that case.
-			retiredPointer->returnAttempted = true;
-			lastVisual = state.target;
-			ReturnPointer(state.target);
-			Schedule(1);
+	bool SettleRetiredPointer() {
+		if (!handoff.Settling()) return false;
+		POINT actual{};
+		if (!RelayAllowed() || !GetPhysicalCursorPos(&actual)) { Cancel(true); return true; }
+
+		const auto previous = handoff.Anchor();
+		const auto now = InputCore::MonotonicMillis();
+		const auto action = !relayedInput.empty() ? handoff.Incoming() :
+			handoff.Observe(now, {actual, CurrentStamp()}, SamePoint(actual, lastNative),
+				ScalingWindow::Get().InputProjection().Contains(previous.point));
+		if (action == HandoffDecision::Correct) {
+			// A late promotion can park the cursor on the retired touch pixel.
+			// Keep the original ownership and expiration all the way to the hook.
+			const VnPointerRelay::PointerReturn request{
+				.target=previous.point, .observed=actual,
+				.hardwareSequence=previous.stamp.hardware, .layout=previous.stamp.layout,
+				.deadline=GetTickCount64()+RelayDeliveryTimeout, .physicalSequence=previous.stamp.physical,
+				.correctionUntil=now+handoff.Remaining()};
+			if (!relayPointerReturn && relay->QueuePointerReturn(request)) {
+				relayPointerReturn = request;
+				returnStarted = GetTickCount64();
+				lastVisual = issuedReturn.emplace(previous.point);
+			}
+			Schedule(handoff.Delay());
 			return true;
 		}
-		const auto now = GetTickCount64();
-		if (untouched && now < state.settleAt) {
-			Schedule(UINT(state.settleAt - now));
+		if (action == HandoffDecision::Wait) {
+			Schedule(handoff.Delay());
 			return true;
 		}
-		retiredPointer.reset();
 		lastVisual = issuedReturn.emplace(actual);
 		ResumeMouseCursor(guard.get(), actual);
 
 		Finish();
-		if (!untouched || !SamePoint(actual, state.target) || opened || returning || relayPointerReturn ||
-			state.hardwareSequence != relay->HardwareSequence() || !relayedInput.empty() || !RelayAllowed() ||
+		if (action != HandoffDecision::Settled || opened || returning || relayPointerReturn ||
+			!RelayAllowed() || CurrentStamp() != previous.stamp || !relayedInput.empty() ||
 			(cursorKnown && !pictureCursor)) return true;
 
 		CURSORINFO cursor{sizeof(cursor)};
@@ -2238,8 +2242,9 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			((cursor.flags & CURSOR_SUPPRESSED) || !(cursor.flags & CURSOR_SHOWING) ||
 			 !cursor.hCursor || cursor.hCursor == transparentCursor.get())) {
 			const VnPointerRelay::PointerReturn request{.target=actual, .observed=actual,
-				.hardwareSequence=state.hardwareSequence, .layout=relay->Layout(),
-				.deadline=GetTickCount64()+RelayDeliveryTimeout, .stationary=true};
+				.hardwareSequence=previous.stamp.hardware, .layout=previous.stamp.layout,
+				.deadline=GetTickCount64()+RelayDeliveryTimeout, .stationary=true,
+				.physicalSequence=previous.stamp.physical};
 			if (relay->QueuePointerReturn(request)) {
 				relayPointerReturn = request;
 				Schedule(1);
@@ -2249,14 +2254,16 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	}
 
 	bool FinishRelayTakeover() {
-		if (relayTakeoverStarted == std::chrono::steady_clock::time_point{}) return false;
+		if (!handoff.Tracking()) return false;
+		// A move between the position read and the commit cannot give an
+		// older pixel the device stamp of that newer move.
+		const DWORD hardware = relay->HardwareSequence();
 		POINT physical{};
 		bool captured = false;
 		if (!RelayAllowed() || !GetPhysicalCursorPos(&physical)) {
 			Cancel();
 			return true;
 		}
-		const auto elapsed = std::chrono::steady_clock::now() - relayTakeoverStarted;
 		if (const DWORD deferred = relay->DeferredPhysicalMove(); deferred && deferred == relayPhysical) {
 			if (!pointerSession.Pressed() && relay->ExitsLocalPicture(deferred) && !touchInRange) {
 				// The local mouse is already the Windows pointer. Close its
@@ -2272,8 +2279,6 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 					relay->PreparePhysicalMove(deferred);
 				}
 				if (const auto desktop = relay->CommittedPhysicalMove(deferred)) {
-					const auto now = GetTickCount64();
-					if (!localDesktopPresentAfter) localDesktopPresentAfter = now + 14;
 					const auto& player = ScalingWindow::Get();
 					const RECT& picture = player.InputProjection().picture;
 					const HWND toolbar = player.VisiblePlayerToolbar();
@@ -2285,28 +2290,27 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 					// Windows can finish applying a preceding game position
 					// after the desktop move. Keep that cursor image masked
 					// while the local image follows the confirmed desktop point.
-					if (reentered || (atDesktop && now >= localDesktopPresentAfter) || now >= localDesktopPresentAfter + 24) {
-						relayTakeoverStarted = {};
-						localDesktopPresentAfter = 0;
+					const auto action = handoff.Desktop(InputCore::MonotonicMillis(), atDesktop, reentered);
+					if (action == HandoffDecision::Present) {
 						HideDisplayPointer();
 						relay->PresentDesktopPointer(deferred);
 						if (revealsToolbar && !reentered) PostMessageW(window, VnPlayerToolbar::HoverMessage, 0, 0);
 					} else if (hasDisplayPointer) {
-						hasDisplayPointer = displayedPointer.Move(atDesktop ? physical : desktop->point);
+						hasDisplayPointer = displayedPointer.Move(action == HandoffDecision::FollowActual ? physical : desktop->point);
 					}
 				}
 				Schedule(1);
 				return true;
 			}
 			if (const auto committed = relay->CommittedPhysicalMove(deferred)) {
-				const DWORD hardware = relay->HardwareSequence();
 				const bool parked = SamePoint(physical, lastNative);
 				const bool stillOwned = hardware == committed->hardwareSequence;
-				if (!parked || stillOwned || elapsed >= std::chrono::milliseconds(20)) {
+				const auto action = handoff.Committed(InputCore::MonotonicMillis(), parked, stillOwned);
+				if (action == HandoffDecision::FollowCommitted || action == HandoffDecision::FollowActual) {
 					// A late touch message may have already restored the native
 					// pixel. Keep the broker's observed point until newer input.
 					if (relay->ExitsLocalPicture(deferred)) relay->PresentDesktopPointer(deferred);
-					FinishDeferredTakeover(parked && stillOwned ? committed->point : physical, hardware);
+					FinishDeferredTakeover(action == HandoffDecision::FollowCommitted ? committed->point : physical, hardware);
 					return true;
 				}
 			}
@@ -2343,7 +2347,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			return true;
 		}
 		if (!pointerSession.Pressed()) {
-			relayTakeoverStarted = {};
+			handoff.EndTracking();
 			if (!SamePoint(physical, lastNative)) ResumeHoverMovement(physical, false, true);
 			return true;
 		}
@@ -2353,7 +2357,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		}
 		if (SamePoint(physical, lastNative)) {
 			// The low-level hook observes the report before Windows applies it.
-			if (elapsed < std::chrono::milliseconds(26)) Schedule(2);
+			if (handoff.HeldAtOrigin(InputCore::MonotonicMillis()) == HandoffDecision::Wait) Schedule(handoff.Delay());
 			else Cancel();
 			return true;
 		}
@@ -2366,7 +2370,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		GameAction(physical, button.up, button.data, &button, false);
 		relay->DisarmButtonRelease();
 		pointerSession.Disarm();
-		relayTakeoverStarted = {};
+		handoff.EndTracking();
 		nativeHoverParked = true;
 		relayDelivery.reset();
 		if (!ResumeHoverMovement(physical, false, true)) Cancel();
@@ -2377,10 +2381,10 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		if (!pendingLocalCursor) return false;
 		const auto state = *pendingLocalCursor;
 		POINT actual{};
-		if (!RelayAllowed() || state.hardwareSequence != relay->HardwareSequence() ||
-			state.layout != relay->Layout() || opened || returning || touchCursorHidden ||
+		if (!RelayAllowed() || state.anchor.stamp != CurrentStamp() ||
+			opened || returning || touchCursorHidden ||
 			tracking || !pending.empty() || !relayedInput.empty() ||
-			!GetPhysicalCursorPos(&actual) || !SamePoint(actual, state.point) || WindowFromPoint(actual) != window) {
+			!GetPhysicalCursorPos(&actual) || !SamePoint(actual, state.anchor.point) || WindowFromPoint(actual) != window) {
 			pendingLocalCursor.reset();
 			return false;
 		}
@@ -2490,7 +2494,13 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		using Result = VnPointerRelay::DeliveryResult;
 		if (relayPointerReturn) {
 			const auto result = relay->CheckPointerReturn();
-			if (result == Result::Pending && GetTickCount64() <= relayPointerReturn->deadline) { Schedule(4); return true; }
+			if (result == Result::Pending && GetTickCount64() <= relayPointerReturn->deadline) {
+				const auto until = relayPointerReturn->correctionUntil;
+				if (!until || InputCore::MonotonicMillis() < until) {
+					Schedule(until ? 1 : 4);
+					return true;
+				}
+			}
 			const auto request = *std::exchange(relayPointerReturn, std::nullopt);
 			POINT actual{};
 			const bool stillOwnsPoint = RelayAllowed() && request.layout == relay->Layout() &&
@@ -2500,21 +2510,23 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 				if (result == Result::Rejected && request.physicalSequence == relay->PhysicalSequence() &&
 					request.layout == relay->Layout()) { Cancel(true); return true; }
 			} else if (request.stationary) {
-				if (stillOwnsPoint && !opened && !returning && !touchCursorHidden && relayedInput.empty() &&
+				if (stillOwnsPoint && request.physicalSequence == relay->PhysicalSequence() &&
+					!opened && !returning && !touchCursorHidden && relayedInput.empty() &&
 					WindowFromPoint(actual) == window) {
 					if (const auto shape = cursorKnown ? pictureCursor.get() : LoadCursorW(nullptr, IDC_ARROW)) {
 						SetCursor(shape);
-					CURSORINFO cursor{sizeof(cursor)};
+						CURSORINFO cursor{sizeof(cursor)};
 						if (!GetCursorInfo(&cursor) || (cursor.flags & CURSOR_SUPPRESSED) ||
 							!(cursor.flags & CURSOR_SHOWING) || !cursor.hCursor || cursor.hCursor == transparentCursor.get()) {
 							// A moving native cursor can become visible on the next report.
 							// Use the local image only once the confirmed point has settled.
-							pendingLocalCursor = LocalCursorRestore{actual, request.hardwareSequence,
-								request.layout, relay->LastHardwareTime() + LocalCursorQuietTime};
+							pendingLocalCursor = LocalCursorRestore{
+								{actual, {request.layout, request.physicalSequence, request.hardwareSequence}},
+								relay->LastHardwareTime() + LocalCursorQuietTime};
 						}
 					}
 				}
-			} else if (stillOwnsPoint && (result == Result::Rejected || result == Result::Pending)) {
+			} else if (!request.correctionUntil && stillOwnsPoint && (result == Result::Rejected || result == Result::Pending)) {
 				InjectMouse({Packet(request.target, Mouse::None)});
 			}
 		}

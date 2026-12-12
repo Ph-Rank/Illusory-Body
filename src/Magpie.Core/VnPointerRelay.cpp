@@ -18,7 +18,8 @@
 
 namespace Magpie {
 namespace {
-constexpr uint32_t Protocol = 0x56524C62;
+// 0x63 adds the original expiry to post-touch pointer corrections.
+constexpr uint32_t Protocol = 0x56524C63;
 constexpr size_t ButtonReserve = 4;
 constexpr size_t EchoCapacity = 16;
 constexpr ULONGLONG Lease = 110;
@@ -129,6 +130,9 @@ struct Shared {
 	VnPointerRelay::DeliveryResult returnResult = VnPointerRelay::DeliveryResult::Outside;
 };
 
+static_assert(sizeof(VnPointerRelay::PointerReturn) == 72 &&
+	offsetof(VnPointerRelay::PointerReturn, correctionUntil) == 64,
+	"Changing the pointer return layout requires a new broker protocol");
 static_assert(std::atomic<uint32_t>::is_always_lock_free);
 static_assert(std::atomic<HWND>::is_always_lock_free);
 static_assert(std::atomic<ULONGLONG>::is_always_lock_free);
@@ -1245,6 +1249,21 @@ struct Broker {
 		if (expired) ClearDeferredMove();
 	}
 
+	// A refresh can be called from both the broker and the send hook.
+	// A retired touch may only correct its own observed point, while idle.
+	bool RefreshAllowed(const VnPointerRelay::PointerReturn& request) const noexcept {
+		const HWND hit = WindowFromPoint(request.target);
+		if (request.cursorSampleWindow)
+			return lastLocal && !held && !state.buttonToRelease && hit == request.cursorSampleWindow;
+		if (lastRemote || state.channel.Waiting() || request.physicalSequence != state.physical ||
+			held || state.buttonToRelease) return false;
+		if (!request.correctionUntil) return hit == state.picture;
+		const auto view = ReadView();
+		return view && view->active && view->layout == request.layout && view->IsFresh(GetTickCount64()) &&
+			(hit == state.picture || (hit && hit == view->guard)) && InPicture(request.target, *view) &&
+			InputCore::MonotonicMillis() < request.correctionUntil;
+	}
+
 	VnPointerRelay::DeliveryResult ReturnPointer(const VnPointerRelay::PointerReturn& request) noexcept {
 		using Result = VnPointerRelay::DeliveryResult;
 		const auto view = ReadView();
@@ -1286,15 +1305,14 @@ struct Broker {
 		if (!InPicture(request.target, *view)) return Result::Outside;
 		if (request.hardwareSequence != state.hardwareSequence.load(std::memory_order_acquire))
 			return Result::Outside;
-		if (request.stationary) {
-			const HWND target = request.cursorSampleWindow ? request.cursorSampleWindow : state.picture;
-			if (!SamePoint(request.target, request.observed) || WindowFromPoint(request.target) != target)
+		if (request.stationary || request.correctionUntil) {
+			if ((request.stationary && !SamePoint(request.target, request.observed)) || !RefreshAllowed(request))
 				return Result::Outside;
 			auto input = PointerPacket(request.target);
 			if (!input) return Result::Rejected;
-			if (request.cursorSampleWindow && (!lastLocal || held || state.buttonToRelease || !view->parked ||
+			if (request.cursorSampleWindow && (!view->parked ||
 				view->parked->dragging || !SamePoint(*lastLocal, view->parked->visual) ||
-				!SamePoint(request.target, view->parked->native) || !OwnsGameWindow(target) ||
+				!SamePoint(request.target, view->parked->native) || !OwnsGameWindow(request.cursorSampleWindow) ||
 				!MaskLocalCursor(request.deadline))) return Result::Outside;
 			// The hook rechecks the live point while Windows accepts this
 			// report, so a later hardware move cannot be displaced.
@@ -1304,7 +1322,7 @@ struct Broker {
 			const auto clear = wil::scope_exit([this] { cursorRefresh.reset(); });
 			// SendInput can return success for a packet our own hook rejected.
 			const bool sent = SendInput(1, &*input, sizeof(INPUT)) == 1;
-			return sent && (!request.cursorSampleWindow || refreshObserved) ? Result::Delivered : Result::Rejected;
+			return sent && refreshObserved ? Result::Delivered : Result::Rejected;
 		}
 		return SendPointer(request.target) ? Result::Delivered : Result::Rejected;
 	}
@@ -2053,12 +2071,10 @@ struct Broker {
 	bool Handle(UINT message, const MSLLHOOKSTRUCT& mouse) noexcept {
 		if (mouse.dwExtraInfo == OwnCursorRefresh) {
 			const bool reject = !cursorRefresh || message != WM_MOUSEMOVE || state.stop || !state.active ||
-				(cursorRefresh->cursorSampleWindow && (!lastLocal || held || state.buttonToRelease)) ||
 				cursorRefresh->layout != state.layout || GetTickCount64() > cursorRefresh->deadline ||
 				cursorRefresh->hardwareSequence != state.hardwareSequence || GetForegroundWindow() != state.game ||
-				!SamePoint(mouse.pt, cursorRefresh->target) || !AtPoint(cursorRefresh->target) ||
-				WindowFromPoint(cursorRefresh->target) != (cursorRefresh->cursorSampleWindow ?
-					cursorRefresh->cursorSampleWindow : state.picture);
+				!SamePoint(mouse.pt, cursorRefresh->target) || !AtPoint(cursorRefresh->observed) ||
+				!RefreshAllowed(*cursorRefresh);
 			if (!reject) refreshObserved = true;
 			return reject;
 		}

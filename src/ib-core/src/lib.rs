@@ -4,6 +4,7 @@
 //! first use and borrows it exclusively for the duration of each call.
 #![no_std]
 
+mod handoff;
 mod motion;
 mod playback;
 mod relay;
@@ -18,6 +19,12 @@ use stream::{Commands, Edge, Epoch, Stamp, Stream};
 // The corresponding C++ ABI checks are in VnInputCore.h. The state is
 // opaque, never shared between processes and never copied by the host.
 const _: () = {
+    assert!(
+        size_of::<handoff::Handoff>() <= 40
+            && align_of::<handoff::Handoff>() <= 8
+            && !needs_drop::<handoff::Handoff>()
+    );
+    assert!(size_of::<handoff::Anchor>() == 20 && size_of::<handoff::Reply>() == 24);
     assert!(
         size_of::<playback::Run>() == 16
             && align_of::<playback::Run>() == 8
@@ -112,4 +119,23 @@ pub extern "C" fn ib_run_command(
     capabilities: u32,
 ) -> playback::Run {
     state.command(observed, code, capabilities)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ib_handoff_init(storage: &mut MaybeUninit<handoff::Handoff>) -> handoff::Reply {
+    storage.write(handoff::Handoff::Idle).view()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ib_handoff_step(
+    state: &mut handoff::Handoff,
+    action: u32,
+    facts: u32,
+    anchor: handoff::Anchor,
+    now: u64,
+) -> handoff::Reply {
+    let Some(event) = handoff::decode(action, anchor, facts & 1 != 0, facts & 2 != 0) else {
+        return state.view();
+    };
+    state.step(event, now)
 }

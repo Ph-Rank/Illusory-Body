@@ -67,6 +67,7 @@
     <ClInclude Include="VnPointerRelay.h" />
     <ClInclude Include="VnInputCore.h" />
     <ClInclude Include="VnRelaySession.h" />
+    <ClInclude Include="VnPointerHandoff.h" />
     <ClInclude Include="VnPressHits.h" />
     <ClInclude Include="VnInputQueue.h" />
     <ClInclude Include="VnMouseButtons.h" />

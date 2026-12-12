@@ -62,6 +62,9 @@ public:
 		HWND localPositionTarget{};
 		DWORD physicalSequence = 0;
 		bool restoreDisplayedCursor = false;
+		// A correction after touch teardown is valid only before this
+		// MonotonicMillis deadline. Zero is an ordinary return/refresh.
+		uint64_t correctionUntil = 0;
 	};
 
 	struct ParkedPosition {

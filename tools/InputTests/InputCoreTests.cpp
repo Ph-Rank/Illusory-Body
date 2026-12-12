@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "VnInputCore.h"
 #include "VnRelaySession.h"
+#include "VnPointerHandoff.h"
 #include "VnPressHits.h"
 #include "PlaybackSession.h"
 #include "include/ScalingFeedback.h"
@@ -22,6 +23,49 @@ void Check(bool ok, const char* message) {
 
 Report Event(UINT message, LONG n) {
 	return {{n, -n}, message, 0, 1, 9, false, ULONGLONG(n), true, 1};
+}
+
+void TestPointerHandoff() {
+	using D = HandoffDecision;
+	constexpr uint64_t base = 1ull << 36;
+	constexpr CursorStamp owner{13, 27, 0xffffffffu};
+	constexpr CursorAnchor target{{-1771, -231}, owner}, native{{-968, 83}, owner};
+	PointerHandoff handoff;
+	Check(!handoff.Tracking() && !handoff.Settling() && !handoff.Retire(base, target), "idle takeover");
+	handoff.Begin(base);
+	Check(handoff.Tracking() && handoff.Committed(base+19, true, false) == D::Wait &&
+		handoff.Committed(base+20, true, false) == D::FollowActual &&
+		handoff.Committed(base+21, true, true) == D::FollowCommitted, "deferred physical ownership");
+	Check(handoff.HeldAtOrigin(base+25) == D::Wait && handoff.Delay() == 2 &&
+		handoff.HeldAtOrigin(base+26) == D::Cancel, "takeover held past release budget");
+	handoff.Reset();
+	handoff.Begin(base);
+	Check(handoff.Desktop(base+80, false, false) == D::FollowCommitted &&
+		handoff.Desktop(base+93, true, false) == D::FollowActual &&
+		handoff.Desktop(base+94, true, false) == D::Present && !handoff.Tracking(), "desktop presentation delay");
+	handoff.Begin(base);
+	Check(handoff.Desktop(base, false, false) == D::FollowCommitted &&
+		handoff.Desktop(base+38, false, false) == D::Present, "desktop presentation ceiling");
+	for (auto stamp : { CursorStamp{14, 27, owner.hardware}, CursorStamp{13, 28, owner.hardware}, CursorStamp{13, 27, 0} }) {
+		handoff.Begin(base);
+		Check(handoff.Retire(base, target) && handoff.Settling() &&
+			handoff.Anchor().point.x == -1771 && handoff.Anchor().stamp == owner, "own original projection");
+		handoff.EndTracking();
+		Check(handoff.Observe(base+1, {native.point,stamp}, true, true) == D::Superseded &&
+			!handoff.Settling() && handoff.Observe(base+2, native, true, true) == D::Ignore,
+			"change of layout, owner or hardware revokes correction");
+	}
+	handoff.Begin(base);
+	Check(handoff.Retire(base, target) && handoff.Observe(base+6, native, true, true) == D::Correct &&
+		handoff.Remaining() == 12 && handoff.Delay() == 1, "one correction with original deadline");
+	Check(handoff.Observe(base+7, native, true, true) == D::Wait && handoff.Delay() == 11 &&
+		handoff.Observe(base+18, target, false, true) == D::Settled, "confirmed final cursor pixel");
+	handoff.Begin(base);
+	Check(handoff.Retire(base, target) && handoff.Observe(base+18, native, true, true) == D::Superseded,
+		"late promotion cannot move cursor");
+	handoff.Begin(base);
+	Check(handoff.Retire(base, target) && handoff.Incoming() == D::Superseded &&
+		!handoff.Settling(), "a queued remote report owns the next point");
 }
 
 void TestPressHits() {
@@ -517,6 +561,7 @@ void TestInputCore() {
 	TestPlayback();
 	TestFeedback();
 	TestPressHits();
+	TestPointerHandoff();
 	RelaySession pointer;
 	Check(!pointer.IsLocal() && !pointer.Hovering() && !pointer.Pressed(), "idle input adapter");
 	Check(!pointer.BeginPress(false) && pointer.Select(true, true), "source required");
