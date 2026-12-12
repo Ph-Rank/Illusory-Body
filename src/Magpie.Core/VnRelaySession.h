@@ -9,10 +9,12 @@ namespace Detail {
 struct alignas(8) RelayStorage { std::byte data[32]; };
 enum class Owner : uint8_t { Unassigned, Remote, LocalTouch, LocalNative };
 enum class Stage : uint8_t { Idle, Pressing, Held, Releasing, Draining };
+enum class Hover : uint8_t { Away, Positioned, Ordered };
 struct RelayView {
 	Owner owner;
 	Stage stage;
-	uint8_t hover, accepted;
+	Hover hover;
+	uint8_t accepted;
 };
 static_assert(sizeof(RelayView) == 4 && alignof(RelayView) == 1);
 extern "C" {
@@ -37,11 +39,12 @@ public:
 
 	bool IsLocal() const noexcept { return _view.owner == Owner::LocalTouch || IsNative(); }
 	bool IsNative() const noexcept { return _view.owner == Owner::LocalNative; }
-	bool Hovering() const noexcept { return _view.hover != 0; }
+	bool Hovering() const noexcept { return _view.hover != Detail::Hover::Away; }
 	bool Pressed() const noexcept { return _view.stage != Stage::Idle && !Draining(); }
 	bool Draining() const noexcept { return _view.stage == Stage::Draining; }
 	bool NativeEdgeReady() const noexcept {
-		return IsNative() && Hovering() && (_view.stage == Stage::Idle || _view.stage == Stage::Held);
+		return IsNative() && _view.hover == Detail::Hover::Ordered &&
+			(_view.stage == Stage::Idle || _view.stage == Stage::Held);
 	}
 	bool AwaitingPress() const noexcept { return _view.stage == Stage::Pressing; }
 	bool AwaitingRelease() const noexcept { return _view.stage == Stage::Releasing; }

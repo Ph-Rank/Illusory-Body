@@ -2792,7 +2792,11 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		deliveredHover = at;
 		hoverViewport = projection.viewport;
 		returning = hoverTransfer = keepSoftwareCursorAtGame = nativeHoverParked = true;
-		pointerSession.Arrive();
+		// A movement can reach Windows before the game's cached position.
+		// Keep the next move and press together until this position has
+		// carried an ordered click. A stationary release preserves it.
+		if (report.message == WM_MOUSEMOVE || !sameNativePoint || !pointerSession.Hovering())
+			pointerSession.Arrive();
 		relayFinishDue = GetTickCount64() + 8;
 		// Shape-only reads start after the normal local hover has settled.
 		// Button and wheel reports never start a probe.

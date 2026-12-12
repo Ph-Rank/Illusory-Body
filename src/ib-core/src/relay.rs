@@ -63,11 +63,31 @@ enum Gesture {
     },
 }
 
+// Placing the system pointer does not guarantee the target has consumed
+// WM_MOUSEMOVE. Only reuse a placement after a press was ordered with its
+// move at the same pixel. A later move always revokes that permission.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Hover {
+    #[default]
+    Away,
+    Positioned,
+    Ordered,
+}
+
+impl Hover {
+    fn revoke(&mut self) {
+        if *self == Self::Ordered {
+            *self = Self::Positioned;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Session {
     owner: Owner,
     gesture: Gesture,
-    hover: bool,
+    hover: Hover,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,7 +105,7 @@ pub enum Stage {
 pub struct View {
     pub owner: Owner,
     pub stage: Stage,
-    pub hover: u8,
+    pub hover: Hover,
     pub accepted: u8,
 }
 
@@ -116,7 +136,7 @@ impl Session {
                 Releasing { .. } => Stage::Releasing,
                 Draining { .. } => Stage::Draining,
             },
-            hover: self.hover as u8,
+            hover: self.hover,
             accepted: accepted as u8,
         }
     }
@@ -152,21 +172,28 @@ impl Session {
             (_, Action::Select(Owner::None)) => return false,
             (Idle, Action::Select(next)) => {
                 if next.local() != self.owner.local() {
-                    self.hover = false;
+                    self.hover = Hover::Away;
+                } else if next != self.owner {
+                    self.hover.revoke();
                 }
                 self.owner = next;
             }
             // A change of source requires a real handoff, never an accidental
             // release from someone else's button.
             (Held { .. }, Action::Select(next)) if next == self.owner => {}
-            (_, Action::Arrive) if self.owner != Owner::None => self.hover = true,
-            (_, Action::Leave) => self.hover = false,
+            (Idle | Held { .. }, Action::Arrive) if self.owner != Owner::None => {
+                self.hover = Hover::Positioned;
+            }
+            (_, Action::Leave) => self.hover = Hover::Away,
             (Idle, Action::Press { captured }) if self.owner != Owner::None => {
                 self.gesture = Pressing {
                     captured_before: captured,
                 };
             }
             (Pressing { captured_before }, Action::Pressed) => {
+                if self.owner == Owner::LocalNative && self.hover == Hover::Positioned {
+                    self.hover = Hover::Ordered;
+                }
                 self.gesture = Held { captured_before }
             }
             (Held { captured_before }, Action::Release { captured }) => {
@@ -186,8 +213,11 @@ impl Session {
             ) => {
                 self.gesture = self.drain(capture, captured, acknowledged, now);
             }
-            (Draining { .. }, Action::Invalidate) | (_, Action::Disarm) => self.gesture = Idle,
-            (_, Action::Invalidate) => {}
+            (Draining { .. }, Action::Invalidate) | (_, Action::Disarm) => {
+                self.hover.revoke();
+                self.gesture = Idle;
+            }
+            (_, Action::Invalidate) => self.hover.revoke(),
             _ => return false,
         }
         true
@@ -359,6 +389,49 @@ mod tests {
     }
 
     #[test]
+    fn only_a_press_ordered_at_this_placement_allows_native_reuse() {
+        let mut p = Session::default();
+        p.step(Select(Owner::LocalNative));
+        assert_eq!(p.step(Arrive).hover, Hover::Positioned);
+        p.step(Press { captured: false });
+        assert_eq!(p.step(Arrive).accepted, 0);
+        assert_eq!(p.step(Pressed).hover, Hover::Ordered);
+        let mut drag = p;
+        assert_eq!(drag.step(Arrive).hover, Hover::Positioned);
+        drag.step(Release { captured: true });
+        assert_eq!(
+            drag.step(Released {
+                captured: false,
+                now: 5
+            })
+            .hover,
+            Hover::Positioned
+        );
+        p.step(Release { captured: true });
+        p.step(Released {
+            captured: false,
+            now: 5,
+        });
+        assert_eq!(p.step(Select(Owner::LocalNative)).hover, Hover::Ordered);
+        for action in [
+            Leave,
+            Invalidate,
+            Disarm,
+            Arrive,
+            Select(Owner::LocalTouch),
+            Select(Owner::Remote),
+            Reset,
+        ] {
+            let mut changed = p;
+            assert_ne!(changed.step(action).hover, Hover::Ordered);
+            assert_ne!(
+                changed.step(Select(Owner::LocalNative)).hover,
+                Hover::Ordered
+            );
+        }
+    }
+
+    #[test]
     fn every_reachable_session_rejects_invalid_or_stale_transitions() {
         // Close the finite transition graph, including cancellation in flight.
         let mut reachable = [Session::default(); 128];
@@ -378,6 +451,13 @@ mod tests {
                         }
                         if result.owner == Owner::None {
                             assert_eq!(p, Session::default());
+                        }
+                        if result.hover == Hover::Ordered {
+                            assert_eq!(result.owner, Owner::LocalNative);
+                            assert!(
+                                original.hover == Hover::Ordered
+                                    || (result.accepted != 0 && matches!(action, Pressed))
+                            );
                         }
                         if result.stage == Stage::Draining {
                             assert!(result.owner.local());
@@ -410,7 +490,17 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 73);
+        // The 73 away/positioned states remain reachable. Only the native
+        // owner can add 1 idle, 2 pressing, 2 held, 3 releasing and
+        // 3 capture kinds x 3 timestamps of ordered placements.
+        assert_eq!(
+            reachable[..n]
+                .iter()
+                .filter(|p| p.hover != Hover::Ordered)
+                .count(),
+            73
+        );
+        assert_eq!(n, 73 + 1 + 2 + 2 + 3 + 3 * 3);
         for code in [0, 14, u32::MAX] {
             assert!(decode(code, false, 0).is_none());
         }

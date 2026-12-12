@@ -269,7 +269,7 @@ void TestInputCore() {
 	Check(!pointer.IsLocal() && !pointer.Hovering() && !pointer.Pressed(), "idle input adapter");
 	Check(!pointer.BeginPress(false) && pointer.Select(true, true), "source required");
 	pointer.Arrive();
-	Check(pointer.IsNative() && pointer.Hovering() && pointer.NativeEdgeReady(), "settled local button may pass through");
+	Check(pointer.IsNative() && pointer.Hovering() && !pointer.NativeEdgeReady(), "positioning alone cannot order a press");
 	Check(pointer.BeginPress(false) && pointer.AwaitingPress() && pointer.Pressed() &&
 		!pointer.NativeEdgeReady(), "unconfirmed press cannot pass an up");
 	Check(!pointer.Select(false, false) && pointer.ConfirmPress() && !pointer.ConfirmPress(), "exclusive owner");
@@ -280,6 +280,9 @@ void TestInputCore() {
 	pointer.Observe(true, 43);
 	Check(pointer.Draining() && !pointer.Select(true, true), "release handler still has capture");
 	pointer.Observe(false, 43);
+	Check(!pointer.Draining() && pointer.NativeEdgeReady(), "ordered position permits a repeat click");
+	pointer.Arrive();
+	Check(!pointer.NativeEdgeReady(), "movement invalidates the previous ordered pixel");
 	Check(!pointer.Draining() && pointer.Select(false, false) && !pointer.Hovering() && !pointer.NativeEdgeReady(), "handoff after capture");
 	Check(pointer.BeginPress(false) && pointer.ConfirmPress() && pointer.BeginRelease(true) &&
 		pointer.ConfirmRelease(true, 45) && !pointer.Draining(), "remote does not inherit capture fence");
