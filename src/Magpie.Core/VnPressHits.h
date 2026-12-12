@@ -3,6 +3,7 @@
 #include <array>
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <windows.h>
 
 namespace Magpie::InputCore {
@@ -17,7 +18,8 @@ class PressHits {
 public:
 	class Shape {
 		friend class PressHits;
-		std::array<POINT, Capacity> _points{};
+		// A new target can arrive before any of the eight leases expires.
+		std::array<POINT, Capacity + 1> _points{};
 		size_t _count = 0;
 	public:
 		const POINT* begin() const noexcept { return _points.data(); }
@@ -58,6 +60,16 @@ public:
 			if (radius >= 0 && dx >= -radius && dx <= radius && dy >= -radius && dy <= radius) continue;
 			result._points[result._count++] = p;
 		}
+		return result;
+	}
+
+	// The visible region is a set. A target that is already a retained
+	// press has the same shape before, during and after its placement.
+	Shape OpenPixels(RECT picture, std::optional<POINT> target, uint64_t now) const noexcept {
+		auto result = ExtraPixels(picture, target.value_or(POINT{}), target ? 0 : -1, now);
+		if (target && target->x >= picture.left && target->x < picture.right &&
+			target->y >= picture.top && target->y < picture.bottom)
+			result._points[result._count++] = *target;
 		return result;
 	}
 

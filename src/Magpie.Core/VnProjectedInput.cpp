@@ -1332,11 +1332,14 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		const RECT picture = frame;
 		const bool contains = PtInRect(&picture,at) != FALSE;
 		const bool split = guardEntireWindow && !contains;
-		const bool cutout = !guardEntireWindow && contains;
+		// Native mouse packets carry an exact physical pixel. Only tablet
+		// input needs an adjacent hit area to tolerate coordinate rounding.
+		const bool exact = keepPressHits && !guardEntireWindow && contains;
+		const bool cutout = !keepPressHits && !guardEntireWindow && contains;
 		const LONG padding = cutout && (!touchInRange || includeAdjacent) ? 1 : 0;
 		const HWND toolbar = ScalingWindow::Get().VisiblePlayerToolbar();
 		const auto extraPixels = keepPressHits ?
-			localPressHits.ExtraPixels(picture, at, cutout ? padding : -1, GetTickCount64()) : InputCore::PressHits::Shape{};
+			localPressHits.OpenPixels(picture, exact ? std::optional{at} : std::nullopt, GetTickCount64()) : InputCore::PressHits::Shape{};
 		const GuardRegion region{picture, split || cutout ? at : POINT{}, toolbar, padding, split, cutout, extraPixels};
 		if (opened && guardRegion && IsWindowVisible(guard.get()) && EqualRect(&guardRegion->picture,&picture) &&
 			SamePoint(guardRegion->point,region.point) && guardRegion->padding == padding &&
@@ -2712,10 +2715,16 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		const bool settledPress = down && sameNativePoint && (touchInRange || pointerSession.IsNative()) && !parkedTouch && GameAt(at);
 		const auto before = cancellation;
 		if (pointerSession.IsNative() && !originalRelease && !SamePoint(at, current)) {
-			if (!OpenAt(at, true, false, report.localMouse) || !RelayAllowed()) { Cancel(true); return true; }
+			// Position directly over a verified game pixel when the local
+			// cursor is already masked. Closing the old hit and then opening
+			// the new one in separate commits also hides movement from the game.
+			const bool placeOnGame = report.localMouse && wasNative && opened && PtInRect(&view, at);
+			if (!OpenAt(at, !placeOnGame, false, report.localMouse) || !RelayAllowed()) { Cancel(true); return true; }
 			const HWND target = WindowFromPoint(at);
-			// Revisiting a retained press point leaves it open to the game.
-			if (target != guard.get() && !player.SrcTracker().OwnsInputWindow(target)) { Cancel(true); return true; }
+			if ((placeOnGame || target != guard.get()) && !player.SrcTracker().OwnsInputWindow(target)) {
+				Cancel(true);
+				return true;
+			}
 			PublishRelay();
 			const VnPointerRelay::PointerReturn request{.target=at, .observed=current, .layout=report.layout,
 				.deadline=GetTickCount64() + RelayDeliveryTimeout, .localPositionTarget=target,
@@ -2756,7 +2765,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			if (!ConfirmTouchPosition(at, report.position, route)) return true;
 		}
 		bool adjacent = false;
-		if (down && !nativeButton) {
+		if (down && !nativeButton && !pointerSession.IsNative()) {
 			const RECT& sourceRect = projection.source;
 			const POINT neighboringPixels[] = {
 				{at.x - 1, at.y - 1}, {at.x + 1, at.y - 1}, {at.x - 1, at.y + 1}, {at.x + 1, at.y + 1}

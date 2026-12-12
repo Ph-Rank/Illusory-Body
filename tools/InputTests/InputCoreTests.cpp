@@ -48,6 +48,15 @@ void TestPressHits() {
 	hits.Remember({8, 0}, 70);
 	const auto bounded = pixels(0);
 	Check(bounded.end() - bounded.begin() == 8 && bounded.begin()->x == 2, "replace oldest without exposing a gap");
+	Check(hits.OpenPixels(picture, POINT{3, 0}, 0) == bounded &&
+		hits.OpenPixels(picture, POINT{8, 0}, 0) == bounded, "revisiting exact hits keeps the same region");
+	Check(hits.OpenPixels(picture, std::nullopt, 0) == bounded &&
+		hits.OpenPixels(picture, POINT{10, 0}, 0) == bounded, "unrequested and out of bounds pixels stay closed");
+	const auto withNewTarget = hits.OpenPixels(picture, POINT{-2, 0}, 0);
+	Check(withNewTarget.end() - withNewTarget.begin() == 9 &&
+		(withNewTarget.end() - 1)->x == -2, "one exact target plus all eight leases");
+	const auto only = hits.OpenPixels(picture, POINT{1, 0}, 70);
+	Check(only.end() - only.begin() == 1 && only.begin()->x == 1, "expiry preserves the current target only");
 	Check(pixels(57) != empty && pixels(70) == empty, "expiry without new input");
 	hits.Remember({-90, -10}, 74);
 	const auto edge = hits.ExtraPixels(picture, {LONG_MAX, LONG_MIN}, 1, 70);
