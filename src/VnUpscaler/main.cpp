@@ -8,6 +8,7 @@
 #include "DirectXHelper.h"
 #include "Logger.h"
 #include "PanelLayout.h"
+#include "PlaybackSession.h"
 #include "PlayerIsolation.h"
 #include "PlayerVolumes.h"
 #include "OutputDisplays.h"
@@ -44,10 +45,9 @@ namespace {
 using namespace Magpie;
 
 constexpr wchar_t WindowClass[] = L"VN_Upscaler_Control";
-constexpr UINT ScaleErrorMessage = WM_APP + 1;
+constexpr UINT PlaybackChangedMessage = WM_APP + 1;
 constexpr UINT SnapshotReadyMessage = WM_APP + 2;
 constexpr UINT ComparisonReadyMessage = WM_APP + 3;
-constexpr UINT DetachedReadyMessage = WM_APP + 4;
 constexpr UINT UiRequestMessage = WM_APP + 5;
 constexpr wchar_t UiRuntimeChangedMessage[] = L"VNUpscaler.Player.RuntimeChanged";
 constexpr int RefreshId = 100;
@@ -596,10 +596,9 @@ struct WindowChoice {
 
 struct StartAttempt {
 	HWND source;
-	DWORD process;
 	Vn::Profile profile;
 	std::optional<bool> windowedOverride;
-	bool preferredFastAdapter = false;
+	std::shared_ptr<ScalingFeedback> feedback;
 	bool reportedBlackOpening = false;
 };
 
@@ -649,12 +648,16 @@ struct Controls {
 	HWND streamViewport = nullptr;
 	std::vector<WindowChoice> choices;
 	Vn::PanelLayout layout{ PanelContent };
-	bool awaitingFirstFrame = false;
-	bool wasScaling = false;
+	Vn::PlaybackSession playback;
 	VnPlayerView lastView = VnPlayerView::None;
 	bool choosingPublication = false;
 	UINT_PTR comparisonTicket = 0;
-	std::optional<StartAttempt> pendingStart;
+	std::optional<StartAttempt> attempt;
+	void RetirePlayback() noexcept {
+		if (attempt) attempt->feedback->Cancel();
+		attempt.reset();
+		playback.Stop();
+	}
 	std::optional<Attachment> attachment;
 	std::optional<DetachedTarget> detachedTarget;
 	std::unique_ptr<Vn::UiSession> uiSession;
@@ -771,21 +774,18 @@ const wchar_t* ErrorText(ScalingError error) noexcept {
 	}
 }
 
-void ReportError(HWND source, ScalingError error) noexcept {
+void ReportError(HWND, ScalingError error) noexcept {
 	Logger::Get().Error(fmt::format("Scaling error {}", int(error)));
-	if (HWND panel = controlWindow.load()) {
-		PostMessageW(panel, ScaleErrorMessage, WPARAM(error), LPARAM(source));
-	}
+}
+
+void NotifyPlayback(uint64_t ticket) noexcept {
+	static_assert(sizeof(ticket) <= sizeof(WPARAM));
+	if (HWND panel = controlWindow.load())
+		PostMessageW(panel, PlaybackChangedMessage, WPARAM(ticket), 0);
 }
 
 void ReportStatus(HWND, std::wstring_view heading, std::wstring_view message) noexcept {
 	Logger::Get().Info(fmt::format("{} {}", StrHelper::UTF16ToUTF8(heading), StrHelper::UTF16ToUTF8(message)));
-}
-
-void ReportDetachedReady(HWND source) noexcept {
-	if (const HWND panel = controlWindow.load()) {
-		PostMessageW(panel, DetachedReadyMessage, 0, LPARAM(source));
-	}
 }
 
 bool IsSource(HWND window) noexcept {
@@ -1260,7 +1260,6 @@ ScalingOptions MakeOptions(const Vn::Profile& profile, std::optional<bool> windo
 		options.IsAlignedInput(false);
 		options.IsWindowedMode(false);
 		options.IsAllowScalingMaximized(true);
-		options.detachedOutputReady = ReportDetachedReady;
 	}
 	options.fullscreenInitialToolbarState = ToolbarState::Off;
 	options.windowedInitialToolbarState = ToolbarState::Off;
@@ -1370,22 +1369,31 @@ bool PreferFastPlayerAdapter(const Vn::Profile& profile, const ScalingOptions& o
 }
 
 bool StartAttemptFor(HWND source, const Vn::Profile& profile, bool force,
-	std::optional<bool> windowedOverride = std::nullopt, bool allowFastAdapter = true) {
-	++controls.comparisonTicket;
-	const DWORD process = SourcePid(source);
+	std::optional<bool> windowedOverride = std::nullopt,
+	Vn::PlaybackSession::Action reason = Vn::PlaybackSession::Action::Queue) {
+	using Action = Vn::PlaybackSession::Action;
+	DWORD process = 0;
+	const DWORD thread = GetWindowThreadProcessId(source, &process);
+	if (!process || !thread) return false;
+	const bool retry = reason == Action::RetryOnDisplay || reason == Action::RetryWithGdi;
+	if (retry && (!controls.attempt || !controls.attempt->feedback->MatchesSource(source))) return false;
 	auto options = MakeOptions(profile, windowedOverride);
-	const bool preferFast = allowFastAdapter && process && PreferFastPlayerAdapter(profile, options);
+	const bool preferFast = !retry && PreferFastPlayerAdapter(profile, options);
 	if (preferFast) {
 		options.graphicsPreference = GraphicsPreference::HighPerformance;
 		Logger::Get().Info("Automatic GPU selection prefers the high-performance adapter for this effect");
 	}
-	if (!process || !runtime->Start(source, std::move(options), force)) {
-		controls.pendingStart.reset();
-		controls.awaitingFirstFrame = false;
+
+	if (!retry && !controls.playback.Begin(preferFast)) return false;
+	const auto ticket = controls.playback.Ticket();
+	++controls.comparisonTicket;
+	if (controls.attempt) controls.attempt->feedback->Cancel();
+	options.feedback = std::make_shared<ScalingFeedback>(ticket, source, process, thread, NotifyPlayback);
+	controls.attempt = StartAttempt{ source, profile, windowedOverride, options.feedback };
+	if (!runtime->Start(source, std::move(options), force)) {
+		controls.RetirePlayback();
 		return false;
 	}
-	controls.pendingStart = StartAttempt{ source, process, profile, windowedOverride, preferFast };
-	controls.awaitingFirstFrame = true;
 	if (controls.attachment) {
 		auto& attachment = *controls.attachment;
 		attachment.deadline = Clock::now() + std::chrono::seconds(30);
@@ -1508,9 +1516,7 @@ bool CheckPlayerVolumes(HWND panel) noexcept {
 
 void EndInteractivePublication(const wchar_t* status) noexcept {
 	++controls.comparisonTicket;
-	controls.pendingStart.reset();
-	controls.awaitingFirstFrame = false;
-	controls.wasScaling = false;
+	controls.RetirePlayback();
 	controls.detachedTarget.reset();
 	runtime->Stop();
 	detachedOutput.reset();
@@ -1536,7 +1542,7 @@ bool PollDetachedTarget(HWND panel) noexcept {
 			L"源窗口已关闭，后台发布已停止。",
 			L"來源視窗已關閉，背景傳送已停止。",
 			L"入力元のウィンドウが閉じたため、バックグラウンド出力を停止しました。"),
-			controls.awaitingFirstFrame ? 6 : 0);
+			controls.playback.Starting() ? 6 : 0);
 	}
 	if (state != WAIT_TIMEOUT) {
 		Logger::Get().Win32Error("Could not monitor the detached source process");
@@ -1545,7 +1551,7 @@ bool PollDetachedTarget(HWND panel) noexcept {
 			L"無法繼續追蹤來源視窗。",
 			L"入力元のウィンドウを追跡できなくなりました。"), 6);
 	}
-	if (controls.awaitingFirstFrame && Clock::now() >= target.startupDeadline) {
+	if (controls.playback.Starting() && Clock::now() >= target.startupDeadline) {
 		Logger::Get().Error("The detached source did not produce a first frame within the startup limit");
 		return end(UiText(L"The source did not produce a first frame.",
 			L"源窗口未提供首帧。",
@@ -1601,7 +1607,7 @@ bool PollAttachment(HWND panel) {
 			ClosePanelWithCode(panel, 6);
 			return false;
 		}
-		if (controls.awaitingFirstFrame && now >= attachment.deadline &&
+		if (controls.playback.Starting() && now >= attachment.deadline &&
 			SourcePid(attachment.source) == exactPid) {
 			Logger::Get().Error("The attached game did not produce a first frame within the startup limit");
 			ClosePanelWithCode(panel, 6);
@@ -1753,7 +1759,7 @@ bool CompleteShortcutCapture(bool allowed) {
 			L"请切回游戏，再按一次放大快捷键。",
 			L"請切回遊戲，再按一次放大快速鍵。",
 			L"ゲームに戻り、拡大のショートカットをもう一度押してください。"));
-	} else if (runtime->State() == ScalingState::Idle && !controls.awaitingFirstFrame && !controls.foregroundCountdown) {
+	} else if (runtime->State() == ScalingState::Idle && !controls.playback.Starting() && !controls.foregroundCountdown) {
 		StartForegroundGame(request->windowed);
 	}
 	return true;
@@ -1813,7 +1819,7 @@ void UpdatePlayerViewStatus(HWND output) {
 }
 
 bool ArmForegroundCountdown(std::optional<bool> windowed = std::nullopt) noexcept {
-	if (controls.shortcutCapture || controls.foregroundCountdown || controls.awaitingFirstFrame ||
+	if (controls.shortcutCapture || controls.foregroundCountdown || controls.playback.Starting() ||
 		runtime->State() != ScalingState::Idle) return false;
 	controls.foregroundCountdown.emplace(Controls::ForegroundCountdown{Clock::now() + std::chrono::seconds(3), windowed});
 	return true;
@@ -1857,7 +1863,7 @@ void StartInteractivePublication(HWND panel) {
 		return;
 	}
 	if (controls.choosingPublication || controls.detachedTarget || controls.attachment ||
-		textureManifest || runtime->State() != ScalingState::Idle || controls.awaitingFirstFrame) {
+		textureManifest || runtime->State() != ScalingState::Idle || controls.playback.Starting()) {
 		SetStatus(UiText(L"Stop the current scaling session before publishing background video.",
 			L"请先停止当前放大，再发布后台画面。",
 			L"請先停止放大，再傳送背景畫面。",
@@ -1956,8 +1962,7 @@ void StopScaling() {
 		return;
 	}
 	++controls.comparisonTicket;
-	controls.pendingStart.reset();
-	controls.awaitingFirstFrame = false;
+	controls.RetirePlayback();
 	if (controls.attachment) {
 		controls.attachment->paused = true;
 	}
@@ -1992,9 +1997,9 @@ void RequestRegionSnapshot(RegionPurpose purpose) {
 bool ApplyScalingShortcut(bool windowed) {
 	if (controls.detachedTarget || controls.choosingPublication) return false;
 	controls.foregroundCountdown.reset();
-	if (controls.uiSession && !controls.awaitingFirstFrame && runtime->State() == ScalingState::Scaling) {
+	if (controls.uiSession && !controls.playback.Starting() && runtime->State() == ScalingState::Scaling) {
 		runtime->ToggleScaling(windowed);
-	} else if (controls.awaitingFirstFrame || runtime->State() != ScalingState::Idle) {
+	} else if (controls.playback.Starting() || runtime->State() != ScalingState::Idle) {
 		StopScaling();
 	} else if (controls.uiSession) {
 		StartForegroundShortcut(windowed);
@@ -2304,8 +2309,8 @@ void WriteUiState(UiWriter& writer, bool full) {
 	writer.Key("revision"); writer.Uint64(controls.uiRevision);
 	writer.Key("status"); WriteUiText(writer, ReadControlText(controls.status));
 	writer.Key("state"); writer.String(controls.shortcutCapture ? "permission" :
-		controls.foregroundCountdown ? "countdown" : controls.awaitingFirstFrame ? "starting"
-		: state == ScalingState::Idle ? "idle" : controls.wasScaling ? "active" : "starting");
+		controls.foregroundCountdown ? "countdown" : controls.playback.Starting() ? "starting"
+		: state == ScalingState::Idle ? "idle" : controls.playback.Playing() ? "active" : "starting");
 	writer.Key("secondsLeft"); writer.Int(controls.foregroundCountdown ? int(std::max<int64_t>(0,
 		std::chrono::ceil<std::chrono::seconds>(controls.foregroundCountdown->deadline - Clock::now()).count())) : 0);
 	writer.Key("fullscreenShortcut"); writer.Bool(controls.fullscreenShortcutKey != 0);
@@ -2389,7 +2394,7 @@ UiEditResult ApplyUiEdit(std::string_view key, const rapidjson::Value& value) {
 	}
 
 	if (!profiles.Save(GlobalPlayerSettings, profile)) return UiEditResult::WriteFailed;
-	if (runtime->State() == ScalingState::Idle && !controls.awaitingFirstFrame) {
+	if (runtime->State() == ScalingState::Idle && !controls.playback.Starting()) {
 		SetStatus(UiText(L"Global settings saved.", L"全局设置已保存。", L"全域設定已儲存。", L"共通設定を保存しました。"));
 	} else {
 		SetStatus(UiText(L"Global settings saved. They apply the next time you start upscaling.",
@@ -2430,7 +2435,7 @@ std::string HandleUiRequest(HWND panel, std::string_view request) {
 		} else if (op == "language") {
 			if (const auto language = Vn::ParseUiLanguage(StrHelper::UTF8ToUTF16(string("value")))) {
 				Vn::CurrentUiLanguage = *language;
-				SetStatus(controls.wasScaling ? UiText(L"Scaling is active.", L"正在放大游戏画面。", L"正在放大遊戲畫面。", L"ゲーム画面を拡大中です。") : ReadyStatus());
+				SetStatus(controls.playback.Playing() ? UiText(L"Scaling is active.", L"正在放大游戏画面。", L"正在放大遊戲畫面。", L"ゲーム画面を拡大中です。") : ReadyStatus());
 				valid = true;
 			}
 		} else if (op == "edit" && json.HasMember("value")) {
@@ -2471,6 +2476,120 @@ std::string HandleUiRequest(HWND panel, std::string_view request) {
 	WriteUiState(writer, op != "status");
 	writer.EndObject();
 	return { buffer.GetString(), buffer.GetSize() };
+}
+
+void HandlePlaybackFailure(HWND hwnd, uint64_t ticket, ScalingError error) {
+	using Action = Vn::PlaybackSession::Action;
+	const auto& current = *controls.attempt;
+	const HWND source = current.source;
+	const bool starting = controls.playback.Starting();
+	const bool attachedStart = starting && controls.attachment && controls.attachment->process;
+	const bool detachedStart = starting && controls.detachedTarget && controls.detachedTarget->source == source;
+	const bool canRetry = starting && current.feedback->MatchesSource(source) && IsSource(source);
+	const bool foreground = GetForegroundWindow() == source;
+	const bool changeAdapter = canRetry && foreground && (error == ScalingError::ScalingFailedGeneral ||
+		error == ScalingError::CaptureFailed || error == ScalingError::CreateFenceFailed);
+	const bool changeCapture = canRetry && error == ScalingError::CaptureFailed && !Win32Helper::IsAppSilo() &&
+		!scRgbMapping && !captureSecondaryWindows && current.profile.capture == Vn::Capture::Automatic &&
+		(detachedOutput || current.profile.alignedInput || foreground);
+
+	const auto next = controls.playback.Failed(ticket, changeAdapter, changeCapture);
+	if (next == Action::Ignore) return;
+	if (next == Action::RetryOnDisplay || next == Action::RetryWithGdi) {
+		auto profile = current.profile;
+		if (next == Action::RetryWithGdi) {
+			profile.capture = Vn::Capture::Gdi;
+			Logger::Get().Info("Graphics Capture failed. Trying GDI once for the same window");
+		} else {
+			Logger::Get().Info("Retrying the same game with the display adapter after an automatic GPU selection");
+		}
+		if (StartAttemptFor(source, profile, true, current.windowedOverride, next)) {
+			if (next == Action::RetryWithGdi) {
+				SetStatus(UiText(L"Trying another way to read the game image…",
+					L"正在换一种方式读取游戏画面…",
+					L"正在改用其他方式擷取遊戲畫面…",
+					L"別の方法でゲーム画面を取得しています…"));
+			}
+			return;
+		}
+	}
+
+	if (controls.detachedTarget && controls.detachedTarget->interactive && controls.detachedTarget->source == source) {
+		EndInteractivePublication(ErrorText(error));
+		return;
+	}
+	if (detachedStart || (attachedStart && SourcePid(source) == GetProcessId(controls.attachment->process.get()))) {
+		ClosePanelWithCode(hwnd, 6);
+		return;
+	}
+	controls.RetirePlayback();
+	SetStatus(ErrorText(error));
+}
+
+void RefreshPlayback(HWND hwnd) {
+	if (!controls.attempt || !controls.playback.Active()) return;
+	const auto ticket = controls.playback.Ticket();
+	auto& current = *controls.attempt;
+	const HWND source = current.source;
+	if (controls.automaticPlay && controls.playback.Starting() && !controls.detachedTarget && !controls.attachment &&
+		!current.feedback->MatchesSource(source)) {
+		StopScaling();
+		SetStatus(UiText(L"The game has closed. Upscaling stopped.",
+			L"游戏已关闭，放大已停止。",
+			L"遊戲已關閉，放大已停止。",
+			L"ゲームが閉じたため、拡大を終了しました。"));
+		return;
+	}
+	const auto view = current.feedback->Read();
+	// A failure can follow the first frame before the UI processes either
+	// wake-up. Once presented, the player must never silently restart.
+	const bool activated = view.presented && controls.playback.Starting() && controls.playback.Presented(ticket);
+	if (view.failure != ScalingError::NoError) {
+		HandlePlaybackFailure(hwnd, ticket, view.failure);
+		return;
+	}
+	if (view.finished && runtime->State() == ScalingState::Idle) {
+		if (controls.detachedTarget && controls.detachedTarget->interactive) {
+			EndInteractivePublication(UiText(L"Background publishing stopped.",
+				L"后台发布已停止。",
+				L"背景傳送已停止。",
+				L"バックグラウンド出力を停止しました。"));
+		} else {
+			controls.RetirePlayback();
+			SetStatus(UiText(L"Scaling stopped.", L"放大已停止。", L"放大已停止。", L"拡大を終了しました。"));
+		}
+		return;
+	}
+
+	const HWND output = view.output;
+	if (controls.playback.Starting() && output && !current.reportedBlackOpening &&
+		GetPropW(output, L"VN.WaitingForPicture") == source) {
+		current.reportedBlackOpening = true;
+		SetStatus(UiText(L"Waiting for the game picture. You can keep playing in the original window.",
+			L"等待游戏画面。你可以继续在原窗口操作。",
+			L"正在等待遊戲畫面顯示。你可以繼續在原視窗操作。",
+			L"ゲーム画面を待っています。元のウィンドウで操作を続けられます。"));
+		return;
+	}
+	if (activated) {
+		if (detachedOutput) {
+			SetStatus(controls.detachedTarget && controls.detachedTarget->interactive
+				? UiText(L"Background video is available. Select its .vns file in OBS.",
+					L"后台画面已就绪。请在 OBS 中选择对应的 .vns 文件。",
+					L"背景畫面已就緒。請在 OBS 選取對應的 .vns 檔案。",
+					L"バックグラウンド映像を出力中です。OBS で対応する .vns ファイルを選んでください。")
+				: UiText(L"Publishing frames to the external receiver.",
+					L"正在向外部接收端发布画面。",
+					L"正在將畫面傳送到外部接收端。",
+					L"外部の受信先に映像を転送しています。"));
+			return;
+		}
+		controls.lastView = VnPlayerView::None;
+		SetStatus(UiText(L"Scaling is active.", L"正在放大游戏画面。", L"正在放大遊戲畫面。", L"ゲーム画面を拡大中です。"));
+	}
+	if (output && controls.playback.Playing() && controls.uiSession && !view.finished &&
+		SourcePid(output) == GetCurrentProcessId() && GetPropW(output, L"Magpie.SrcHWND") == source)
+		UpdatePlayerViewStatus(output);
 }
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -2569,53 +2688,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 			if (controls.attachment && !PollAttachment(hwnd)) {
 				return 0;
 			}
-			if (controls.automaticPlay && controls.pendingStart && !controls.detachedTarget && !controls.attachment &&
-				SourcePid(controls.pendingStart->source) != controls.pendingStart->process) {
-				StopScaling();
-				SetStatus(UiText(L"The game has closed. Upscaling stopped.",
-					L"游戏已关闭，放大已停止。",
-					L"遊戲已關閉，放大已停止。",
-					L"ゲームが閉じたため、拡大を終了しました。"));
-				return 0;
-			}
-			const ScalingState state = runtime->State();
-			if (controls.awaitingFirstFrame && state == ScalingState::Scaling) {
-				const HWND output = FindWindowW(L"VN_Upscaler_Scaling", nullptr);
-				DWORD owner = 0;
-				GetWindowThreadProcessId(output, &owner);
-				if (owner == GetCurrentProcessId() && controls.pendingStart && !controls.pendingStart->reportedBlackOpening &&
-					GetPropW(output, L"VN.WaitingForPicture") == controls.pendingStart->source) {
-					controls.pendingStart->reportedBlackOpening = true;
-					SetStatus(UiText(L"Waiting for the game picture. You can keep playing in the original window.",
-						L"等待游戏画面。你可以继续在原窗口操作。",
-						L"正在等待遊戲畫面顯示。你可以繼續在原視窗操作。",
-						L"ゲーム画面を待っています。元のウィンドウで操作を続けられます。"));
-				}
-				if (owner == GetCurrentProcessId() && controls.pendingStart &&
-					GetPropW(output, L"Magpie.SrcHWND") == controls.pendingStart->source &&
-					(IsWindowVisible(output) || GetPropW(output, L"VN.PresentationReady") == controls.pendingStart->source)) {
-					controls.awaitingFirstFrame = false;
-					controls.pendingStart.reset();
-					controls.wasScaling = true;
-					controls.lastView = VnPlayerView::None;
-					SetStatus(UiText(L"Scaling is active.", L"正在放大游戏画面。", L"正在放大遊戲畫面。", L"ゲーム画面を拡大中です。"));
-					if (controls.uiSession) UpdatePlayerViewStatus(output);
-				}
-			} else if (controls.wasScaling && controls.uiSession && state == ScalingState::Scaling) {
-				const HWND output = FindWindowW(L"VN_Upscaler_Scaling", nullptr);
-				if (SourcePid(output) == GetCurrentProcessId() && GetPropW(output, L"VN.PresentationReady"))
-					UpdatePlayerViewStatus(output);
-			} else if (controls.wasScaling && state == ScalingState::Idle) {
-				if (controls.detachedTarget && controls.detachedTarget->interactive) {
-					EndInteractivePublication(UiText(L"Background publishing stopped.",
-						L"后台发布已停止。",
-						L"背景傳送已停止。",
-						L"バックグラウンド出力を停止しました。"));
-				} else {
-					controls.wasScaling = false;
-					SetStatus(UiText(L"Scaling stopped.", L"放大已停止。", L"放大已停止。", L"拡大を終了しました。"));
-				}
-			}
+			RefreshPlayback(hwnd);
 			return 0;
 		}
 		break;
@@ -2801,22 +2874,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 	case SnapshotReadyMessage:
 		HandleRegionSnapshot(hwnd);
 		return 0;
-	case DetachedReadyMessage:
-		if (controls.awaitingFirstFrame && controls.pendingStart &&
-			controls.pendingStart->source == reinterpret_cast<HWND>(lParam)) {
-			controls.awaitingFirstFrame = false;
-			controls.pendingStart.reset();
-			controls.wasScaling = true;
-			SetStatus(controls.detachedTarget && controls.detachedTarget->interactive
-				? UiText(L"Background video is available. Select its .vns file in OBS.",
-					L"后台画面已就绪。请在 OBS 中选择对应的 .vns 文件。",
-					L"背景畫面已就緒。請在 OBS 選取對應的 .vns 檔案。",
-					L"バックグラウンド映像を出力中です。OBS で対応する .vns ファイルを選んでください。")
-				: UiText(L"Publishing frames to the external receiver.",
-					L"正在向外部接收端发布画面。",
-					L"正在將畫面傳送到外部接收端。",
-					L"外部の受信先に映像を転送しています。"));
-		}
+	case PlaybackChangedMessage:
+		if (controls.playback.Matches(wParam)) RefreshPlayback(hwnd);
 		return 0;
 	case ComparisonReadyMessage:
 		if (UINT_PTR(lParam) == controls.comparisonTicket) {
@@ -2839,54 +2898,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 			}
 		}
 		return 0;
-	case ScaleErrorMessage: {
-		const auto error = ScalingError(wParam);
-		const HWND source = reinterpret_cast<HWND>(lParam);
-		if (controls.attachment && controls.attachment->source != source) {
-			return 0;
-		}
-		const bool matchingStart = controls.awaitingFirstFrame && controls.pendingStart && controls.pendingStart->source == source;
-		const bool attachedStart = matchingStart && controls.attachment && controls.attachment->process;
-		const bool detachedStart = matchingStart && controls.detachedTarget && controls.detachedTarget->source == source;
-		if (matchingStart && controls.pendingStart->preferredFastAdapter && SourcePid(source) == controls.pendingStart->process &&
-			GetForegroundWindow() == source && IsSource(source) && (error == ScalingError::ScalingFailedGeneral ||
-				error == ScalingError::CaptureFailed || error == ScalingError::CreateFenceFailed)) {
-			const auto attempt = *controls.pendingStart;
-			Logger::Get().Info("Retrying the same game with the display adapter after an automatic GPU selection");
-			if (StartAttemptFor(source, attempt.profile, true, attempt.windowedOverride, false)) return 0;
-		}
-		if (!Win32Helper::IsAppSilo() && !scRgbMapping && !captureSecondaryWindows && error == ScalingError::CaptureFailed && controls.pendingStart
-			&& controls.pendingStart->source == source
-			&& SourcePid(source) == controls.pendingStart->process
-			&& controls.pendingStart->profile.capture == Vn::Capture::Automatic
-			&& IsSource(source) && (detachedOutput || controls.pendingStart->profile.alignedInput || GetForegroundWindow() == source)) {
-			auto fallback = controls.pendingStart->profile;
-			fallback.capture = Vn::Capture::Gdi;
-			Logger::Get().Info("Graphics Capture failed; trying GDI once for the same window");
-			if (StartAttemptFor(source, fallback, true)) {
-				SetStatus(UiText(L"Trying another way to read the game image…",
-					L"正在换一种方式读取游戏画面…",
-					L"正在改用其他方式擷取遊戲畫面…",
-					L"別の方法でゲーム画面を取得しています…"));
-				return 0;
-			}
-		}
-
-		if (controls.detachedTarget && controls.detachedTarget->interactive && controls.detachedTarget->source == source) {
-			EndInteractivePublication(ErrorText(error));
-			return 0;
-		}
-		if (detachedStart || (attachedStart && SourcePid(source) == GetProcessId(controls.attachment->process.get()))) {
-			ClosePanelWithCode(hwnd, 6);
-			return 0;
-		}
-		controls.pendingStart.reset();
-		controls.awaitingFirstFrame = false;
-		controls.wasScaling = false;
-		SetStatus(ErrorText(error));
-		return 0;
-	}
 	case WM_DESTROY: {
+		controls.RetirePlayback();
 		std::lock_guard lock(snapshotMutex);
 		controlWindow.store(nullptr);
 		pendingSnapshot.reset();

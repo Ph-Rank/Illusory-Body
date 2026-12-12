@@ -3,6 +3,7 @@
 #include "VnRelaySession.h"
 #include "VnPressHits.h"
 #include "PlaybackSession.h"
+#include "include/ScalingFeedback.h"
 #include "VnInputQueue.h"
 #include "VnProjection.h"
 #include <cstdio>
@@ -51,6 +52,55 @@ void TestPressHits() {
 	hits.Remember({-90, -10}, 74);
 	const auto edge = hits.ExtraPixels(picture, {LONG_MAX, LONG_MIN}, 1, 70);
 	Check(edge != empty && edge.begin()->x == -90, "left and top are inclusive at negative origins");
+}
+
+void TestFeedback() {
+	using Magpie::ScalingFeedback;
+	using Magpie::ScalingError;
+	const HWND source = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE,
+		nullptr, GetModuleHandleW(nullptr), nullptr);
+	Check(source != nullptr, "private message-only test window");
+	static std::atomic<uint64_t> lastNotice{0};
+	static std::atomic<uint32_t> wakeups{0};
+	lastNotice = wakeups = 0;
+	const auto notify = [](uint64_t ticket) noexcept { lastNotice = ticket; ++wakeups; };
+	const auto process = GetCurrentProcessId(), thread = GetCurrentThreadId();
+	const uint64_t ticket = (uint64_t(1) << 42) + 123;
+	ScalingFeedback feedback(ticket, source, process, thread, notify);
+	Check(feedback.MatchesSource(source) && !feedback.MatchesSource(nullptr), "bind to the source instance");
+	Check(!ScalingFeedback(ticket, source, process + 1, thread, notify).MatchesSource(source) &&
+		!ScalingFeedback(ticket, source, process, thread + 1, notify).MatchesSource(source), "reject wrong PID or thread");
+
+	const auto error = static_cast<ScalingError>(7);
+	std::atomic<bool> complete = false;
+	std::thread worker([&] {
+		feedback.Bind(source);
+		feedback.Presented();
+		feedback.Presented();
+		feedback.Bind(nullptr);
+		feedback.Bind(source);
+		feedback.Failed(error);
+		feedback.Failed(static_cast<ScalingError>(8));
+		feedback.Finished();
+		complete.store(true, std::memory_order_release);
+	});
+	while (!complete.load(std::memory_order_acquire)) {
+		const auto view = feedback.Read();
+		Check(!view.finished || (!view.output && view.presented && view.failure == error), "coherent final observation");
+		std::this_thread::yield();
+	}
+	worker.join();
+	const auto result = feedback.Read();
+	Check(result.finished && result.presented && !result.output && result.failure == error, "preserve first failure");
+	Check(lastNotice == ticket && wakeups == 3, "one full-width notification per lifecycle edge");
+	ScalingFeedback next(ticket + 1, source, process, thread, notify);
+	next.Cancel();
+	next.Presented();
+	next.Failed(error);
+	next.Finished();
+	Check(next.Cancelled() && lastNotice == ticket && wakeups == 3, "retired queue item cannot wake the next owner");
+	DestroyWindow(source);
+	Check(!feedback.MatchesSource(source), "closed source cannot start a queued run");
 }
 
 void TestPlayback() {
@@ -198,6 +248,7 @@ void TestConcurrentChannel() {
 void TestInputCore() {
 	TestAbi();
 	TestPlayback();
+	TestFeedback();
 	TestPressHits();
 	RelaySession pointer;
 	Check(!pointer.IsLocal() && !pointer.Hovering() && !pointer.Pressed(), "idle input adapter");
@@ -222,5 +273,5 @@ void TestInputCore() {
 	TestLayout();
 	TestBacklog();
 	TestConcurrentChannel();
-	std::puts("PASS: Rust ABI, playback, projection, channel saturation and 20000 concurrent press/release pairs");
+	std::puts("PASS: Rust ABI, playback, worker notifications, hit regions, projection, channel saturation and 20000 concurrent press/release pairs");
 }

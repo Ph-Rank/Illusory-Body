@@ -49,13 +49,18 @@ ScalingRuntime::~ScalingRuntime() {
 
 bool ScalingRuntime::Start(HWND hwndSrc, ScalingOptions&& options, bool force) {
 	return _TryEnqueue([this, hwndSrc, options(std::move(options)), force]() mutable {
+		const auto& feedback = options.feedback;
 		ScalingWindow& scalingWindow = ScalingWindow::Get();
-		// 如果正在缩放且 force 为假则忽略
-		if (scalingWindow && !force) {
+		// A cancelled start must not tear down its replacement. The player
+		// also needs a terminal reply if admission failed after enqueueing.
+		if (feedback && feedback->Cancelled()) return;
+		if ((scalingWindow && !force) || (feedback && !feedback->MatchesSource(hwndSrc))) {
+			if (feedback) feedback->Failed(ScalingError::InvalidSourceWindow);
 			return;
 		}
 
 		scalingWindow.Stop();
+		if (feedback && feedback->Cancelled()) return;
 
 		// 初始化时视为处于缩放状态
 		_State(ScalingState::Scaling);

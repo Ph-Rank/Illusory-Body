@@ -97,6 +97,7 @@
     <ClInclude Include="include\DirectXHelper.h" />
     <ClInclude Include="include\EffectCompiler.h" />
     <ClInclude Include="include\EffectDesc.h" />
+    <ClInclude Include="include\ScalingFeedback.h" />
     <ClInclude Include="include\ScalingOptions.h" />
     <ClInclude Include="include\VnPlayerLanguage.h" />
     <ClInclude Include="include\OutputAlignment.h" />

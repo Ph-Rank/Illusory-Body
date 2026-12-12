@@ -1,5 +1,7 @@
 #pragma once
 #include "OutputAlignment.h"
+#include "ScalingFeedback.h"
+#include <memory>
 #include "VnPlayerLanguage.h"
 #include <parallel_hashmap/phmap.h>
 
@@ -298,7 +300,7 @@ struct ScalingOptions {
 
 	void (*showToast)(HWND hwndTarget, std::wstring_view title, std::wstring_view msg) noexcept = nullptr;
 	void (*showError)(HWND hwndTarget, ScalingError error) noexcept = nullptr;
-	void (*detachedOutputReady)(HWND hwndSource) noexcept = nullptr;
+	std::shared_ptr<ScalingFeedback> feedback;
 	void (*save)(const ScalingOptions& options, HWND hwndScaling) noexcept = nullptr;
 
 	void Prepare() noexcept;

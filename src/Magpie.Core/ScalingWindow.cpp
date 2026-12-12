@@ -384,11 +384,20 @@ void ScalingWindow::Start(HWND hwndSrc, ScalingOptions&& options) noexcept {
 }
 
 void ScalingWindow::_StartWithCurrentOptions(HWND hwndSrc) noexcept {
+	// A failing window creation can run WM_DESTROY and release _options.
+	// Keep the exact attempt and its callback alive across that reentrancy.
+	const auto feedback = _options.feedback;
+	const auto showError = _options.showError;
+	if (feedback && feedback->Cancelled()) {
+		Stop();
+		return;
+	}
 	_options.Prepare();
-
-	ScalingError error = _StartImpl(hwndSrc);
+	const auto error = feedback && !feedback->MatchesSource(hwndSrc) ?
+		ScalingError::InvalidSourceWindow : _StartImpl(hwndSrc);
 	if (error != ScalingError::NoError) {
-		_options.showError(hwndSrc, error);
+		if (feedback) feedback->Failed(error);
+		showError(hwndSrc, error);
 		// 清理
 		Stop();
 	}
@@ -536,9 +545,7 @@ void ScalingWindow::Render() noexcept {
 	if (_options.detachedOutput) {
 		if (_isFirstFrame && _renderer->Render()) {
 			_isFirstFrame = false;
-			if (_options.detachedOutputReady) {
-				_options.detachedOutputReady(_srcTracker.Handle());
-			}
+			if (_options.feedback) _options.feedback->Presented();
 		}
 		return;
 	}
@@ -575,6 +582,7 @@ void ScalingWindow::RestartAfterSrcRepositioned() noexcept {
 }
 
 void ScalingWindow::CleanAfterSrcRepositioned() noexcept {
+	if (_options.feedback) _options.feedback->Finished();
 	if (_options.save) {
 		_options = {};
 	}
@@ -837,6 +845,7 @@ LRESULT ScalingWindow::_MessageHandler(UINT msg, WPARAM wParam, LPARAM lParam) n
 		return 0;
 	case WM_CREATE:
 	{
+		if (_options.feedback) _options.feedback->Bind(Handle());
 		// 源窗口的输入已被附加到了缩放窗口上，这是所有者窗口的默认行为，但我们不需要
 		// 见 https://devblogs.microsoft.com/oldnewthing/20130412-00/?p=4683
 		if (!_options.isolatedCapture) AttachThreadInput(
@@ -1333,6 +1342,7 @@ LRESULT ScalingWindow::_MessageHandler(UINT msg, WPARAM wParam, LPARAM lParam) n
 	}
 	case WM_DESTROY:
 	{
+		if (_options.feedback) _options.feedback->Bind(nullptr);
 		// Match WM_CREATE before session cleanup resets the options.
 		if (!_options.isolatedCapture) timeEndPeriod(1);
 		KillTimer(Handle(), TouchActionTimer);
@@ -1869,6 +1879,10 @@ void ScalingWindow::_Show() noexcept {
 			Logger::Get().Win32Warn("Streaming wheel interception unavailable");
 		}
 	}
+
+	if (_options.feedback && (IsWindowVisible(Handle()) ||
+		GetPropW(Handle(), L"VN.PresentationReady") == _srcTracker.Handle()))
+		_options.feedback->Presented();
 
 	// 广播开始缩放
 	PostMessage(HWND_BROADCAST, WM_MAGPIE_SCALINGCHANGED, 1, (LPARAM)Handle());
@@ -3171,6 +3185,7 @@ void ScalingWindow::_SetGameOverlayVisible(bool visible) noexcept {
 		if (IsTopmostWindow(overlay)) flags |= SWP_NOZORDER;
 		if (SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0, flags)) {
 			SetPropW(overlay, L"VN.PresentationReady", _srcTracker.Handle());
+			if (_options.feedback) _options.feedback->Presented();
 		} else {
 			Logger::Get().Win32Warn("Could not show the isolated player window");
 		}

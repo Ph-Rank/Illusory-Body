@@ -111,6 +111,7 @@ public:
 	}
 
 	void ShowError(ScalingError error) const noexcept {
+		if (_options.feedback) _options.feedback->Failed(error);
 		_options.showError(_srcTracker.Handle(), error);
 	}
 
