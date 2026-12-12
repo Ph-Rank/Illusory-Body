@@ -4,7 +4,7 @@
 #include "VnPointerImage.h"
 #include "VnPointerRelay.h"
 #include "VnInputCore.h"
-#include "VnInputQueue.h"
+#include "VnRelayIntent.h"
 #include "VnRelaySession.h"
 #include "VnPointerHandoff.h"
 #include "VnPressHits.h"
@@ -47,16 +47,12 @@ struct Button {
 	Mouse down, up;
 	uint32_t data = 0;
 };
-std::optional<Button> RelayedButton(UINT message, DWORD data) noexcept {
-	switch (message) {
-	case WM_LBUTTONDOWN: case WM_LBUTTONUP: return Button{Mouse::LeftDown, Mouse::LeftUp};
-	case WM_RBUTTONDOWN: case WM_RBUTTONUP: return Button{Mouse::RightDown, Mouse::RightUp};
-	case WM_MBUTTONDOWN: case WM_MBUTTONUP: return Button{Mouse::MiddleDown, Mouse::MiddleUp};
-	case WM_XBUTTONDOWN: case WM_XBUTTONUP:
-		if (HIWORD(data) == XBUTTON1 || HIWORD(data) == XBUTTON2) return Button{Mouse::XDown, Mouse::XUp, HIWORD(data)};
-		break;
-	}
-	return std::nullopt;
+Button NativeButton(const InputCore::TrackableButton& button) noexcept {
+	static_assert(DWORD(Mouse::LeftDown) == MOUSEEVENTF_LEFTDOWN && DWORD(Mouse::LeftUp) == MOUSEEVENTF_LEFTUP);
+	static_assert(DWORD(Mouse::RightDown) == MOUSEEVENTF_RIGHTDOWN && DWORD(Mouse::RightUp) == MOUSEEVENTF_RIGHTUP);
+	static_assert(DWORD(Mouse::MiddleDown) == MOUSEEVENTF_MIDDLEDOWN && DWORD(Mouse::MiddleUp) == MOUSEEVENTF_MIDDLEUP);
+	static_assert(DWORD(Mouse::XDown) == MOUSEEVENTF_XDOWN && DWORD(Mouse::XUp) == MOUSEEVENTF_XUP);
+	return { Mouse(button.press), Mouse(button.release), button.data };
 }
 UINT ButtonMessage(Mouse action) noexcept {
 	switch (action) {
@@ -2488,116 +2484,156 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		return true;
 	}
 
+	// Retire desktop work before reading a new report. A pending delivery
+	// owns the only slot. A queued report stays immutable through hit testing.
 	bool AdvanceRelay() {
-		if (FinishRelayTakeover()) return true;
+		if (FinishRelayTakeover() || AwaitCursorReturn() ||
+			SettleRetiredPointer() || RestoreLocalCursorImage() || AwaitInputReceipt() == RelayStep::Stop) return true;
+		const bool canDrainTap = pointerSession.IsNative() && !pointerSession.Pressed() && !nativeButton &&
+			relay->LocalGameCursorMasked();
+		if (DrainRelay(canDrainTap)) return true;
+		if (relayedInput.empty()) return AdvanceIdleRelay();
+		if (!RelayAllowed()) {
+			relayedInput.clear();
+			relayFinishDue = 0;
+			return false;
+		}
+		if (relayedInput.front().message == WM_MOUSELEAVE) {
+			relayedInput.pop_front();
+			if (relayedInput.empty() && pending.empty() && !tracking && !nativeButton && !pointerSession.Pressed() && pointerSession.Hovering())
+				relayFinishDue = GetTickCount64() + 1;
+			if (!relayedInput.empty() || relayFinishDue) Schedule(1);
+			return true;
+		}
+		if (!pending.empty() || tracking || restoring || (nativeButton && !pointerSession.Pressed())) return false;
+		ProcessRelayReport(canDrainTap);
+		return true;
+	}
+
+	enum class RelayStep { Proceed, Stop };
+	using RelayReceipt = VnPointerRelay::DeliveryResult;
+	using Delivery = VnPointerRelay::DeliveryRequest;
+
+	bool AwaitCursorReturn() {
 		if (relayPointerReturn && relayPointerReturn->cursorSampleWindow && AdvanceGameCursorRead()) return true;
-		using Result = VnPointerRelay::DeliveryResult;
-		if (relayPointerReturn) {
-			const auto result = relay->CheckPointerReturn();
-			if (result == Result::Pending && GetTickCount64() <= relayPointerReturn->deadline) {
-				const auto until = relayPointerReturn->correctionUntil;
-				if (!until || InputCore::MonotonicMillis() < until) {
-					Schedule(until ? 1 : 4);
-					return true;
-				}
+		if (!relayPointerReturn) return false;
+		const auto result = relay->CheckPointerReturn();
+		if (result == RelayReceipt::Pending && GetTickCount64() <= relayPointerReturn->deadline) {
+			const auto until = relayPointerReturn->correctionUntil;
+			if (!until || InputCore::MonotonicMillis() < until) {
+				Schedule(until ? 1 : 4);
+				return true;
 			}
-			const auto request = *std::exchange(relayPointerReturn, std::nullopt);
-			POINT actual{};
-			const bool stillOwnsPoint = RelayAllowed() && request.layout == relay->Layout() &&
-				request.hardwareSequence == relay->HardwareSequence() && GetPhysicalCursorPos(&actual) &&
-				SamePoint(actual, request.observed);
-			if (request.localPositionTarget) {
-				if (result == Result::Rejected && request.physicalSequence == relay->PhysicalSequence() &&
-					request.layout == relay->Layout()) { Cancel(true); return true; }
-			} else if (request.stationary) {
-				if (stillOwnsPoint && request.physicalSequence == relay->PhysicalSequence() &&
-					!opened && !returning && !touchCursorHidden && relayedInput.empty() &&
-					WindowFromPoint(actual) == window) {
-					if (const auto shape = cursorKnown ? pictureCursor.get() : LoadCursorW(nullptr, IDC_ARROW)) {
-						SetCursor(shape);
-						CURSORINFO cursor{sizeof(cursor)};
-						if (!GetCursorInfo(&cursor) || (cursor.flags & CURSOR_SUPPRESSED) ||
-							!(cursor.flags & CURSOR_SHOWING) || !cursor.hCursor || cursor.hCursor == transparentCursor.get()) {
-							// A moving native cursor can become visible on the next report.
-							// Use the local image only once the confirmed point has settled.
-							pendingLocalCursor = LocalCursorRestore{
-								{actual, {request.layout, request.physicalSequence, request.hardwareSequence}},
-								relay->LastHardwareTime() + LocalCursorQuietTime};
-						}
+		}
+		const auto request = *std::exchange(relayPointerReturn, std::nullopt);
+		POINT actual{};
+		const bool stillOwnsPoint = RelayAllowed() && request.layout == relay->Layout() &&
+			request.hardwareSequence == relay->HardwareSequence() && GetPhysicalCursorPos(&actual) &&
+			SamePoint(actual, request.observed);
+		if (request.localPositionTarget) {
+			if (result == RelayReceipt::Rejected && request.physicalSequence == relay->PhysicalSequence() &&
+				request.layout == relay->Layout()) { Cancel(true); return true; }
+		} else if (request.stationary) {
+			if (stillOwnsPoint && request.physicalSequence == relay->PhysicalSequence() &&
+				!opened && !returning && !touchCursorHidden && relayedInput.empty() &&
+				WindowFromPoint(actual) == window) {
+				if (const auto shape = cursorKnown ? pictureCursor.get() : LoadCursorW(nullptr, IDC_ARROW)) {
+					SetCursor(shape);
+					CURSORINFO cursor{sizeof(cursor)};
+					if (!GetCursorInfo(&cursor) || (cursor.flags & CURSOR_SUPPRESSED) ||
+						!(cursor.flags & CURSOR_SHOWING) || !cursor.hCursor || cursor.hCursor == transparentCursor.get()) {
+						// A moving native cursor can become visible on the next report.
+						// Use the local image only once the confirmed point has settled.
+						pendingLocalCursor = LocalCursorRestore{
+							{actual, {request.layout, request.physicalSequence, request.hardwareSequence}},
+							relay->LastHardwareTime() + LocalCursorQuietTime};
 					}
 				}
-			} else if (!request.correctionUntil && stillOwnsPoint && (result == Result::Rejected || result == Result::Pending)) {
-				InjectMouse({Packet(request.target, Mouse::None)});
 			}
+		} else if (!request.correctionUntil && stillOwnsPoint && (result == RelayReceipt::Rejected || result == RelayReceipt::Pending)) {
+			InjectMouse({Packet(request.target, Mouse::None)});
 		}
-		if (SettleRetiredPointer()) return true;
-		if (RestoreLocalCursorImage()) return true;
-		if (relayDelivery) {
-			const auto result = relay->CheckDelivery();
-			// The helper signals its event on completion. A timer is the
-			// watchdog, never a self-posting loop while a worker is busy.
-			// Expiry makes the helper reject a stale hover. It does not
-			// return the delivery slot. Never replace the pending move with a
-			// button or inject a second move from inside that button's path.
-			if (result == Result::Pending && GetTickCount64() <= relayDelivery->AcknowledgeBy()) { Schedule(4); return true; }
-			const auto request = *std::exchange(relayDelivery, std::nullopt);
-			if (request.Press()) {
-				if (result == Result::Withdrawn && nativeButton && !relay->OwnsButtonPress() &&
-					relay->LocalGameCursorMasked() && request.layout == relay->Layout() &&
-					request.physicalSequence == relay->PhysicalSequence() && RelayAllowed() &&
-					relayedInput.WithdrawRelease(request) && pointerSession.ConfirmWithdrawal()) {
-					nativeButton.reset();
-					relayPressReady = 0;
-					relayFinishDue = GetTickCount64() + 8;
-					PublishRelay();
-					Schedule(1);
-					return true;
-				}
-				if (result != Result::Delivered || (pointerSession.AwaitingPress() && !pointerSession.ConfirmPress())) {
-					// A timed-out press may still be accepted by Windows.
-					// End this gesture rather than issuing a second press.
-					Cancel();
-					return true;
-				}
-			} else if (request.message != WM_MOUSEMOVE) {
-				if (result != Result::Delivered) { Cancel(); return true; }
-				if (pointerSession.AwaitingRelease()) {
-					// Windows has applied the up. Drop the release obligation now,
-					// even if the target has not yet left its release handler.
-					nativeButton.reset();
-					bool captured = false;
-					if (pointerSession.IsLocal() && !ReadGameCapture(captured)) { Cancel(); return true; }
-					if (!pointerSession.ConfirmRelease(captured, InputCore::MonotonicMillis())) { Cancel(); return true; }
-				} else if (!relay->OwnsButtonPress()) {
-					nativeButton.reset();
-				}
-			} else {
-				if (result == Result::Delivered && request.hit && request.unroutedHardwareSequence &&
-					gameCursorHover && request.hardwareSequence == gameCursorHover->hardwareSequence &&
-					request.hardwareSequence == relay->HardwareSequence() && request.layout == relay->Layout() &&
-					request.physicalSequence == relay->PhysicalSequence() && SamePoint(request.position, lastNative) &&
-					SamePoint(request.visual, lastVisual) && pointerSession.ConfirmMotion()) {
-					deliveredHoverHit = request.hit;
-				}
-				POINT current{};
-				if (result == Result::Rejected && RelayAllowed() &&
-					request.layout == relay->Layout() && request.physicalSequence == relay->PhysicalSequence() &&
-					GetPhysicalCursorPos(&current) && SamePoint(current, request.position) &&
-					WindowFromPoint(current) == request.hit && GameAt(current))
-					InjectMouse({MouseAtCursor(Mouse::Move | Mouse::MoveNoCoalesce)});
-			}
+		return false;
+	}
+
+	RelayStep AwaitInputReceipt() {
+		if (!relayDelivery) return RelayStep::Proceed;
+		const auto result = relay->CheckDelivery();
+		// The helper signals its event on completion. A timer is the
+		// watchdog, never a self-posting loop while a worker is busy.
+		// Expiry makes the helper reject a stale hover. It does not
+		// return the delivery slot. Never replace the pending move with a
+		// button or inject a second move from inside that button's path.
+		if (result == RelayReceipt::Pending && GetTickCount64() <= relayDelivery->AcknowledgeBy()) { Schedule(4); return RelayStep::Stop; }
+		const auto request = *std::exchange(relayDelivery, std::nullopt);
+		if (request.Press()) return AcceptPress(request, result);
+		if (request.Release()) return AcceptRelease(result);
+		AcceptHover(request, result);
+		return RelayStep::Proceed;
+	}
+
+	RelayStep AcceptPress(const Delivery& request, RelayReceipt result) {
+		if (result == RelayReceipt::Withdrawn && nativeButton && !relay->OwnsButtonPress() &&
+			relay->LocalGameCursorMasked() && request.layout == relay->Layout() &&
+			request.physicalSequence == relay->PhysicalSequence() && RelayAllowed() &&
+			relayedInput.WithdrawRelease(request) && pointerSession.ConfirmWithdrawal()) {
+			nativeButton.reset();
+			relayPressReady = 0;
+			relayFinishDue = GetTickCount64() + 8;
+			PublishRelay();
+			Schedule(1);
+			return RelayStep::Stop;
 		}
+		if (result != RelayReceipt::Delivered || (pointerSession.AwaitingPress() && !pointerSession.ConfirmPress())) {
+			// A timed-out press may still be accepted by Windows.
+			// End this gesture rather than issuing a second press.
+			Cancel();
+			return RelayStep::Stop;
+		}
+		return RelayStep::Proceed;
+	}
+
+	RelayStep AcceptRelease(RelayReceipt result) {
+		if (result != RelayReceipt::Delivered) { Cancel(); return RelayStep::Stop; }
+		if (pointerSession.AwaitingRelease()) {
+			// Windows has applied the up. Drop the release obligation now,
+			// even if the target has not yet left its release handler.
+			nativeButton.reset();
+			bool captured = false;
+			if (pointerSession.IsLocal() && !ReadGameCapture(captured)) { Cancel(); return RelayStep::Stop; }
+			if (!pointerSession.ConfirmRelease(captured, InputCore::MonotonicMillis())) { Cancel(); return RelayStep::Stop; }
+		} else if (!relay->OwnsButtonPress()) {
+			nativeButton.reset();
+		}
+		return RelayStep::Proceed;
+	}
+
+	void AcceptHover(const Delivery& request, RelayReceipt result) {
+		if (result == RelayReceipt::Delivered && request.hit && request.unroutedHardwareSequence &&
+			gameCursorHover && request.hardwareSequence == gameCursorHover->hardwareSequence &&
+			request.hardwareSequence == relay->HardwareSequence() && request.layout == relay->Layout() &&
+			request.physicalSequence == relay->PhysicalSequence() && SamePoint(request.position, lastNative) &&
+			SamePoint(request.visual, lastVisual) && pointerSession.ConfirmMotion()) {
+			deliveredHoverHit = request.hit;
+		}
+		POINT current{};
+		if (result == RelayReceipt::Rejected && RelayAllowed() &&
+			request.layout == relay->Layout() && request.physicalSequence == relay->PhysicalSequence() &&
+			GetPhysicalCursorPos(&current) && SamePoint(current, request.position) &&
+			WindowFromPoint(current) == request.hit && GameAt(current))
+			InjectMouse({MouseAtCursor(Mouse::Move | Mouse::MoveNoCoalesce)});
+	}
+
+	bool DrainRelay(bool canDrainTap) {
 		// Cancellation and cursor handoff can retire our local request
 		// before the helper has invalidated it. Wait for that slot, not for
 		// another mouse movement, before taking ownership of the next edge.
-		const bool canDrainTap = pointerSession.IsNative() && !pointerSession.Pressed() && !nativeButton &&
-			relay->LocalGameCursorMasked();
 		if (canDrainTap && relayedInput.DiscardExpiredTap(GetTickCount64())) {
 			relayPressReady = 0;
 			Schedule(1);
 			return true;
 		}
-		if (!relayedInput.empty() && relay->CheckDelivery() == Result::Pending) {
+		if (!relayedInput.empty() && relay->CheckDelivery() == RelayReceipt::Pending) {
 			if (GetTickCount64() > relayedInput.FrontTiming(canDrainTap).deadline) Cancel();
 			else Schedule(4);
 			return true;
@@ -2614,54 +2650,64 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			}
 			if (relayedInput.empty() && pointerSession.IsNative()) PublishRelay();
 		}
-		if (relayedInput.empty()) {
-			if (pointerSession.IsNative() && pointerSession.Hovering() && !pointerSession.Pressed() && pending.empty() && !tracking) {
-				relayFinishDue = 0;
-				AdvanceGameCursorHover();
-				return true;
-			}
-			if (!relayFinishDue) return AdvanceGameCursorHover();
-			const auto now = GetTickCount64();
-			if (now < relayFinishDue) {
-				Schedule(UINT(relayFinishDue - now));
-				return true;
-			}
+		return false;
+	}
+
+	bool AdvanceIdleRelay() {
+		if (pointerSession.IsNative() && pointerSession.Hovering() && !pointerSession.Pressed() && pending.empty() && !tracking) {
 			relayFinishDue = 0;
-			if (!pointerSession.Pressed()) {
-				if (pointerSession.IsLocal()) ReadGameCursor();
-				Finish();
-				AdvanceGameCursorHover();
-			} else {
-				// A game with mouse capture keeps receiving its drag even if the
-				// input surface briefly covers the parked pixel. The surface
-				// owns the transparent cursor while the physical mouse takes over.
-				POINT parked{};
-				if (touchInRange && relay->PhysicalSequence() == relayPhysical &&
-					GetPhysicalCursorPos(&parked) && SamePoint(parked, lastNative) && GameAt(parked)) {
-					bool captured = false;
-					if (transparentCursor && ReadGameCapture(captured) && captured &&
-						OpenAt(parked, true) && WindowFromPoint(parked) == guard.get()) {
-						SetCursor(transparentCursor.get());
-					} else {
-						SetCursor(nullptr);
-					}
+			AdvanceGameCursorHover();
+			return true;
+		}
+		if (!relayFinishDue) return AdvanceGameCursorHover();
+		const auto now = GetTickCount64();
+		if (now < relayFinishDue) {
+			Schedule(UINT(relayFinishDue - now));
+			return true;
+		}
+		relayFinishDue = 0;
+		if (!pointerSession.Pressed()) {
+			if (pointerSession.IsLocal()) ReadGameCursor();
+			Finish();
+			AdvanceGameCursorHover();
+		} else {
+			// A game with mouse capture keeps receiving its drag even if the
+			// input surface briefly covers the parked pixel. The surface
+			// owns the transparent cursor while the physical mouse takes over.
+			POINT parked{};
+			if (touchInRange && relay->PhysicalSequence() == relayPhysical &&
+				GetPhysicalCursorPos(&parked) && SamePoint(parked, lastNative) && GameAt(parked)) {
+				bool captured = false;
+				if (transparentCursor && ReadGameCapture(captured) && captured &&
+					OpenAt(parked, true) && WindowFromPoint(parked) == guard.get()) {
+					SetCursor(transparentCursor.get());
+				} else {
+					SetCursor(nullptr);
 				}
 			}
-			return true;
 		}
-		if (!RelayAllowed()) {
-			relayedInput.clear();
-			relayFinishDue = 0;
-			return false;
-		}
-		if (relayedInput.front().message == WM_MOUSELEAVE) {
-			relayedInput.pop_front();
-			if (relayedInput.empty() && pending.empty() && !tracking && !nativeButton && !pointerSession.Pressed() && pointerSession.Hovering())
-				relayFinishDue = GetTickCount64() + 1;
-			if (!relayedInput.empty() || relayFinishDue) Schedule(1);
-			return true;
-		}
-		if (!pending.empty() || tracking || restoring || (nativeButton && !pointerSession.Pressed())) return false;
+		return true;
+	}
+
+	// One report keeps its projection and device ownership across the
+	// placement and hit checks. No Windows call stores a reference to it.
+	using RelayAction = InputCore::RelayIntent::Kind;
+	struct RelayPoint {
+		const VnPointerRelay::Report& report;
+		const VnProjection& projection;
+		POINT at;
+		POINT current;
+		bool wasNative;
+		InputCore::RelayIntent intent;
+	};
+	struct RelayHit {
+		HWND target;
+		bool captured;
+		bool sameNativePoint;
+		bool moveWithPacket;
+	};
+
+	void ProcessRelayReport(bool canDrainTap) {
 		gameCursorHover.reset();
 		const auto& player = ScalingWindow::Get();
 		const auto projection = player.InputProjection();
@@ -2672,24 +2718,52 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		// Do not reinterpret queued coordinates using a later window layout.
 		if (!relay->MatchesProjection(report, projection)) {
 			Cancel();
-			return true;
+			return;
 		}
 		const auto coordinate = projection.ToGame(report.position, pointerSession.Pressed());
 		if (!coordinate || (!pointerSession.Pressed() && player.PlayerToolbarCanRevealAt(report.position, view))) {
 			relayedInput.pop_front();
 			if (!relayedInput.empty()) Schedule(1);
-			return true;
+			return;
 		}
 		const auto at = *coordinate;
 		POINT current{};
-		if (!GetPhysicalCursorPos(&current)) { Cancel(); return true; }
+		if (!GetPhysicalCursorPos(&current)) { Cancel(); return; }
 		const bool previousLocal = pointerSession.IsLocal();
 		const bool wasNative = pointerSession.IsNative();
+		if (!SelectRelayOwner(report, wasNative, previousLocal)) return;
+		const DWORD held = nativeButton && pointerSession.Pressed() ?
+			DWORD(MAKELONG(ButtonMessage(nativeButton->down), nativeButton->data)) : 0;
+		const auto intent = InputCore::RelayIntent::Classify(report, held);
+		if (intent.kind == RelayAction::Invalid) { Cancel(); return; }
+		const RelayPoint point{report, projection, at, current, wasNative, intent};
+		// A complete local tap can outlive a short consumer stall. An
+		// unpaired edge, drag, touch or ownership transition cannot.
+		const auto timing = relayedInput.FrontTiming(intent.StartsPress() && canDrainTap && previousLocal && pointerSession.IsNative());
+		if (intent.kind == RelayAction::Press && timing.Expired(GetTickCount64())) {
+			// A stale press can outlive the user's release. Do not turn it into a drag.
+			relayedInput.pop_front();
+			if (timing.pairedRelease) relayedInput.pop_front();
+			relayPressReady = 0;
+			if (!relayedInput.empty() || relayFinishDue) Schedule(1);
+			return;
+		}
+		if (intent.kind == RelayAction::OriginalPress) {
+			AdoptOriginalPress(point);
+			return;
+		}
+		if (auto hit = PrepareRelayHit(point)) {
+			CommitRelayPoint(point, *hit);
+			SubmitRelayInput(point, *hit, timing);
+		}
+	}
+
+	bool SelectRelayOwner(const VnPointerRelay::Report& report, bool wasNative, bool previousLocal) {
 		const bool useNative = report.localMouse &&
 			(wasNative || (!pointerSession.Pressed() && relay->LocalGameCursorMasked()));
 		if (!pointerSession.Select(report.localMouse, useNative)) {
 			Cancel();
-			return true;
+			return false;
 		}
 		if (report.localMouse) {
 			touchCursorHidden = false;
@@ -2709,40 +2783,88 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			RetireTouchDevice();
 			CheckCancellation(before);
 		}
-		const auto button = RelayedButton(report.message, report.data);
-		const bool down = report.message == WM_LBUTTONDOWN || report.message == WM_RBUTTONDOWN ||
-			report.message == WM_MBUTTONDOWN || report.message == WM_XBUTTONDOWN;
-		// A complete local tap can outlive a short consumer stall. An
-		// unpaired edge, drag, touch or ownership transition cannot.
-		const auto timing = relayedInput.FrontTiming(down && canDrainTap && previousLocal && pointerSession.IsNative());
-		if (down && !report.originalButton && timing.Expired(GetTickCount64())) {
-			// A stale press can outlive the user's release. Do not turn it into a drag.
-			relayedInput.pop_front();
-			if (timing.pairedRelease) relayedInput.pop_front();
-			relayPressReady = 0;
-			if (!relayedInput.empty() || relayFinishDue) Schedule(1);
-			return true;
+		return true;
+	}
+
+	void AdoptOriginalPress(const RelayPoint& point) {
+		if (!relay->OwnsButtonPress() || !SamePoint(point.at, lastNative) || !SamePoint(point.current, point.at)) {
+			Cancel();
+			return;
 		}
-		if (report.originalButton && down) {
-			if (!button || !relay->OwnsButtonPress() || !SamePoint(at, lastNative) || !SamePoint(current, at)) {
-				Cancel();
-				return true;
-			}
-			relayedInput.pop_front();
-			relayPressReady = 0;
-			if (!pointerSession.BeginPress(!report.localMouse) || !pointerSession.ConfirmPress()) {
-				Cancel();
-				return true;
-			}
-			if (report.localMouse) localPressHits.Remember(at, GetTickCount64() + PressHitLifetime);
-			nativeButton = *button;
-			relayFinishDue = GetTickCount64() + 8;
-			PublishRelay();
-			Schedule(relayedInput.empty() ? 8 : 1);
-			return true;
+		relayedInput.pop_front();
+		relayPressReady = 0;
+		if (!pointerSession.BeginPress(!point.report.localMouse) || !pointerSession.ConfirmPress()) {
+			Cancel();
+			return;
 		}
-		const bool ownedRelease = button && !down && pointerSession.Pressed() && nativeButton &&
-			nativeButton->down == button->down && nativeButton->data == button->data;
+		if (point.report.localMouse) localPressHits.Remember(point.at, GetTickCount64() + PressHitLifetime);
+		nativeButton = NativeButton(*point.intent.button);
+		relayFinishDue = GetTickCount64() + 8;
+		PublishRelay();
+		Schedule(relayedInput.empty() ? 8 : 1);
+	}
+
+	void PlaceNativeCursor(const RelayPoint& point) {
+		const auto& report = point.report;
+		const POINT at = point.at;
+		// Position directly over a verified game pixel when the local
+		// cursor is already masked. Closing the old hit and then opening
+		// the new one in separate commits also hides movement from the game.
+		const bool placeOnGame = report.localMouse && point.wasNative && opened && point.projection.Contains(at);
+		if (!OpenAt(at, !placeOnGame, false, report.localMouse) || !RelayAllowed()) { Cancel(true); return; }
+		const HWND target = WindowFromPoint(at);
+		if ((placeOnGame || target != guard.get()) && !ScalingWindow::Get().SrcTracker().OwnsInputWindow(target)) {
+			Cancel(true);
+			return;
+		}
+		PublishRelay();
+		const VnPointerRelay::PointerReturn request{.target=at, .observed=point.current, .layout=report.layout,
+			.deadline=GetTickCount64() + RelayDeliveryTimeout, .localPositionTarget=target,
+			.physicalSequence=report.physicalSequence};
+		if (relay->QueuePointerReturn(request)) relayPointerReturn = request;
+		Schedule(1);
+	}
+
+	bool PlaceTouchCursor(const RelayPoint& point) {
+		const auto& report = point.report;
+		const POINT at = point.at, current = point.current;
+		std::optional<TouchPosition::OutsideEntry> entering;
+		if (report.message == WM_MOUSEMOVE && !nativeButton && !SamePoint(current, at) && !point.projection.Contains(current) &&
+			(!touchPosition || !touchPosition->outsideEntry)) {
+			const HWND origin = WindowFromPoint(current);
+			const DWORD originThread = GetWindowThreadProcessId(origin, nullptr);
+			entering = TouchPosition::OutsideEntry{current, origin, originThread, relay->HardwareSequence(),
+				report.physicalSequence, report.layout, report.localMouse};
+			if (!originThread || !OutsideEntryCurrent(*entering)) { Cancel(); return false; }
+			RetireTouchDevice();
+			POINT observed{};
+			if (!RelayAllowed() || !OutsideEntryCurrent(*entering) || !GetPhysicalCursorPos(&observed) ||
+				!SamePoint(observed, current) || WindowFromPoint(current) != origin) {
+				Cancel();
+				return false;
+			}
+		}
+		if (!touchInRange || parkedTouch || entering) {
+			if (!OpenAt(at, true) || WindowFromPoint(at) != guard.get()) { Cancel(); return false; }
+			if (entering && !OutsideEntryCurrent(*entering)) { Cancel(); return false; }
+			if (!report.localMouse) HideTouchCursor();
+			if (transparentCursor) SetCursor(transparentCursor.get());
+			lastNative = at;
+			returning = true;
+			if (entering)
+				touchPosition = TouchPosition{.point=at,.since=GetTickCount64(),.outsideEntry=entering};
+			StartTouchHover(current, at);
+		}
+		const auto route = report.message == WM_MOUSEMOVE ? PointerPosition::RelayedHover : PointerPosition::BehindGuard;
+		return ConfirmTouchPosition(at, report.position, route);
+	}
+
+	std::optional<RelayHit> PrepareRelayHit(const RelayPoint& point) {
+		const auto& report = point.report;
+		const auto& projection = point.projection;
+		const POINT at = point.at, current = point.current;
+		const bool down = point.intent.kind == RelayAction::Press;
+		const bool ownedRelease = point.intent.EndsPress();
 		bool captured = false;
 		// The last mapped drag motion already established this native pixel.
 		// When the game still captures input, an up should use the same point
@@ -2757,60 +2879,16 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		// move+edge packet can leave the game with its previous WM_MOUSEMOVE.
 		// Keep real movement in the same native stream as its button edge.
 		// Entry, handoff, wheel and recovery still require a guarded placement.
-		const bool moveWithPacket = wasNative && pointerSession.IsNative() && report.localMouse &&
-			opened && !originalRelease && !SamePoint(at, current) && PtInRect(&view, at) &&
-			(report.message == WM_MOUSEMOVE || (button && down && !nativeButton) || ownedRelease) &&
-			relay->LocalGameCursorMasked();
+		const bool moveWithPacket = point.wasNative && pointerSession.IsNative() && report.localMouse &&
+			opened && !SamePoint(at, current) && projection.Contains(at) &&
+			point.intent.CanCarryMotion() && relay->LocalGameCursorMasked();
 		if (pointerSession.IsNative() && !originalRelease && !SamePoint(at, current) && !moveWithPacket) {
-			// Position directly over a verified game pixel when the local
-			// cursor is already masked. Closing the old hit and then opening
-			// the new one in separate commits also hides movement from the game.
-			const bool placeOnGame = report.localMouse && wasNative && opened && PtInRect(&view, at);
-			if (!OpenAt(at, !placeOnGame, false, report.localMouse) || !RelayAllowed()) { Cancel(true); return true; }
-			const HWND target = WindowFromPoint(at);
-			if ((placeOnGame || target != guard.get()) && !player.SrcTracker().OwnsInputWindow(target)) {
-				Cancel(true);
-				return true;
-			}
-			PublishRelay();
-			const VnPointerRelay::PointerReturn request{.target=at, .observed=current, .layout=report.layout,
-				.deadline=GetTickCount64() + RelayDeliveryTimeout, .localPositionTarget=target,
-				.physicalSequence=report.physicalSequence};
-			if (relay->QueuePointerReturn(request)) relayPointerReturn = request;
-			Schedule(1);
-			return true;
+			PlaceNativeCursor(point);
+			return {};
 		}
-		if (!pointerSession.IsNative() && !originalRelease && !settledRelease) {
-			std::optional<TouchPosition::OutsideEntry> entering;
-			if (report.message == WM_MOUSEMOVE && !nativeButton && !SamePoint(current,at) && !PtInRect(&view,current) &&
-				(!touchPosition || !touchPosition->outsideEntry)) {
-				const HWND origin = WindowFromPoint(current);
-				const DWORD originThread = GetWindowThreadProcessId(origin,nullptr);
-				entering = TouchPosition::OutsideEntry{current, origin, originThread, relay->HardwareSequence(),
-					report.physicalSequence, report.layout, report.localMouse};
-				if (!originThread || !OutsideEntryCurrent(*entering)) { Cancel(); return true; }
-				RetireTouchDevice();
-				POINT observed{};
-				if (!RelayAllowed() || !OutsideEntryCurrent(*entering) || !GetPhysicalCursorPos(&observed) ||
-					!SamePoint(observed,current) || WindowFromPoint(current) != origin) {
-					Cancel();
-					return true;
-				}
-			}
-			if (!touchInRange || parkedTouch || entering) {
-				if (!OpenAt(at, true) || WindowFromPoint(at) != guard.get()) { Cancel(); return true; }
-				if (entering && !OutsideEntryCurrent(*entering)) { Cancel(); return true; }
-				if (!report.localMouse) HideTouchCursor();
-				if (transparentCursor) SetCursor(transparentCursor.get());
-				lastNative = at;
-				returning = true;
-				if (entering)
-					touchPosition = TouchPosition{.point=at,.since=GetTickCount64(),.outsideEntry=entering};
-				StartTouchHover(current, at);
-			}
-			const auto route = report.message == WM_MOUSEMOVE ? PointerPosition::RelayedHover : PointerPosition::BehindGuard;
-			if (!ConfirmTouchPosition(at, report.position, route)) return true;
-		}
+		if (!pointerSession.IsNative() && !originalRelease && !settledRelease && !PlaceTouchCursor(point))
+			return {};
+
 		bool adjacent = false;
 		if (down && !nativeButton && !pointerSession.IsNative()) {
 			const RECT& sourceRect = projection.source;
@@ -2823,95 +2901,109 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			});
 		}
 		if (!originalRelease && ((!settledRelease && !OpenAt(at, false, adjacent, report.localMouse && pointerSession.IsNative())) ||
-			!Current(&captured))) { Cancel(); return true; }
+			!Current(&captured))) { Cancel(); return {}; }
 		const HWND hit = WindowFromPoint(at);
-		if (!originalRelease && !player.SrcTracker().OwnsInputWindow(hit) &&
-			!(settledRelease && hit == guard.get())) { Cancel(); return true; }
+		if (!originalRelease && !ScalingWindow::Get().SrcTracker().OwnsInputWindow(hit) &&
+			!(settledRelease && hit == guard.get())) { Cancel(); return {}; }
 		CheckCancellation(before);
 		// The local native route sends an exact move and press together, after
 		// confirming both the target and the physical position. Only tablet
 		// promotion needs a separate settling interval.
 		const bool nativePacket = report.localMouse && pointerSession.IsNative();
-		if (button && down && !nativeButton && !settledPress && !nativePacket) {
+		if (down && !settledPress && !nativePacket) {
 			const auto now = GetTickCount64();
 			if (!relayPressReady) relayPressReady = now + 12;
 			if (now < relayPressReady) {
 				Schedule(UINT(relayPressReady - now));
-				return true;
+				return {};
 			}
 		}
+		return RelayHit{hit, captured, sameNativePoint, moveWithPacket};
+	}
+
+	void CommitRelayPoint(const RelayPoint& point, const RelayHit& hit) {
+		const auto& report = point.report;
 		relayPressReady = 0;
 		relayedInput.pop_front();
 		lastVisual = report.position;
-		lastNative = at;
+		lastNative = point.at;
 		hover.reset();
-		deliveredHover = at;
-		hoverViewport = projection.viewport;
+		deliveredHover = point.at;
+		hoverViewport = point.projection.viewport;
 		returning = hoverTransfer = keepSoftwareCursorAtGame = nativeHoverParked = true;
 		// Arrival revokes both kinds of native reuse. The first press travels
 		// with its move unless a separate stationary sample has completed.
-		if (report.message == WM_MOUSEMOVE || !sameNativePoint || !pointerSession.Hovering())
+		if (report.message == WM_MOUSEMOVE || !hit.sameNativePoint || !pointerSession.Hovering())
 			pointerSession.Arrive();
 		relayFinishDue = GetTickCount64() + 8;
 		// Shape-only reads start after the normal local hover has settled.
 		// Button and wheel reports never start a probe.
 		if (report.localMouse && report.message == WM_MOUSEMOVE && !pointerSession.Pressed())
 			gameCursorHover = GameCursorHover{relay->HardwareSequence(), relay->LastHardwareTime() + GameCursorQuietTime};
-		Mouse action = Mouse::None;
-		uint32_t data = 0;
-		bool relayedPress = false, relayedRelease = false;
-		if (report.message == WM_MOUSEMOVE) {
-			action = Mouse::Move | Mouse::MoveNoCoalesce;
-		} else if (report.message == WM_MOUSEWHEEL || report.message == WM_MOUSEHWHEEL) {
-			action = report.message == WM_MOUSEWHEEL ? Mouse::Wheel : Mouse::HWheel;
-			data = uint32_t(int(GET_WHEEL_DELTA_WPARAM(report.data)));
-		} else if (button) {
-			if (down && !nativeButton) {
-				if (!pointerSession.BeginPress(captured)) { Cancel(); return true; }
-				nativeButton = *button;
-				action = button->down;
-				relayedPress = true;
-			} else if (ownedRelease) {
-				if (!pointerSession.BeginRelease(captured)) { Cancel(); return true; }
-				action = button->up;
-				relayedRelease = true;
-			}
-			data = button->data;
+	}
+
+	void SubmitRelayInput(const RelayPoint& point, const RelayHit& hit, InputCore::ReportInbox::Timing timing) {
+		const auto& event = point.report;
+		switch (point.intent.kind) {
+		case RelayAction::Press:
+			if (!pointerSession.BeginPress(hit.captured)) { Cancel(); return; }
+			nativeButton = NativeButton(*point.intent.button);
+			break;
+		case RelayAction::OriginalRelease:
+		case RelayAction::Release:
+			if (!pointerSession.BeginRelease(hit.captured)) { Cancel(); return; }
+			break;
+		case RelayAction::Wheel:
+			InjectMouse({MouseAtCursor(event.message == WM_MOUSEWHEEL ? Mouse::Wheel : Mouse::HWheel,
+				uint32_t(int(GET_WHEEL_DELTA_WPARAM(event.data))))});
+			break;
+		case RelayAction::Motion:
+		case RelayAction::Ignore:
+			break;
+		default:
+			// Original presses end at AdoptOriginalPress and never reach this path.
+			Cancel();
+			return;
 		}
-		if (action != Mouse::None) {
-			if (relayedPress || relayedRelease || report.message == WM_MOUSEMOVE) {
-				// A button-up that owns native capture can wait behind the broker hook.
-				const auto deliveryDeadline = GetTickCount64() +
-					(relayedRelease ? VnPointerRelay::MaxPressAge : RelayDeliveryTimeout);
-				auto request = VnPointerRelay::DeliveryRequest{at, hit, report.physicalSequence, report.layout,
-					relayedPress ? std::min(timing.deadline, GetTickCount64() + VnPointerRelay::LocalMaxPressAge) : deliveryDeadline,
-					report.message, LOWORD(data), originalRelease, report.position, relay->HardwareSequence()};
-				if (report.localMouse &&
-					(relayedPress || relayedRelease || (pointerSession.IsNative() && report.message == WM_MOUSEMOVE)))
-					request.unroutedHardwareSequence = report.unroutedHardwareSequence;
-				if (relayedPress) request.pairedRelease = timing.pairedRelease;
-				if (moveWithPacket) request.moveFrom = current;
-				// A tap can be ready as soon as a stalled consumer catches
-				// up. Publish the pressed view before waking the broker. A
-				// pending press cannot advertise a direct hardware release.
-				if (relayedPress) PublishRelay();
-				if (relay->QueueDelivery(request)) {
-					if (relayedPress && report.localMouse && pointerSession.IsNative()) localPressHits.Remember(at, GetTickCount64() + PressHitLifetime);
-					relayDelivery = request;
-				} else if (relayedPress || relayedRelease || moveWithPacket) {
-					// One desktop helper owns each relayed button transition.
-					// Cancel can recover a pressed state if delivery fails.
-					Cancel();
-					return true;
-				} else {
-					InjectMouse({MouseAtCursor(action, data)});
-				}
-			} else {
-				InjectMouse({MouseAtCursor(action, data)});
-			}
+		const bool press = point.intent.kind == RelayAction::Press;
+		if (press || point.intent.EndsPress() || point.intent.kind == RelayAction::Motion) {
+			if (!QueueRelayDelivery(point, hit, timing)) { Cancel(); return; }
 		}
-		if (!relayedPress && pointerSession.Pressed()) PublishRelay();
+		if (!press && pointerSession.Pressed()) PublishRelay();
 		Schedule(relayedInput.empty() ? 8 : 1);
+	}
+
+	bool QueueRelayDelivery(const RelayPoint& point, const RelayHit& hit, InputCore::ReportInbox::Timing timing) {
+		const auto& report = point.report;
+		const bool press = point.intent.kind == RelayAction::Press;
+		const bool motion = point.intent.kind == RelayAction::Motion;
+		const auto now = GetTickCount64();
+		// A release can wait for a native hook, a move has only a short lease.
+		const auto deadline = press ? std::min(timing.deadline, now + VnPointerRelay::LocalMaxPressAge) :
+			now + (motion ? RelayDeliveryTimeout : VnPointerRelay::MaxPressAge);
+		Delivery request{
+			.position = point.at, .hit = hit.target, .physicalSequence = report.physicalSequence,
+			.layout = report.layout, .deadline = deadline, .message = report.message,
+			.buttonData = WORD(motion ? 0 : point.intent.button->data), .originalRelease = point.intent.kind == RelayAction::OriginalRelease,
+			.visual = report.position, .hardwareSequence = relay->HardwareSequence()
+		};
+		if (report.localMouse && (!motion || pointerSession.IsNative()))
+			request.unroutedHardwareSequence = report.unroutedHardwareSequence;
+		if (press) request.pairedRelease = timing.pairedRelease;
+		if (hit.moveWithPacket) request.moveFrom = point.current;
+
+		// Publish the pressed view before waking the broker. A pending press
+		// cannot advertise a direct hardware release.
+		if (press) PublishRelay();
+		if (!relay->QueueDelivery(request)) {
+			// Only a plain move can be retried at the current pixel.
+			if (!motion || hit.moveWithPacket) return false;
+			InjectMouse({MouseAtCursor(Mouse::Move | Mouse::MoveNoCoalesce)});
+			return true;
+		}
+		if (press && report.localMouse && pointerSession.IsNative())
+			localPressHits.Remember(point.at, GetTickCount64() + PressHitLifetime);
+		relayDelivery = request;
 		return true;
 	}
 

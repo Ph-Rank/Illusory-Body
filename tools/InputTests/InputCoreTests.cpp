@@ -6,6 +6,7 @@
 #include "PlaybackSession.h"
 #include "include/ScalingFeedback.h"
 #include "VnInputQueue.h"
+#include "VnRelayIntent.h"
 #include "VnRelayViews.h"
 #include "VnNativeDelivery.h"
 #include "VnProjection.h"
@@ -446,6 +447,46 @@ void TestTapDeadlines() {
 	Check(deadline(down, up) == ordinary, "distinct X buttons");
 }
 
+void TestRelayIntent() {
+	using Kind = RelayIntent::Kind;
+	for (const auto& active : TrackableButtons) {
+		const DWORD held = MAKELONG(active.down, active.data);
+		for (const auto& incoming : TrackableButtons) {
+			for (bool original : {false, true}) {
+				auto e = Event(incoming.down, 9);
+				e.data = MAKELONG(0, incoming.data);
+				e.originalButton = original;
+				const auto first = RelayIntent::Classify(e, 0);
+				Check(first.button == &incoming && first.StartsPress() && !first.EndsPress() &&
+					first.CanCarryMotion() != original &&
+					first.kind == (original ? Kind::OriginalPress : Kind::Press), "press has one owner");
+				Check(RelayIntent::Classify(e, held).kind == (original ? Kind::Invalid : Kind::Ignore),
+					"another press cannot replace the held button");
+
+				e.message = incoming.up;
+				Check(RelayIntent::Classify(e, 0).kind == Kind::Ignore, "an unpaired up does nothing");
+				const auto last = RelayIntent::Classify(e, held);
+				if (&incoming == &active) {
+					Check(last.button == &active && last.EndsPress() && !last.StartsPress() &&
+						last.CanCarryMotion() != original &&
+						last.kind == (original ? Kind::OriginalRelease : Kind::Release), "ordered up has one owner");
+				} else {
+					Check(last.kind == Kind::Ignore && !last.CanCarryMotion() && !last.EndsPress(),
+						"a different button cannot settle the gesture");
+				}
+			}
+		}
+		const auto move = RelayIntent::Classify(Event(WM_MOUSEMOVE, 2), held);
+		Check(move.kind == Kind::Motion && move.CanCarryMotion() && !move.button, "motion in a drag");
+		for (UINT wheel : {WM_MOUSEWHEEL, WM_MOUSEHWHEEL}) {
+			const auto action = RelayIntent::Classify(Event(wheel, 3), held);
+			Check(action.kind == Kind::Wheel && !action.CanCarryMotion() && !action.button, "independent wheel");
+		}
+	}
+	for (UINT bad : {WM_XBUTTONUP, WM_XBUTTONDOWN, WM_MOUSELEAVE, WM_KEYDOWN})
+		Check(RelayIntent::Classify(Event(bad, 7), 0).kind == Kind::Invalid, "reject invalid dispatch");
+}
+
 void TestDeliveryShape() {
 	using Request = Magpie::VnPointerRelay::DeliveryRequest;
 	for (const auto& button : TrackableButtons) {
@@ -760,6 +801,7 @@ void TestInputCore() {
 	TestBacklog();
 	TestBacklogTapBoundary();
 	TestTapDeadlines();
+	TestRelayIntent();
 	TestDeliveryShape();
 	TestSubmissionRace();
 	TestNativePlacement();
