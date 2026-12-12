@@ -1010,16 +1010,22 @@ struct Broker {
 			using Result = VnPointerRelay::DeliveryResult;
 			const auto& job = state.delivery;
 			auto result = DeliverMouse(job);
-			if (result != Result::Pending) {
-				// A completed pair can expire while an earlier worker is
-				// blocked. Only retire that pair if the sender provably
-				// never entered SendInput. Never retry an ambiguous edge.
-				if (result != Result::Delivered && job.bufferedTap && job.nativePress &&
-					job.unroutedHardwareSequence && GetTickCount64() > job.deadline &&
-					(!delivery || (delivery->Press() && !delivery->passedHook && nativeInput.WithdrawTap()))) {
-					result = Result::Withdrawn;
+			if (result != Result::Pending && result != Result::Delivered &&
+				job.bufferedTap && job.nativePress && job.unroutedHardwareSequence) {
+				const auto now = GetTickCount64();
+				if (now > job.deadline && (!delivery || (delivery->Press() && !delivery->Accepted()))) {
+					// Retire exactly this pair on proof that the sender never
+					// submitted, or that the hook swallowed its expired down.
+					// An in-flight prefix proves neither. Give it only the
+					// existing acknowledgement grace, never a new dispatch.
+					if (!delivery || delivery->DeniedTap() || nativeInput.WithdrawTap())
+						result = Result::Withdrawn;
+					else if (nativeInput.Busy() && now <= job.AcknowledgeBy())
+						result = Result::Pending;
 				}
-				if (delivery && delivery->Press() && !delivery->passedHook) {
+			}
+			if (result != Result::Pending) {
+				if (delivery && delivery->Press() && !delivery->Accepted()) {
 					DWORD armed = delivery->activity;
 					state.buttonToRelease.compare_exchange_strong(armed, 0, std::memory_order_acq_rel);
 				}
@@ -1311,7 +1317,7 @@ struct Broker {
 			return Result::Outside;
 
 		if (delivery) {
-			if (delivery->passedHook && GetAsyncKeyState(button->virtualKey) < 0) return Result::Delivered;
+			if (delivery->Accepted() && GetAsyncKeyState(button->virtualKey) < 0) return Result::Delivered;
 			return nativeInput.FinishedWithoutInput() ? Result::Rejected : Result::Pending;
 		}
 		if (nativeInput.Busy()) return Result::Pending;
@@ -1358,7 +1364,10 @@ struct Broker {
 				if (!button || GetAsyncKeyState(button->virtualKey) >= 0) return false;
 			}
 			const bool moving = message == WM_MOUSEMOVE;
-			if (!ScopedTargetCurrent(packet.request, packet.activity, mouse.pt, moving)) return false;
+			if (!ScopedTargetCurrent(packet.request, packet.activity, mouse.pt, moving)) {
+				packet.Refused(step, GetTickCount64());
+				return false;
+			}
 			if (moving) {
 				nativePlacement.reset();
 				if (packet.request.moveFrom) {
@@ -1368,8 +1377,7 @@ struct Broker {
 						LocalStamp(packet.request.layout, mouse.time), *packet.request.moveFrom, mouse.pt};
 				}
 			}
-			if (step == NativeDelivery::Step::MoveBeforeEdge) packet.prefixAccepted = true;
-			else packet.passedHook = true;
+			packet.Applied(step);
 			return true;
 		}
 		if (localDesktopExit && localDesktopExit->tag == mouse.dwExtraInfo) {
@@ -1430,7 +1438,7 @@ struct Broker {
 
 	VnPointerRelay::DeliveryResult DeliverMouse(const VnPointerRelay::DeliveryRequest& request) noexcept {
 		using Result = VnPointerRelay::DeliveryResult;
-		if (request.unroutedHardwareSequence && delivery && !delivery->Motion() && delivery->passedHook) {
+		if (request.unroutedHardwareSequence && delivery && !delivery->Motion() && delivery->Accepted()) {
 			// The hook already validated the event's recipient and pixel. Keep
 			// that hit region open while Windows applies the accepted edge.
 			const DWORD activity = state.buttonToRelease.load(std::memory_order_acquire);
@@ -1449,7 +1457,7 @@ struct Broker {
 			}
 			return Result::Delivered;
 		}
-		if ((request.originalRelease || (delivery && delivery->Release() && delivery->passedHook)) &&
+		if ((request.originalRelease || (delivery && delivery->Release() && delivery->Accepted())) &&
 			request.physicalSequence == state.physical.load(std::memory_order_acquire) && MatchesDeliveryInput(state, request)) {
 			// The release reached the game while it owned capture. A successful
 			// release can remove capture before this acknowledgement.
@@ -1510,7 +1518,7 @@ struct Broker {
 			if (nativeInput.Busy()) return Result::Pending;
 			if (delivery) {
 				if (nativeInput.FinishedWithoutInput()) return Result::Rejected;
-				if (!delivery->passedHook || !SamePoint(native, request.position)) return Result::Pending;
+				if (!delivery->Accepted() || !SamePoint(native, request.position)) return Result::Pending;
 				lastHoverDelivery = request;
 				return Result::Delivered;
 			}

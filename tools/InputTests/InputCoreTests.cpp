@@ -417,7 +417,7 @@ void TestNativeDelivery() {
 	const auto from = *request.moveFrom, to = request.position;
 	Check(!down.OwnsTransition(from, to, true), "an unconfirmed prefix cannot explain pointer movement");
 	auto moving = down;
-	moving.prefixAccepted = true;
+	moving.Applied(Step::MoveBeforeEdge);
 	Check(moving.OwnsTransition(from, to, true) && !moving.OwnsTransition(to, from, true)
 		&& !moving.OwnsTransition(from, {to.x + 1, to.y}, true) && !moving.OwnsTransition({from.x, from.y + 1}, to, true)
 		&& !moving.OwnsTransition(from, to, false), "only this forward masked placement can cross validation");
@@ -428,7 +428,24 @@ void TestNativeDelivery() {
 	Check(down.Inspect(2, WM_MOUSEMOVE, 0) == Step::MoveBeforeEdge, "prefix does not acknowledge down");
 	Check(down.Inspect(2, WM_XBUTTONDOWN, XBUTTON1) == Step::Reject, "different button rejected");
 	Check(down.Inspect(2, WM_XBUTTONDOWN, XBUTTON2) == Step::Complete, "press received");
-	down.passedHook = true;
+	auto delayed = down;
+	delayed.request.bufferedTap = true;
+	const auto limit = delayed.request.deadline;
+	delayed.Refused(Step::Reject, limit + 1);
+	delayed.Refused(Step::MoveBeforeEdge, limit + 1);
+	delayed.Refused(Step::Complete, limit);
+	Check(!delayed.DeniedTap() && !delayed.Accepted(), "only a tagged and expired edge can be retired");
+	delayed.Applied(Step::MoveBeforeEdge);
+	delayed.Refused(delayed.Inspect(2, WM_XBUTTONDOWN, XBUTTON2), limit + 1);
+	delayed.Applied(Step::Complete);
+	Check(delayed.DeniedTap() && !delayed.Accepted() && delayed.Inspect(2, WM_XBUTTONDOWN, XBUTTON2) == Step::Reject,
+		"an expired down blocked by the hook cannot be replayed");
+	down.Refused(Step::Complete, down.request.deadline + 1);
+	Check(!down.DeniedTap(), "an open press cannot be withdrawn");
+	down.Applied(Step::Complete);
+	down.request.bufferedTap = true;
+	down.Refused(Step::Complete, down.request.deadline + 1);
+	Check(down.Accepted() && !down.DeniedTap(), "an accepted down stays an obligation");
 	Check(down.Inspect(2, WM_XBUTTONDOWN, XBUTTON2) == Step::Reject && !down.CanSendRelease(30), "no duplicate press");
 
 	request.nativePress = false;
@@ -437,7 +454,7 @@ void TestNativeDelivery() {
 	Check(up.CanSendRelease(1) && up.Inspect(0, WM_XBUTTONUP, XBUTTON2) == Step::Reject, "unarmed release");
 	up.SubmittedRelease(3, 1);
 	Check(!up.CanSendRelease(10) && up.CanSendRelease(11), "wait for original up");
-	up.prefixAccepted = true;
+	up.Applied(Step::MoveBeforeEdge);
 	up.SubmittedRelease(4, 11);
 	Check(!up.prefixAccepted, "a retry has to validate its own prefix");
 	Check(!up.CanSendRelease(90) && up.Inspect(3, WM_XBUTTONUP, XBUTTON2) == Step::Reject, "retired first tag");

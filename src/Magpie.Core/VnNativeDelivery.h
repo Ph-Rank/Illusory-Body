@@ -46,7 +46,24 @@ struct NativeDelivery {
 	DWORD activity; // buttonToRelease while this operation owns the slot
 	ULONG_PTR tag = 0;
 	ULONGLONG retryAt = 0;
-	bool retried = false, passedHook = false, prefixAccepted = false;
+	bool retried = false, prefixAccepted = false;
+	// Only the hook can produce a final receipt for the tagged edge.
+	// Seeing the preceding motion alone never confirms a button.
+	enum class Receipt : uint8_t { Pending, Accepted, ExpiredTap };
+	Receipt receipt = Receipt::Pending;
+
+	bool Accepted() const noexcept { return receipt == Receipt::Accepted; }
+	bool DeniedTap() const noexcept { return receipt == Receipt::ExpiredTap; }
+	void Applied(Step step) noexcept {
+		if (receipt != Receipt::Pending) return;
+		if (step == Step::MoveBeforeEdge) prefixAccepted = true;
+		else if (step == Step::Complete) receipt = Receipt::Accepted;
+	}
+	void Refused(Step step, ULONGLONG now) noexcept {
+		if (receipt == Receipt::Pending && step == Step::Complete && tag && Press() &&
+			request.bufferedTap && request.unroutedHardwareSequence && now > request.deadline)
+			receipt = Receipt::ExpiredTap;
+	}
 
 	bool Motion() const noexcept { return request.message == WM_MOUSEMOVE; }
 	bool Press() const noexcept { return request.nativePress; }
@@ -54,7 +71,7 @@ struct NativeDelivery {
 
 	// Only an up that never reached the hook may be resubmitted once.
 	bool CanSendRelease(ULONGLONG now) const noexcept {
-		return Release() && !request.originalRelease && !passedHook && !retried && now >= retryAt;
+		return Release() && !request.originalRelease && receipt == Receipt::Pending && !retried && now >= retryAt;
 	}
 	void SubmittedRelease(ULONG_PTR next, ULONGLONG now) noexcept {
 		prefixAccepted = false;
@@ -64,7 +81,7 @@ struct NativeDelivery {
 	}
 
 	Step Inspect(ULONG_PTR incoming, UINT message, WORD data) const noexcept {
-		if (!tag || incoming != tag || passedHook) return Step::Reject;
+		if (!tag || incoming != tag || receipt != Receipt::Pending) return Step::Reject;
 		if (message == WM_MOUSEMOVE && request.unroutedHardwareSequence)
 			return Motion() ? Step::Complete : Step::MoveBeforeEdge;
 		return !Motion() && message == request.message && data == request.buttonData ?
