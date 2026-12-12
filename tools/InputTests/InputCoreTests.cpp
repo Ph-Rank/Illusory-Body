@@ -274,33 +274,17 @@ void TestNativeDelivery() {
 	request.originalRelease = true;
 	Check(!NativeDelivery{request, activity}.CanSendRelease(1), "no second up after a physical release");
 
-	const auto follows = [](Report move, Report edge) {
-		ReportInbox inbox;
-		Check(inbox.Push(move, false) && inbox.Push(edge, false), "queue adjacent reports");
-		const auto* next = inbox.FollowingLocalEdge();
-		Check(inbox.front().message == move.message, "inspection must not consume");
+	// Equal intended pixels do not imply that a move has arrived.
+	ReportInbox inbox;
+	for (UINT edge : {WM_LBUTTONDOWN, WM_LBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP}) {
+		Check(inbox.Push(Event(WM_MOUSEMOVE, 9), false) && inbox.Push(Event(edge, 9), false),
+			"queue same-pixel reports");
+		Check(inbox.front().message == WM_MOUSEMOVE, "position must be established first");
 		inbox.pop_front();
-		return next && next == &inbox.front();
-	};
-	const auto move = Event(WM_MOUSEMOVE, 9);
-	for (UINT message : { WM_LBUTTONDOWN, WM_LBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP }) {
-		const auto edge = Event(message, 9);
-		Check(follows(move, edge), "same-pixel motion and edge");
-		for (int field = 0; field < 7; ++field) {
-			auto other = edge;
-			switch (field) {
-			case 0: ++other.layout; break;
-			case 1: ++other.unroutedHardwareSequence; break;
-			case 2: ++other.physicalSequence; break;
-			case 3: other.localMouse = false; break;
-			case 4: other.originalButton = true; break;
-			case 5: ++other.position.x; break;
-			case 6: ++other.position.y; break;
-			}
-			Check(!follows(move, other), "never merge across position, ownership or routing");
-		}
+		Check(!inbox.empty() && inbox.front().message == edge, "retain same-pixel edge");
+		inbox.pop_front();
+		Check(inbox.empty(), "no duplicate edge");
 	}
-	Check(!follows(move, Event(WM_MOUSEWHEEL, 9)), "wheel does not replace motion");
 }
 
 void TestConcurrentChannel() {

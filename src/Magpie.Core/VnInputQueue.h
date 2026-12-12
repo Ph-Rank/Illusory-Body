@@ -98,23 +98,6 @@ public:
 		--_size;
 	}
 
-	// A local edge already emits a native move at this exact pixel.
-	// A candidate stays in the queue until the caller confirms ownership.
-	const Report* FollowingLocalEdge() noexcept {
-		if (_size < 2) return nullptr;
-		const auto& move = front();
-		const auto& edge = At(1);
-		if (move.message != WM_MOUSEMOVE || !move.localMouse || edge.originalButton || !SameRoute(move, edge) ||
-			move.position.x != edge.position.x || move.position.y != edge.position.y) return nullptr;
-		switch (edge.message) {
-		case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_RBUTTONDOWN: case WM_RBUTTONUP:
-		case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_XBUTTONDOWN: case WM_XBUTTONUP:
-			return &edge;
-		default:
-			return nullptr;
-		}
-	}
-
 	bool Push(const Report& event, bool entering) noexcept {
 		if (_size && !(_size == 1 && entering) && SameMotionRun(At(_size - 1), event)) {
 			At(_size - 1) = event;
