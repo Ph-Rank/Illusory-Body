@@ -6,6 +6,7 @@
 #include "EffectDrawer.h"
 #include "EffectsProfiler.h"
 #include "FrameSourceBase.h"
+#include "GraphicsFence.h"
 #include "Logger.h"
 #include "LabAdapter.h"
 #include "Presets.h"
@@ -419,7 +420,7 @@ enum class SourceTiming { Off, Detect, Submit, Fused };
 
 void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& frames, const fs::path& folder,
     ID3D11Texture2D* source, std::vector<EffectDrawer>& graph, VnAutoDialogue& ink,
-    VnIndirectState* changes, const DXGI_ADAPTER_DESC3& adapter, bool noFp16, unsigned repeats, bool rotate, SourceTiming measure) {
+    VnIndirectState* changes, const DXGI_ADAPTER_DESC3& adapter, bool noFp16, unsigned repeats, bool rotate, SourceTiming measure, bool useFence) {
     auto* device = resources.GetD3DDevice();
     auto* context = resources.GetD3DDC();
     D3D11_TEXTURE2D_DESC original{};
@@ -427,6 +428,14 @@ void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& fra
     const auto clock = Query(device, D3D11_QUERY_TIMESTAMP_DISJOINT);
     const auto begin = Query(device, D3D11_QUERY_TIMESTAMP);
     const auto end = Query(device, D3D11_QUERY_TIMESTAMP);
+    winrt::com_ptr<ID3D11Fence> fence;
+    wil::unique_event_nothrow gpuDone;
+    uint64_t signal = 0;
+    if (useFence) {
+        Require(repeats && measure != SourceTiming::Off, "Fence timing needs a resident capture sequence");
+        winrt::check_hresult(device->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.put())));
+        Require(gpuDone.try_create(wil::EventOptions::None, nullptr), "Cannot create GPU timer event");
+    }
     winrt::com_ptr<ID3D11Buffer> arguments, compareArguments;
     if (changes && !repeats) {
         auto stagingFor = [&](ID3D11Buffer* plan) {
@@ -555,7 +564,14 @@ void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& fra
         context->End(clock.get());
         if (arguments) context->CopyResource(arguments.get(), changes->Arguments());
         if (i && compareArguments) context->CopyResource(compareArguments.get(), changes->CompareArguments());
-        context->Flush();
+        if (fence) {
+            // Mirror the player's completion barrier. Fetch GPU timestamps
+            // only afterwards so polling the query cannot inflate the wait.
+            winrt::check_hresult(Graphics::CompleteGpuWork(device, context, fence.get(), signal, gpuDone.get(), 5000));
+        } else {
+            context->Flush();
+        }
+        const auto synchronized = Timer::now();
         const auto stamp = ReadQuery<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>(context, clock.get());
         const uint64_t start = ReadQuery<uint64_t>(context, begin.get()), finish = ReadQuery<uint64_t>(context, end.get());
         const auto completed = Timer::now();
@@ -566,6 +582,7 @@ void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& fra
             auto micros = [&](auto t) { return std::chrono::duration<double, std::micro>(t - issued).count(); };
             std::cout << fmt::format(R"(,"draw":{},"acquire_us":{:.3f},"issued_us":{:.3f},"complete_us":{:.3f})",
                                      changed, micros(acquired), micros(submitted), micros(completed));
+            if (fence) std::cout << fmt::format(R"(,"fence_us":{:.3f})", micros(synchronized));
         }
         if (arguments) {
             D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -606,6 +623,8 @@ int wmain(int argc, wchar_t** argv) {
         --argc;
     }
     std::wstring_view tail = argc > 1 ? std::wstring_view(argv[argc - 1]) : std::wstring_view{};
+    const bool useFence = tail.starts_with(L"--sequence-regions-bgra-") && tail.ends_with(L"-fence");
+    if (useFence) tail.remove_suffix(6);
     auto measure = SourceTiming::Off;
     if (tail == L"--sequence-regions-bgra-rotate-fused") {
         measure = SourceTiming::Fused;
@@ -642,6 +661,7 @@ int wmain(int argc, wchar_t** argv) {
                      "Use --sequence-regions-bgra-rotate-fused to share capture comparisons with region planning.\n"
                      "Use --sequence-regions-bgra-rotate to keep the committed WGC crop.\n"
                      "For resident BGRA region timings append -detect or -submit to include capture with or without duplicate detection.\n"
+                     "Append -fence to -fused, -detect or -submit timings for the player completion barrier.\n"
                      "Use zero samples for per-frame comparisons or a positive lap count for resident GPU timings.\n";
         return 2;
     }
@@ -807,7 +827,7 @@ int wmain(int argc, wchar_t** argv) {
                     "Cannot plan verified artwork and ink changes");
             }
             RenderSequence(resources, frames, outputFile, input.get(), graph, dialogue, partialSequence ? &changes : nullptr,
-                           adapter, flags == EffectCompilerFlags::NoFP16, samples, rotate, measure);
+                           adapter, flags == EffectCompilerFlags::NoFP16, samples, rotate, measure, useFence);
             return 0;
         }
         if (player) {
