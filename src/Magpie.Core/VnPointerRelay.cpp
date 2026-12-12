@@ -70,6 +70,7 @@ struct SharedView {
 	std::atomic<DWORD> layout = 0;
 	std::atomic<bool> active = false;
 	std::atomic<uint64_t> nativeEdgeTicket = 0;
+	std::atomic<HWND> sampledHit = nullptr;
 	std::atomic<bool> hasParkedPointer = false, parkedDragging = false;
 	std::atomic<LONG> parkedNativeX = 0, parkedNativeY = 0, parkedVisualX = 0, parkedVisualY = 0;
 };
@@ -601,6 +602,7 @@ struct Broker {
 	ULONGLONG localPlacementTime = 0;
 	DWORD hardwareMotionSequence = 0;
 	std::optional<VnPointerRelay::PointerReturn> cursorRefresh;
+	bool refreshObserved = false;
 	struct CleanupRelease {
 		DWORD activity, hardware, deferred;
 		ULONGLONG deadline;
@@ -970,7 +972,7 @@ struct Broker {
 			if (slot.hasParkedPointer) {
 				view.parked = VnPointerRelay::ParkedPosition{
 					{slot.parkedNativeX, slot.parkedNativeY}, {slot.parkedVisualX, slot.parkedVisualY}, slot.parkedDragging,
-					slot.nativeEdgeTicket};
+					slot.nativeEdgeTicket, slot.sampledHit};
 			}
 			std::atomic_thread_fence(std::memory_order_acquire);
 			if (revision == state.published.load(std::memory_order_relaxed) && view.layout == state.layout &&
@@ -1076,6 +1078,7 @@ struct Broker {
 			(GetAsyncKeyState(button->virtualKey) < 0) != release) return false;
 
 		const HWND target = WindowFromPoint(physical);
+		if (local && !release && view.parked->sampledHit && target != view.parked->sampledHit) return false;
 		GUITHREADINFO game{sizeof(game)};
 		return GetGUIThreadInfo(0, &game) && (!game.hwndCapture || ((!local || release) && OwnsGameWindow(game.hwndCapture))) &&
 			(OwnsGameWindow(target) || (release && target == view.guard && game.hwndCapture)) &&
@@ -1267,9 +1270,12 @@ struct Broker {
 			// The hook rechecks the live point while Windows accepts this
 			// report, so a later hardware move cannot be displaced.
 			input->mi.dwExtraInfo = OwnCursorRefresh;
+			refreshObserved = false;
 			cursorRefresh = request;
 			const auto clear = wil::scope_exit([this] { cursorRefresh.reset(); });
-			return SendInput(1, &*input, sizeof(INPUT)) == 1 ? Result::Delivered : Result::Rejected;
+			// SendInput can return success for a packet our own hook rejected.
+			const bool sent = SendInput(1, &*input, sizeof(INPUT)) == 1;
+			return sent && (!request.cursorSampleWindow || refreshObserved) ? Result::Delivered : Result::Rejected;
 		}
 		return SendPointer(request.target) ? Result::Delivered : Result::Rejected;
 	}
@@ -2004,13 +2010,15 @@ struct Broker {
 
 	bool Handle(UINT message, const MSLLHOOKSTRUCT& mouse) noexcept {
 		if (mouse.dwExtraInfo == OwnCursorRefresh) {
-			return !cursorRefresh || message != WM_MOUSEMOVE || state.stop || !state.active ||
+			const bool reject = !cursorRefresh || message != WM_MOUSEMOVE || state.stop || !state.active ||
 				(cursorRefresh->cursorSampleWindow && (!lastLocal || held || state.buttonToRelease)) ||
 				cursorRefresh->layout != state.layout || GetTickCount64() > cursorRefresh->deadline ||
 				cursorRefresh->hardwareSequence != state.hardwareSequence || GetForegroundWindow() != state.game ||
 				!SamePoint(mouse.pt, cursorRefresh->target) || !AtPoint(cursorRefresh->target) ||
 				WindowFromPoint(cursorRefresh->target) != (cursorRefresh->cursorSampleWindow ?
 					cursorRefresh->cursorSampleWindow : state.picture);
+			if (!reject) refreshObserved = true;
+			return reject;
 		}
 		if (IsNativePacketTag(mouse.dwExtraInfo)) return !AcceptNativePacket(message, mouse);
 		if (VnPointerRelay::IsPointerReturn(mouse.dwExtraInfo) ||
@@ -2231,7 +2239,8 @@ void VnPointerRelay::Publish(const VnProjection& projection, const RECT& revealA
 			(previous->parked->native.x == parked->native.x && previous->parked->native.y == parked->native.y &&
 			 previous->parked->visual.x == parked->visual.x && previous->parked->visual.y == parked->visual.y &&
 			 previous->parked->dragging == parked->dragging &&
-			 previous->parked->nativeEdgeTicket == parked->nativeEdgeTicket))) {
+			 previous->parked->nativeEdgeTicket == parked->nativeEdgeTicket &&
+			 previous->parked->sampledHit == parked->sampledHit))) {
 		map.time.store(now, std::memory_order_release);
 		return;
 	}
@@ -2259,6 +2268,7 @@ void VnPointerRelay::Publish(const VnProjection& projection, const RECT& revealA
 		slot.parkedVisualY = parked->visual.y;
 		slot.parkedDragging = parked->dragging;
 		slot.nativeEdgeTicket = parked->nativeEdgeTicket;
+		slot.sampledHit = parked->sampledHit;
 	}
 	map.time.store(now, std::memory_order_relaxed);
 	map.layout.store(revision, std::memory_order_release);

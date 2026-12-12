@@ -57,6 +57,9 @@ public:
 		POINT native{}, visual{};
 		bool dragging = false;
 		uint64_t nativeEdgeTicket = 0;
+		// The first physical press after a hover must still hit the window
+		// that received both the native move and the quiet cursor sample.
+		HWND sampledHit{};
 	};
 
 	struct CommittedMove {

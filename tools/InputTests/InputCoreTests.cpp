@@ -351,6 +351,13 @@ void TestInputCore() {
 	Check(!pointer.IsLocal() && !pointer.Hovering() && !pointer.Pressed(), "idle input adapter");
 	Check(!pointer.BeginPress(false) && pointer.Select(true, true), "source required");
 	pointer.Arrive();
+	Check(!pointer.ConfirmSample() && pointer.ConfirmMotion() && !pointer.NativeEdgeReady(), "motion alone is not a sample");
+	pointer.Arrive();
+	Check(!pointer.ConfirmSample() && pointer.ConfirmMotion() && pointer.ConfirmSample() && pointer.SampledHover() &&
+		pointer.NativeEdgeReady(), "stable motion followed by its stationary sample may use a physical edge");
+	pointer.Invalidate();
+	Check(!pointer.SampledHover() && !pointer.NativeEdgeReady() && !pointer.ConfirmSample(), "revoke the sample on invalidation");
+	pointer.Arrive();
 	Check(pointer.IsNative() && pointer.Hovering() && !pointer.NativeEdgeReady(), "positioning alone cannot order a press");
 	Check(pointer.BeginPress(false) && pointer.AwaitingPress() && pointer.Pressed() &&
 		!pointer.NativeEdgeReady(), "unconfirmed press cannot pass an up");

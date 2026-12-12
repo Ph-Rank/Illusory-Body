@@ -9,7 +9,7 @@ namespace Detail {
 struct alignas(8) RelayStorage { std::byte data[32]; };
 enum class Owner : uint8_t { Unassigned, Remote, LocalTouch, LocalNative };
 enum class Stage : uint8_t { Idle, Pressing, Held, Releasing, Draining };
-enum class Hover : uint8_t { Away, Positioned, Ordered };
+enum class Hover : uint8_t { Away, Positioned, Ordered, MoveDelivered, Sampled };
 struct RelayView {
 	Owner owner;
 	Stage stage;
@@ -30,7 +30,7 @@ class RelaySession {
 	using Stage = Detail::Stage;
 	enum class Action : uint32_t {
 		SelectRemote = 1, SelectTouch, SelectNative, Arrive, Leave,
-		Press, Pressed, Release, Released, Observe, Disarm, Invalidate, Reset
+		Press, Pressed, Release, Released, Observe, Disarm, Invalidate, Reset, MoveDelivered, Sampled
 	};
 public:
 	RelaySession() noexcept : _view(Detail::ib_relay_init(_storage)) {}
@@ -42,9 +42,12 @@ public:
 	bool Hovering() const noexcept { return _view.hover != Detail::Hover::Away; }
 	bool Pressed() const noexcept { return _view.stage != Stage::Idle && !Draining(); }
 	bool Draining() const noexcept { return _view.stage == Stage::Draining; }
+	bool SampledHover() const noexcept {
+		return IsNative() && _view.stage == Stage::Idle && _view.hover == Detail::Hover::Sampled;
+	}
 	bool NativeEdgeReady() const noexcept {
-		return IsNative() && _view.hover == Detail::Hover::Ordered &&
-			(_view.stage == Stage::Idle || _view.stage == Stage::Held);
+		return SampledHover() || (IsNative() && _view.hover == Detail::Hover::Ordered &&
+			(_view.stage == Stage::Idle || _view.stage == Stage::Held));
 	}
 	bool AwaitingPress() const noexcept { return _view.stage == Stage::Pressing; }
 	bool AwaitingRelease() const noexcept { return _view.stage == Stage::Releasing; }
@@ -53,6 +56,8 @@ public:
 		return Step(!local ? Action::SelectRemote : native ? Action::SelectNative : Action::SelectTouch);
 	}
 	void Arrive() noexcept { Step(Action::Arrive); }
+	[[nodiscard]] bool ConfirmMotion() noexcept { return Step(Action::MoveDelivered); }
+	[[nodiscard]] bool ConfirmSample() noexcept { return Step(Action::Sampled); }
 	void Leave() noexcept { Step(Action::Leave); }
 	[[nodiscard]] bool BeginPress(bool captured) noexcept { return Step(Action::Press, captured); }
 	[[nodiscard]] bool ConfirmPress() noexcept { return Step(Action::Pressed); }

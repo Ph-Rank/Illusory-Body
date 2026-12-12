@@ -191,6 +191,9 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		ULONGLONG readyAt;
 	};
 	std::optional<GameCursorHover> gameCursorHover;
+	// Meaningful only for the current native move while awaiting its
+	// stationary sample, or until the next edge revokes that sample.
+	HWND deliveredHoverHit{};
 	std::chrono::steady_clock::time_point relayTakeoverStarted{};
 	ULONGLONG localDesktopPresentAfter = 0;
 	bool relayAdvertised = false;
@@ -2126,7 +2129,8 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		relay->Publish(projection, revealArea, guard.get(), player.VisiblePlayerToolbar(),
 			receiverLeave || allowed,
 			parked ? std::optional{VnPointerRelay::ParkedPosition{lastNative, lastVisual,
-				pointerSession.Pressed(), directEdge ? relay->ReadTicket() : 0}} : std::nullopt);
+				pointerSession.Pressed(), directEdge ? relay->ReadTicket() : 0,
+				pointerSession.SampledHover() ? deliveredHoverHit : nullptr}} : std::nullopt);
 		const bool ready = relay->Ready();
 		if (ready && !relayAdvertised) relayAdvertised = SetPropW(window, RelayReadyProperty, reinterpret_cast<HANDLE>(1)) != FALSE;
 		if (!ready && std::exchange(relayAdvertised, false)) RemovePropW(window, RelayReadyProperty);
@@ -2463,6 +2467,12 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 				return true;
 			}
 			relayPointerReturn.reset();
+			// This sample has passed the desktop hook at the same HWND and
+			// pixel as our earlier, acknowledged native move. Never grant
+			// reuse from elapsed time or cursor placement alone. The broker
+			// checks the queue ticket, physical state and hit again at DOWN.
+			if (request.cursorSampleWindow == deliveredHoverHit && pointerSession.ConfirmSample())
+				PublishRelay();
 			ReadGameCursor(true);
 			// Leave the active tablet contact untouched. Windows can deliver a
 			// real click here as soon as the game receives the sampled move.
@@ -2547,6 +2557,13 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 					nativeButton.reset();
 				}
 			} else {
+				if (result == Result::Delivered && request.hit && request.unroutedHardwareSequence &&
+					gameCursorHover && request.hardwareSequence == gameCursorHover->hardwareSequence &&
+					request.hardwareSequence == relay->HardwareSequence() && request.layout == relay->Layout() &&
+					request.physicalSequence == relay->PhysicalSequence() && SamePoint(request.position, lastNative) &&
+					SamePoint(request.visual, lastVisual) && pointerSession.ConfirmMotion()) {
+					deliveredHoverHit = request.hit;
+				}
 				POINT current{};
 				if (result == Result::Rejected && RelayAllowed() &&
 					request.layout == relay->Layout() && request.physicalSequence == relay->PhysicalSequence() &&
@@ -2811,9 +2828,8 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		deliveredHover = at;
 		hoverViewport = projection.viewport;
 		returning = hoverTransfer = keepSoftwareCursorAtGame = nativeHoverParked = true;
-		// A movement can reach Windows before the game's cached position.
-		// Keep the next move and press together until this position has
-		// carried an ordered click. A stationary release preserves it.
+		// Arrival revokes both kinds of native reuse. The first press travels
+		// with its move unless a separate stationary sample has completed.
 		if (report.message == WM_MOUSEMOVE || !sameNativePoint || !pointerSession.Hovering())
 			pointerSession.Arrive();
 		relayFinishDue = GetTickCount64() + 8;
