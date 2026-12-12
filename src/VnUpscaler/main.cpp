@@ -3090,7 +3090,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
 	if (volumeStatus || std::wstring_view(arguments) == L"--verify-file-environment") return int(volumeStatus);
 	// Request per-device pointer messages before this process creates any HWND.
 	EnableMouseInPointer(TRUE);
-	winrt::init_apartment(winrt::apartment_type::single_threaded);
+	const HRESULT apartment = RoInitialize(RO_INIT_SINGLETHREADED);
+	if (FAILED(apartment)) return int(apartment);
+	const auto uninitialize = wil::scope_exit([] { RoUninitialize(); });
 	SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 	const auto options = ParseLaunchOptions();
 	if (!options) {

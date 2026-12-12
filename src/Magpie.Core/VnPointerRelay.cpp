@@ -2569,6 +2569,7 @@ int RunVnPointerSupervisor() noexcept {
 
 		SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 		winrt::init_apartment(winrt::apartment_type::single_threaded);
+		const auto uninitialize = wil::scope_exit([] { winrt::uninit_apartment(); });
 		const auto activator = winrt::create_instance<IApplicationActivationManager>(CLSID_ApplicationActivationManager);
 		const auto isolated = std::wstring(ownId.substr(0, ownId.size() - entry.size())) + L"!IsolatedPlayer";
 		DWORD uiPid = 0;
