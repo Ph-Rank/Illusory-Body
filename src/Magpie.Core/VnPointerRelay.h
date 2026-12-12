@@ -20,7 +20,7 @@ enum class SourceAppearanceState : uint8_t { Idle, Preparing, Ready, Concealed, 
 // only to the active game and uses the real mouse state for relayed buttons.
 class VnPointerRelay {
 public:
-	enum class DeliveryResult : uint8_t { Pending, Delivered, Outside, Rejected };
+	enum class DeliveryResult : uint8_t { Pending, Delivered, Outside, Rejected, Withdrawn };
 	static constexpr ULONGLONG MaxPressAge = 90;
 	static constexpr ULONGLONG LocalMaxPressAge = 180;
 	// Extra time is only for buffering a complete, stationary local tap.
@@ -43,6 +43,7 @@ public:
 		// Present only for a native move from a masked, already owned position.
 		// The button still requires the exact final position in the hook.
 		std::optional<POINT> moveFrom;
+		bool bufferedTap = false;
 	};
 
 	struct PointerReturn {

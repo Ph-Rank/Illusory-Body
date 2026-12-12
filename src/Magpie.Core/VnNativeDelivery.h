@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "VnPointerRelay.h"
+#include <atomic>
 #include "VnInputCore.h"
 
 namespace Magpie::InputCore {
@@ -22,6 +23,17 @@ struct NativePlacement {
 		if (observed.x == to.x && observed.y == to.y) return from;
 		return {};
 	}
+};
+
+// A bounded tap may expire while its sender is still queued. Only one
+// side can claim it. Reuse the gate after that worker has completed.
+class TapSubmission {
+public:
+	void Prepare() noexcept { _claimed.clear(std::memory_order_relaxed); }
+	bool Claim() noexcept { return !_claimed.test_and_set(std::memory_order_acq_rel); }
+
+private:
+	std::atomic_flag _claimed{};
 };
 
 // One shared request/reply slot has exactly one owner. Motion, press and

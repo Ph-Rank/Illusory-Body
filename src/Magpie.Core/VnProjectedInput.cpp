@@ -2534,6 +2534,17 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			if (result == Result::Pending && GetTickCount64() <= acknowledgementDeadline) { Schedule(4); return true; }
 			const auto request = *std::exchange(relayDelivery, std::nullopt);
 			if (request.nativePress) {
+				if (result == Result::Withdrawn && nativeButton && !relay->OwnsButtonPress() &&
+					relay->LocalGameCursorMasked() && request.layout == relay->Layout() &&
+					request.physicalSequence == relay->PhysicalSequence() && RelayAllowed() &&
+					relayedInput.WithdrawRelease(request) && pointerSession.ConfirmWithdrawal()) {
+					nativeButton.reset();
+					relayPressReady = 0;
+					relayFinishDue = GetTickCount64() + 8;
+					PublishRelay();
+					Schedule(1);
+					return true;
+				}
 				if (result != Result::Delivered || (pointerSession.AwaitingPress() && !pointerSession.ConfirmPress())) {
 					// A timed-out press may still be accepted by Windows.
 					// End this gesture rather than issuing a second press.
@@ -2871,6 +2882,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 				if (report.localMouse &&
 					(relayedPress || relayedRelease || (pointerSession.IsNative() && report.message == WM_MOUSEMOVE)))
 					request.unroutedHardwareSequence = report.unroutedHardwareSequence;
+				request.bufferedTap = relayedPress && timing.tap;
 				if (moveWithPacket) request.moveFrom = current;
 				if (relay->QueueDelivery(request)) {
 					if (relayedPress && report.localMouse && pointerSession.IsNative()) localPressHits.Remember(at, GetTickCount64() + PressHitLifetime);

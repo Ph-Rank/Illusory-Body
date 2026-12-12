@@ -284,6 +284,34 @@ void TestTapDeadlines() {
 		}
 		Check(deadline(down, altered) == ordinary, "reject a broken local tap");
 	}
+	Relay::DeliveryRequest request{};
+	request.bufferedTap = request.nativePress = true;
+	request.layout = down.layout;
+	request.physicalSequence = down.physicalSequence;
+	request.unroutedHardwareSequence = down.unroutedHardwareSequence;
+	request.message = down.message;
+	request.visual = down.position;
+	for (unsigned i = 0; i < 11; ++i) {
+		auto altered = request;
+		switch (i) {
+		case 0: ++altered.layout; break;
+		case 1: ++altered.physicalSequence; break;
+		case 2: ++*altered.unroutedHardwareSequence; break;
+		case 3: ++altered.visual.x; break;
+		case 4: ++altered.visual.y; break;
+		case 5: altered.bufferedTap = false; break;
+		case 6: altered.nativePress = false; break;
+		case 7: altered.message = WM_RBUTTONDOWN; break;
+		case 8: altered.buttonData = XBUTTON1; break;
+		case 9: altered.unroutedHardwareSequence.reset(); break;
+		case 10: altered.message = WM_LBUTTONUP; break;
+		}
+		queue.clear();
+		Check(queue.Push(up, false) && queue.Push(down, false), "pending tap and next press");
+		Check(!queue.WithdrawRelease(altered) && queue.front().message == up.message, "reject unrelated withdrawal");
+		Check(queue.WithdrawRelease(request) && !queue.WithdrawRelease(request) && queue.front().message == down.message,
+			"withdraw exactly the paired release");
+	}
 	// Queueing a younger tap must neither refresh the older one nor
 	// cause a failed delivery slot to discard the younger one.
 	const auto cutoff = extended - Relay::LocalButtonAckGrace;
@@ -312,6 +340,37 @@ void TestTapDeadlines() {
 	Check(deadline(down, up) == extended, "matching X button");
 	up.data = MAKELONG(0, XBUTTON2);
 	Check(deadline(down, up) == ordinary, "distinct X buttons");
+}
+
+void TestSubmissionRace() {
+	RelaySession pointer;
+	Check(pointer.Select(true, true) && !pointer.ConfirmWithdrawal(), "no press to withdraw");
+	pointer.Arrive();
+	Check(pointer.BeginPress(false) && pointer.ConfirmWithdrawal() && !pointer.Hovering() &&
+		!pointer.Pressed() && !pointer.ConfirmPress(), "withdraw only before acceptance");
+	Check(pointer.BeginPress(false) && pointer.ConfirmPress() && !pointer.ConfirmWithdrawal() &&
+		pointer.BeginRelease(false), "an accepted press still owes its release");
+
+	TapSubmission tap;
+	std::atomic<unsigned> ready{}, done{};
+	bool submitted = false;
+	constexpr unsigned rounds = 20000;
+	std::thread sender([&] {
+		for (unsigned i = 1; i <= rounds; ++i) {
+			while (ready.load(std::memory_order_acquire) != i) std::this_thread::yield();
+			submitted = tap.Claim();
+			done.store(i, std::memory_order_release);
+		}
+	});
+	for (unsigned i = 1; i <= rounds; ++i) {
+		tap.Prepare();
+		ready.store(i, std::memory_order_release);
+		if (i % 2 == 0) std::this_thread::yield();
+		const bool withdrawn = tap.Claim();
+		while (done.load(std::memory_order_acquire) != i) std::this_thread::yield();
+		Check(withdrawn != submitted && !tap.Claim(), "single submission or withdrawal");
+	}
+	sender.join();
 }
 
 void TestNativePlacement() {
@@ -471,6 +530,7 @@ void TestInputCore() {
 	TestLayout();
 	TestBacklog();
 	TestTapDeadlines();
+	TestSubmissionRace();
 	TestNativePlacement();
 	TestNativeDelivery();
 	TestConcurrentChannel();

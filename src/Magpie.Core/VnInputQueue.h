@@ -121,6 +121,21 @@ public:
 		return {first.enqueuedAt + VnPointerRelay::LocalTapBudget, true};
 	}
 
+	// Only the prevalidated local pair may lose its release after the
+	// broker has positively withdrawn the corresponding unissued press.
+	bool WithdrawRelease(const VnPointerRelay::DeliveryRequest& press) noexcept {
+		if (empty() || !press.bufferedTap || !press.nativePress || !press.unroutedHardwareSequence)
+			return false;
+		const auto* button = TrackedButton(MAKELONG(press.message, press.buttonData));
+		const auto& up = front();
+		if (!button || up.message != button->up || HIWORD(up.data) != button->data ||
+			up.originalButton || !up.localMouse || up.layout != press.layout ||
+			up.physicalSequence != press.physicalSequence || up.unroutedHardwareSequence != *press.unroutedHardwareSequence ||
+			up.position.x != press.visual.x || up.position.y != press.visual.y) return false;
+		pop_front();
+		return true;
+	}
+
 	bool DiscardExpiredTap(ULONGLONG now) noexcept {
 		if (empty()) return false;
 		const auto timing = FrontTiming(true);

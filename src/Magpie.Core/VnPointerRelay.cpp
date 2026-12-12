@@ -431,6 +431,8 @@ public:
 		}
 	}
 
+	bool WithdrawTap() noexcept { return _tap.Claim(); }
+
 	bool FinishedWithoutInput() const noexcept {
 		return !Busy() && !_inserted.load(std::memory_order_relaxed);
 	}
@@ -448,6 +450,7 @@ private:
 
 	bool Submit(Job job) noexcept {
 		if (Busy()) return false;
+		if (job.request && job.request->bufferedTap) _tap.Prepare();
 		_job = job;
 		_submitted.fetch_add(1, std::memory_order_release);
 		SubmitThreadpoolWork(_work);
@@ -478,7 +481,7 @@ private:
 				WindowFromPoint(request.position) == request.hit;
 		}
 		bool inserted = false;
-		if (valid) {
+		if (valid && (!job.request || !job.request->bufferedTap || dispatch._tap.Claim())) {
 			const bool prefix = job.request && job.request->unroutedHardwareSequence && job.request->message != WM_MOUSEMOVE;
 			auto pointer = prefix ? PointerPacket(job.request->position) : std::nullopt;
 			if (pointer) {
@@ -503,6 +506,7 @@ private:
 	PTP_WORK _work{};
 	std::atomic<DWORD> _submitted = 0, _completed = 0;
 	std::atomic<bool> _inserted = false;
+	InputCore::TapSubmission _tap;
 	Job _job;
 };
 
@@ -1003,8 +1007,18 @@ struct Broker {
 		const bool hasDelivery = sent != state.deliverySeen.load(std::memory_order_relaxed);
 		bool delivered = false;
 		if (hasDelivery) {
-			const auto result = DeliverMouse(state.delivery);
-			if (result != VnPointerRelay::DeliveryResult::Pending) {
+			using Result = VnPointerRelay::DeliveryResult;
+			const auto& job = state.delivery;
+			auto result = DeliverMouse(job);
+			if (result != Result::Pending) {
+				// A completed pair can expire while an earlier worker is
+				// blocked. Only retire that pair if the sender provably
+				// never entered SendInput. Never retry an ambiguous edge.
+				if (result != Result::Delivered && job.bufferedTap && job.nativePress &&
+					job.unroutedHardwareSequence && GetTickCount64() > job.deadline &&
+					(!delivery || (delivery->Press() && !delivery->passedHook && nativeInput.WithdrawTap()))) {
+					result = Result::Withdrawn;
+				}
 				if (delivery && delivery->Press() && !delivery->passedHook) {
 					DWORD armed = delivery->activity;
 					state.buttonToRelease.compare_exchange_strong(armed, 0, std::memory_order_acq_rel);
@@ -1173,8 +1187,12 @@ struct Broker {
 		}
 	}
 
+	bool PendingDelivery() const noexcept {
+		return state.deliverySent.load(std::memory_order_acquire) != state.deliverySeen.load(std::memory_order_relaxed);
+	}
+
 	DWORD WaitForInput() const noexcept {
-		if (pendingReturn || delivery || cleanupRelease) return 2;
+		if (pendingReturn || PendingDelivery() || cleanupRelease) return 2;
 		const auto now = GetTickCount64();
 		DWORD wait = 70;
 		if (deferredMove)
@@ -2510,7 +2528,7 @@ static int RunRelay(HWND picture, DWORD pid, HANDLE mapping, HANDLE event, HANDL
 				DispatchMessageW(&message);
 			}
 			if (!shared->stop && ((wait >= WAIT_OBJECT_0 + 2 && wait < WAIT_OBJECT_0 + count) ||
-				broker.delivery)) broker.DispatchCommands();
+				broker.PendingDelivery())) broker.DispatchCommands();
 			broker.RestoreDesktopCursorAfterInput();
 			broker.AdvanceLocalMotion();
 			broker.ConfirmDeferredReturn();

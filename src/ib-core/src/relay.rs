@@ -119,6 +119,7 @@ pub enum Action {
     Leave,
     Press { captured: bool },
     Pressed,
+    Withdrawn,
     Release { captured: bool },
     Released { captured: bool, now: u64 },
     Observe { captured: bool, now: u64 },
@@ -208,6 +209,12 @@ impl Session {
                     captured_before: captured,
                 };
             }
+            // The broker claimed an unissued job before SendInput. Revoke
+            // all reuse: even the prefix move may never have taken effect.
+            (Pressing { .. }, Action::Withdrawn) if self.owner == Owner::LocalNative => {
+                self.gesture = Idle;
+                self.hover = Hover::Away;
+            }
             (Pressing { captured_before }, Action::Pressed) => {
                 if self.owner == Owner::LocalNative && self.hover == Hover::Positioned {
                     self.hover = Hover::Ordered;
@@ -273,6 +280,7 @@ pub fn decode(code: u32, captured: bool, tick: u64) -> Option<Action> {
         13 => Reset,
         14 => MoveDelivered,
         15 => Sampled,
+        16 => Withdrawn,
         _ => return None,
     })
 }
@@ -497,12 +505,22 @@ mod tests {
         while next < n {
             let original = reachable[next];
             next += 1;
-            for code in 1..=15 {
+            for code in 1..=16 {
                 for captured in [false, true] {
                     for tick in [0, 1, 2] {
                         let mut p = original;
                         let action = decode(code, captured, tick).unwrap();
                         let result = p.step(action);
+                        if matches!(action, Withdrawn) {
+                            let permitted = original.owner == Owner::LocalNative
+                                && matches!(original.gesture, Gesture::Pressing { .. });
+                            assert_eq!(result.accepted != 0, permitted);
+                            if permitted {
+                                assert_eq!(result.stage, Stage::Idle);
+                                assert_eq!(result.hover, Hover::Away);
+                                assert_eq!(result.owner, Owner::LocalNative);
+                            }
+                        }
                         if result.accepted == 0 {
                             assert_eq!(p, original);
                         }
@@ -576,7 +594,7 @@ mod tests {
             73
         );
         assert_eq!(n, 73 + 1 + 2 + 2 + 3 + 3 * 3 + 2);
-        for code in [0, 16, u32::MAX] {
+        for code in [0, 17, u32::MAX] {
             assert!(decode(code, false, 0).is_none());
         }
     }

@@ -30,7 +30,7 @@ class RelaySession {
 	using Stage = Detail::Stage;
 	enum class Action : uint32_t {
 		SelectRemote = 1, SelectTouch, SelectNative, Arrive, Leave,
-		Press, Pressed, Release, Released, Observe, Disarm, Invalidate, Reset, MoveDelivered, Sampled
+		Press, Pressed, Release, Released, Observe, Disarm, Invalidate, Reset, MoveDelivered, Sampled, Withdrawn
 	};
 public:
 	RelaySession() noexcept : _view(Detail::ib_relay_init(_storage)) {}
@@ -61,6 +61,7 @@ public:
 	void Leave() noexcept { Step(Action::Leave); }
 	[[nodiscard]] bool BeginPress(bool captured) noexcept { return Step(Action::Press, captured); }
 	[[nodiscard]] bool ConfirmPress() noexcept { return Step(Action::Pressed); }
+	[[nodiscard]] bool ConfirmWithdrawal() noexcept { return Step(Action::Withdrawn); }
 	[[nodiscard]] bool BeginRelease(bool captured) noexcept { return Step(Action::Release, captured); }
 	[[nodiscard]] bool ConfirmRelease(bool captured, uint64_t now) noexcept { return Step(Action::Released, captured, now); }
 	void Observe(bool captured, uint64_t now) noexcept { Step(Action::Observe, captured, now); }
