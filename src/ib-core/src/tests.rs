@@ -289,3 +289,32 @@ fn arrival_orders_never_create_extra_releases() {
         assert_eq!(c.deadline, 0);
     }
 }
+
+#[test]
+fn concurrent_position_requires_exact_relative_evidence() {
+    let from = Point { x: 586, y: 445 };
+    let to = Point { x: 591, y: 447 };
+    let counts = Point { x: 9, y: 4 };
+    for (before, other) in [(from, to), (to, from)] {
+        let mut sample = Sample {
+            before,
+            proposed: other + counts,
+            placements: [Point::default(), Point::default(), other],
+            ..Sample::default()
+        };
+        let measured = sample.proposed - before;
+        assert_eq!(sample.relative(Some(counts)), measured);
+        sample.valid = 1 << 3;
+        assert_eq!(sample.relative(None), measured);
+        assert_eq!(sample.relative(Some(Point { x: 9, y: 5 })), measured);
+        assert_eq!(sample.relative(Some(counts)), counts);
+        // A fallback motion without raw evidence keeps its Windows delta.
+        let mut stream = Stream::default();
+        stream.on_motion(at(1), sample);
+        assert_eq!(stream.advance(at(100)).position, measured);
+        stream.on_motion(at(120), sample);
+        let raw = stream.on_raw(at(120), counts, false, Edge::default());
+        assert_eq!(raw.position, counts);
+        assert_eq!(raw.movement, Movement::Relative);
+    }
+}

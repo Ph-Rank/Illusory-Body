@@ -1,8 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "VnPointerRelay.h"
+#include "VnInputCore.h"
 
 namespace Magpie::InputCore {
+
+// A real device move and a masked cursor placement can cross in either
+// order. Only the two endpoints of that one placement can be competing
+// origins. Check both the device tick and the local monotonic clock to
+// exclude delayed observations, layout changes and wrapped timestamps.
+struct NativePlacement {
+	Stamp at;
+	POINT from, to;
+
+	std::optional<POINT> OtherOrigin(Stamp current, POINT observed) const noexcept {
+		constexpr DWORD oneTick = 16;
+		if (at.epoch != current.epoch || current.now - at.now > oneTick ||
+			(current.time - at.time > oneTick && at.time - current.time > oneTick) ||
+			(from.x == to.x && from.y == to.y)) return {};
+		if (observed.x == from.x && observed.y == from.y) return to;
+		if (observed.x == to.x && observed.y == to.y) return from;
+		return {};
+	}
+};
 
 // One shared request/reply slot has exactly one owner. Motion, press and
 // release cannot independently retry or acknowledge a different slot.

@@ -65,6 +65,16 @@ pub struct Sample {
 impl Sample {
     pub fn relative(&self, counts: Option<Point>) -> Point {
         let mut best = self.proposed - self.before;
+        // The hook may observe either side of a just committed game warp.
+        // The local slot gives the other endpoint, reported only for a
+        // linear system pointer. Require the device to confirm both axes.
+        if self.valid & (1 << 3) != 0
+            && let Some(raw) = counts
+            && raw != Point::default()
+            && self.proposed - self.placements[2] == raw
+        {
+            return raw;
+        }
         // Adjacent reports can share a timestamp and reverse direction. Only
         // discard a plausible accelerated displacement for a large mismatch.
         if let Some(raw) = counts

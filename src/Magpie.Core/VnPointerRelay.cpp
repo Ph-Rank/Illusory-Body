@@ -597,6 +597,7 @@ struct Broker {
 	};
 	std::optional<PendingReturn> pendingReturn;
 	std::optional<POINT> localPlacement, recentLocalPlacement;
+	std::optional<InputCore::NativePlacement> nativePlacement;
 	ULONGLONG localPlacementTime = 0;
 	DWORD hardwareMotionSequence = 0;
 	std::optional<VnPointerRelay::PointerReturn> cursorRefresh;
@@ -793,6 +794,15 @@ struct Broker {
 			rawMouse = RegisterRawInputDevices(&device, 1, sizeof(device)) != FALSE;
 		}
 		return window;
+	}
+
+	// Device counts confirm a Windows delta only at the unaccelerated,
+	// default pointer speed. Never change the user's settings.
+	static bool LinearPointer() noexcept {
+		int thresholds[3]{};
+		int speed = 0;
+		return SystemParametersInfoW(SPI_GETMOUSE, 0, thresholds, 0) && thresholds[2] == 0 &&
+			SystemParametersInfoW(SPI_GETMOUSESPEED, 0, &speed, 0) && speed == 10;
 	}
 
 	HardwareMotion RecordHardwareMotion(POINT proposed, POINT before, DWORD layout) const noexcept {
@@ -1218,6 +1228,7 @@ struct Broker {
 				!PtInRect(&picture, request.target) || !hit || (hit != state.picture && hit != request.localPositionTarget) ||
 				request.physicalSequence != state.physical || request.hardwareSequence != state.hardwareSequence ||
 				!AtPoint(request.observed)) return Result::Outside;
+			nativePlacement.reset();
 			localPlacement = recentLocalPlacement = request.target;
 			localPlacementTime = now;
 			const auto clear = wil::scope_exit([this] { localPlacement.reset(); });
@@ -1234,6 +1245,7 @@ struct Broker {
 			if (!lastLocal || !state.localGameCursorMasked || request.physicalSequence != state.physical ||
 				(target != view->guard && !OwnsGameWindow(target)) || WindowFromPoint(request.target) != target)
 				return Result::Outside;
+			nativePlacement.reset();
 			localPlacement = recentLocalPlacement = request.target;
 			localPlacementTime = now;
 			const auto clear = wil::scope_exit([this] { localPlacement.reset(); });
@@ -1318,9 +1330,14 @@ struct Broker {
 			}
 			const bool moving = message == WM_MOUSEMOVE;
 			if (!ScopedTargetCurrent(packet.request, packet.activity, mouse.pt, moving)) return false;
-			if (moving && packet.request.moveFrom) {
-				recentLocalPlacement = mouse.pt;
-				localPlacementTime = GetTickCount64();
+			if (moving) {
+				nativePlacement.reset();
+				if (packet.request.moveFrom) {
+					recentLocalPlacement = mouse.pt;
+					localPlacementTime = GetTickCount64();
+					nativePlacement = InputCore::NativePlacement{
+						LocalStamp(packet.request.layout, mouse.time, localPlacementTime), *packet.request.moveFrom, mouse.pt};
+				}
 			}
 			packet.passedHook = step == NativeDelivery::Step::Complete;
 			return true;
@@ -1533,6 +1550,7 @@ struct Broker {
 		lastLocal.reset();
 		localStream.Reset();
 		lastHoverDelivery.reset();
+		nativePlacement.reset();
 		held = skippedPresses = 0;
 		state.physicalEvent.store(message, std::memory_order_relaxed);
 		state.physical.fetch_add(1, std::memory_order_release);
@@ -1974,7 +1992,13 @@ struct Broker {
 			}
 		}
 		if (!origin) return std::nullopt;
-		localStream.Motion(LocalStamp(view.layout, mouse.time, now), RecordHardwareMotion(mouse.pt, *origin, view.layout));
+		const auto stamp = LocalStamp(view.layout, mouse.time, now);
+		auto sample = RecordHardwareMotion(mouse.pt, *origin, view.layout);
+		if (nativePlacement && !localPlacement && !pendingReturn && state.localGameCursorMasked) {
+			const auto other = nativePlacement->OtherOrigin(stamp, *origin);
+			if (other && LinearPointer()) sample.SetConcurrentOrigin(*other);
+		}
+		localStream.Motion(stamp, sample);
 		return Disposition::Consumed;
 	}
 

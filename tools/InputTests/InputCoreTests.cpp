@@ -233,6 +233,24 @@ void TestBacklog() {
 	Check(inbox.empty(), "inbox drained");
 }
 
+void TestNativePlacement() {
+	const Stamp at{5000, 0xfffffffau, {3, 7, 12}};
+	const NativePlacement placement{at, {586,445}, {591,447}};
+	const Stamp now{5016, 8, at.epoch};
+	auto first = placement.OtherOrigin(now, placement.from);
+	auto second = placement.OtherOrigin(now, placement.to);
+	Check(first && first->x == 591 && first->y == 447, "placement target before publication");
+	Check(second && second->x == 586 && second->y == 445, "placement origin after publication");
+	Check(!placement.OtherOrigin(now, {588,446}), "ignore external warp");
+	Check(!placement.OtherOrigin({5016, 8, {3, 7, 13}}, placement.from), "ignore new input");
+	Check(!placement.OtherOrigin({5017, 8, at.epoch}, placement.from), "ignore old placement");
+	Check(!placement.OtherOrigin({5000, 12, at.epoch}, placement.to), "ignore unrelated report");
+	Sample motion{{600,451}, placement.from};
+	motion.SetConcurrentOrigin(placement.to);
+	Check(motion.RelativeDelta().x == 14 && motion.RelativeDelta({9,4}).x == 9, "correct only an exact device delta");
+	Check(motion.RelativeDelta({9,5}).x == 14, "keep gain without an exact device delta");
+}
+
 void TestNativeDelivery() {
 	using Step = NativeDelivery::Step;
 	NativeDelivery::Request request;
@@ -364,6 +382,7 @@ void TestInputCore() {
 	Check(!pointer.Pressed() && !pointer.Hovering() && !pointer.IsLocal(), "adapter reset");
 	TestLayout();
 	TestBacklog();
+	TestNativePlacement();
 	TestNativeDelivery();
 	TestConcurrentChannel();
 	std::puts("PASS: Rust ABI, playback, worker notifications, hit regions, projection, native deliveries, channel saturation and 20000 concurrent press/release pairs");
