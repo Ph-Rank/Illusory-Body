@@ -19,15 +19,15 @@ msbuild tools/InputTests/InputTests.vcxproj -p:Configuration=Release -p:Platform
 
 ## Core regression checks
 
-Run \`pwsh -NoProfile -File tools/build/Test-Core.ps1\` from an x64 Developer
-PowerShell after restoring the version of WIL in \`src/Magpie.Core/packages.config\`.
+Run `pwsh -NoProfile -File tools/build/Test-Core.ps1` from an x64 Developer
+PowerShell after restoring the version of WIL in `src/Magpie.Core/packages.config`.
 Use the same Rust toolchain for Cargo and the native build. The script checks
 formatting, runs the release Rust tests and Clippy offline, then rebuilds the
 x64 input tests with file tracking disabled. It exercises the C ABI, the
 synthetic input windows, renderer startup and shutdown, WinRT dispatchers and
-bounded capture retirement. The native test outputs stay in \`work/core-tests\`.
+bounded capture retirement. The native test outputs stay in `work/core-tests`.
 
-Add \`-Graphics\` to test frame transfer, fences, resize and pixel readback on
+Add `-Graphics` to test frame transfer, fences, resize and pixel readback on
 each local hardware adapter and WARP. These checks use synthetic frames.
 Testing the actual shader chain, remote clients, hardware input and live
 capture requires separate runs. See the [graphics lab](../shader_tests/README.md).

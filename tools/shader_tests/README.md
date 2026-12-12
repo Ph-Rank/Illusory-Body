@@ -164,7 +164,7 @@ screenshot behavior in a live application require a separate test.
 ## Dispatcher and capture lifetime
 
 The [core checks](../build/README.md#core-regression-checks) also run
-\`DispatcherTests.cpp\` and \`CaptureRetirementTests.cpp\`. The dispatcher
+`DispatcherTests.cpp` and `CaptureRetirementTests.cpp`. The dispatcher
 test uses real Windows worker threads, an STA queue and a pending batch of
 callbacks. It exercises termination before startup, failed apartment setup,
 timer and relay wake order, preserving the owner quit message and rejecting
