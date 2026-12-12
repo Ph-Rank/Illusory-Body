@@ -15,6 +15,7 @@
 namespace Magpie {
 
 class FrameSourceBase;
+enum class FrameSourceState;
 class VnPartialState;
 class VnIndirectState;
 class VnSharedTextureProducer;
@@ -113,6 +114,8 @@ private:
 	HANDLE _CreateSharedTexture(ID3D11Texture2D* effectsOutput) noexcept;
 
 	void _InitializeVnRegionState() noexcept;
+	ID3D11Texture2D* _RetainableCapture() const noexcept;
+	FrameSourceState _UpdateCapture() noexcept;
 	std::optional<EffectOption> _VnIntegerFit(const EffectOption& ordinaryFit) const noexcept;
 	std::optional<EffectOption> _VnCuNNyFit(ID3D11Texture2D* input) const noexcept;
 	void _ConfigureVnBitmapStage(ID3D11Texture2D* output) noexcept;

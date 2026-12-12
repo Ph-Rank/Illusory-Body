@@ -57,6 +57,25 @@ bool FrameSourceBase::Initialize(DeviceResources& deviceResources, BackendDescri
 	return true;
 }
 
+FrameSourceState FrameSourceBase::UpdateInto(ID3D11Texture2D* spare) noexcept {
+	if (!spare || spare == _output.get() || !CanRotateOutput()) return FrameSourceState::Error;
+	auto* view = _descriptorStore->GetShaderResourceView(spare);
+	if (!view) return FrameSourceState::Error;
+
+	// Duplicate detection must examine the incoming pixels too. Only publish
+	// them if Update accepted a new frame. Waiting includes duplicate frames.
+	auto current = std::move(_output);
+	auto* currentView = _outputSrv;
+	_output.copy_from(spare);
+	_outputSrv = view;
+	const auto result = Update();
+	if (result != FrameSourceState::NewFrame) {
+		_output = std::move(current);
+		_outputSrv = currentView;
+	}
+	return result;
+}
+
 FrameSourceState FrameSourceBase::Update() noexcept {
 	const FrameSourceState state = _Update();
 

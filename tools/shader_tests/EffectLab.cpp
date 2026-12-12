@@ -5,6 +5,7 @@
 #include "EffectCompiler.h"
 #include "EffectDrawer.h"
 #include "EffectsProfiler.h"
+#include "FrameSourceBase.h"
 #include "Logger.h"
 #include "LabAdapter.h"
 #include "Presets.h"
@@ -233,6 +234,62 @@ winrt::com_ptr<ID3D11Texture2D> AsCapture(DeviceResources& resources, ID3D11Text
     return capture;
 }
 
+// The real output and duplicate detector run against two GPU textures. The
+// source returns scripted acquisition outcomes without opening a game window.
+class CropSource final : public FrameSourceBase {
+public:
+    explicit CropSource(ID3D11Texture2D* initial) { _output.copy_from(initial); }
+    const char* Name() const noexcept override { return "Lab crop"; }
+    FrameSourceWaitType WaitType() const noexcept override { return FrameSourceWaitType::NoWait; }
+    bool CanRotateOutput() const noexcept override { return enabled; }
+
+    bool Reads(ID3D11Texture2D* texture) const {
+        winrt::com_ptr<ID3D11Resource> resource;
+        _outputSrv->GetResource(resource.put());
+        return _output.get() == texture && resource.get() == texture;
+    }
+
+    bool enabled = true;
+    FrameSourceState result = FrameSourceState::NewFrame;
+private:
+    bool _Initialize() noexcept override { return true; }
+    FrameSourceState _Update() noexcept override { return result; }
+};
+
+void CheckCropHistory(DeviceResources& resources, ID3D11Texture2D* capture) {
+    using State = FrameSourceState;
+    auto* device = resources.GetD3DDevice();
+    auto* context = resources.GetD3DDC();
+    BackendDescriptorStore descriptors;
+    descriptors.Initialize(device);
+    D3D11_TEXTURE2D_DESC desc{};
+    capture->GetDesc(&desc);
+    winrt::com_ptr<ID3D11Texture2D> spare;
+    winrt::check_hresult(device->CreateTexture2D(&desc, nullptr, spare.put()));
+    context->CopyResource(spare.get(), capture);
+    CropSource source(capture);
+    Require(source.Initialize(resources, descriptors) && source.Update() == State::NewFrame && source.Reads(capture),
+        "Could not seed capture history");
+    source.enabled = false;
+    Require(source.UpdateInto(spare.get()) == State::Error && source.Reads(capture), "Fixed source accepted a spare");
+    source.enabled = true;
+    Require(source.UpdateInto(capture) == State::Error && source.UpdateInto(nullptr) == State::Error,
+        "Missing or aliased capture target");
+    for (auto result : {State::Waiting, State::Error, State::BlackOpening}) {
+        source.result = result;
+        Require(source.UpdateInto(spare.get()) == result && source.Reads(capture), "Unpublished input escaped");
+    }
+    source.result = State::NewFrame;
+    Require(source.UpdateInto(spare.get()) == State::Waiting && source.Reads(capture),
+        "An identical crop replaced the source");
+    std::vector<uint32_t> black(size_t(desc.Width) * desc.Height, 0xff000000u);
+    context->UpdateSubresource(spare.get(), 0, nullptr, black.data(), desc.Width * 4, 0);
+    Require(source.UpdateInto(spare.get()) == State::NewFrame && source.Reads(spare.get()),
+        "A changed crop was ignored");
+    Require(source.UpdateInto(capture) == State::NewFrame && source.Reads(capture),
+        "Failed to rotate back to the original crop");
+}
+
 void CheckCapture(DeviceResources& resources, const fs::path& file, const fs::path& outputFolder,
     ID3D11Texture2D* original, std::vector<EffectDrawer>& graph) {
     auto* device = resources.GetD3DDevice();
@@ -250,6 +307,7 @@ void CheckCapture(DeviceResources& resources, const fs::path& file, const fs::pa
     const auto reference = draw();
     auto bytes = ReadRgba(resources, original);
     auto capture = AsCapture(resources, original);
+    CheckCropHistory(resources, capture.get());
     VnSamplingRestore bgra, rgba;
     Require(bgra.Initialize(context, capture.get()) == S_OK && rgba.Initialize(context, original) == S_OK,
         "Could not create grid detector");
@@ -287,7 +345,7 @@ void CheckCapture(DeviceResources& resources, const fs::path& file, const fs::pa
     context->UpdateSubresource(bgra.Output(), 0, nullptr, poison.data(), size.Width * 4, 0);
     Require(draw() == first && first != reference, "Stale effect resource on source transition");
     Require(model.RebindSource(original) && draw() == reference, "Cannot return to captured pixels");
-    std::cout << "{\"direct\":true,\"recovered\":true,\"alpha\":true,\"restored\":true}\n";
+    std::cout << "{\"direct\":true,\"recovered\":true,\"alpha\":true,\"restored\":true,\"rotation\":true}\n";
 }
 
 void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& frames, const fs::path& folder,

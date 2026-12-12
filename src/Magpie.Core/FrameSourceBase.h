@@ -41,6 +41,11 @@ public:
 
 	FrameSourceState Update() noexcept;
 
+	// Opt in only when capture writes directly to the output and does not
+	// retain resources such as UAVs that would still target the old texture.
+	virtual bool CanRotateOutput() const noexcept { return false; }
+	FrameSourceState UpdateInto(ID3D11Texture2D* spare) noexcept;
+
 	ID3D11Texture2D* GetOutput() noexcept {
 		return _output.get();
 	}

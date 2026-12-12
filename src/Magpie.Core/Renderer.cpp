@@ -1441,7 +1441,7 @@ void Renderer::_BackendThreadProc() noexcept {
 			continue;
 		}
 
-		FrameSourceState frameState = _frameSource->Update();
+		FrameSourceState frameState = _UpdateCapture();
 		if (frameState == FrameSourceState::NewFrame) {
 			_waitingForCapturedFrame = false;
 			firstDeadline = 0;
@@ -1619,6 +1619,9 @@ std::optional<HANDLE> Renderer::_InitBackend() noexcept {
 
 void Renderer::_InitializeVnRegionState() noexcept {
 	auto previous = std::move(_vnIndirect);
+	// Rotating puts both surfaces in the descriptor cache. A resize can
+	// replace the planner, leaving its inactive slot otherwise pinned.
+	if (previous) _backendDescriptorStore.RemoveCache(previous->HistoryTexture());
 	if (_verifiedVnSourceDigests[0].empty()) return;
 	if (_effectDescs.size() == 1 && FindVnAnimeModel(_effectDescs.front().name) &&
 		!_effectDrawers.empty() && _effectDrawers.size() <= 2) {
@@ -1678,6 +1681,32 @@ void Renderer::_InitializeVnRegionState() noexcept {
 			Logger::Get().Info("Enabled validated experimental VN dirty-region graph");
 		}
 	}
+}
+
+ID3D11Texture2D* Renderer::_RetainableCapture() const noexcept {
+	if (!_frameSource->CanRotateOutput() || _playSource || _comparisonDrawer || _vnPartial ||
+		_vnBitmapStage || _vnHybridStage || _effectDrawers.empty()) return nullptr;
+	auto* capture = _frameSource->GetOutput();
+	if (_samplingRestore && !_samplingRestore->CanRotate(capture)) return nullptr;
+	return capture == _effectDrawers.front().GetTexture(0) ? capture : nullptr;
+}
+
+FrameSourceState Renderer::_UpdateCapture() noexcept {
+	auto* spare = _vnIndirect ? _vnIndirect->SpareCapture() : nullptr;
+	if (!spare) return _frameSource->Update();
+	if (!_RetainableCapture()) {
+		// A comparison view or a new graph may pin the current texture.
+		_vnIndirect->Invalidate();
+		return _frameSource->Update();
+	}
+
+	const auto state = _frameSource->UpdateInto(spare);
+	if (state == FrameSourceState::NewFrame && !_vnIndirect->AcceptCapture(spare,
+		{_effectDrawers.front(), _autoDialogue.get(), _samplingRestore.get()})) {
+		Logger::Get().Error("Failed to bind the captured frame to all readers");
+		return FrameSourceState::Error;
+	}
+	return state;
 }
 
 void Renderer::_BackendRender(ID3D11Texture2D* effectsOutput, bool forced) noexcept {
@@ -1839,7 +1868,7 @@ void Renderer::_BackendRender(ID3D11Texture2D* effectsOutput, bool forced) noexc
 		_vnPartial->Commit(plan.kind);
 	}
 	if (_vnIndirect && !comparingBilinear) {
-		_vnIndirect->Commit();
+		_vnIndirect->Commit(_RetainableCapture());
 	}
 	completed = true;
 	if (_vnTimings) {

@@ -15,6 +15,10 @@ public:
 
 	bool Start() noexcept override;
 
+	bool CanRotateOutput() const noexcept override {
+		return !_linearInput && !_openingPictureShader;
+	}
+
 	FrameSourceWaitType WaitType() const noexcept override {
 		return FrameSourceWaitType::WaitForMessage;
 	}

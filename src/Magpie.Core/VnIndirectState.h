@@ -48,6 +48,9 @@ public:
 	// just-rendered pixels and offer the other texture to the next writer.
 	// A failed or empty acquisition must not advance history.
 	void Commit(ID3D11Texture2D* retainCapture = nullptr) noexcept;
+	// The descriptor cache can release this slot when rebuilding the graph.
+	// Only the current slot can still be referenced by active input bindings.
+	ID3D11Texture2D* HistoryTexture() const noexcept { return _reference.Get(); }
 	ID3D11Texture2D* SpareCapture() const noexcept;
 	bool AcceptCapture(ID3D11Texture2D* written, VnCaptureInputs inputs) noexcept;
 	void Invalidate() noexcept { _history = History::Empty; }

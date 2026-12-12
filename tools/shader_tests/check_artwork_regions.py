@@ -209,7 +209,7 @@ def check_capture(args):
         if result.returncode:
             raise RuntimeError(f"{model} failed: {result.stderr.decode(errors='replace')[-400:]}")
         report[model] = json.loads(result.stdout)
-        if report[model] != dict(direct=True, recovered=True, alpha=True, restored=True):
+        if report[model] != dict(direct=True, recovered=True, alpha=True, restored=True, rotation=True):
             raise RuntimeError(f"Incomplete source coverage for {model}")
         print(model, "capture PASS", flush=True)
     (args.output / "result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
