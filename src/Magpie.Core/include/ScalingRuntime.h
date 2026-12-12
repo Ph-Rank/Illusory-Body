@@ -39,6 +39,7 @@ public:
 	MultithreadEvent<ScalingState> StateChanged;
 
 private:
+	bool _InitializeDispatcher() noexcept;
 	void _ScalingThreadProc() noexcept;
 
 	// 确保 _dispatcher 完成初始化
@@ -47,14 +48,14 @@ private:
 
 	void _State(ScalingState value);
 
-	std::thread _scalingThread;
-
 	winrt::DispatcherQueue _dispatcher{ nullptr };
 	std::atomic<bool> _dispatcherInitialized = false;
-	// 只能在主线程访问，省下检查 _dispatcherInitialized 的开销
-	bool _dispatcherInitializedCache = false;
-
+	std::atomic<bool> _closing = false;
 	std::atomic<ScalingState> _state = ScalingState::Idle;
+
+	// Start the worker last. It publishes the dispatcher and initial state
+	// as soon as the new thread can run.
+	std::thread _scalingThread;
 };
 
 }

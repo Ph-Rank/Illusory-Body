@@ -12,6 +12,7 @@ ScalingRuntime::ScalingRuntime() : _scalingThread(&ScalingRuntime::_ScalingThrea
 }
 
 ScalingRuntime::~ScalingRuntime() {
+	_closing.store(true, std::memory_order_release);
 	if (_scalingThread.joinable()) {
 		const HANDLE hScalingThread = _scalingThread.native_handle();
 
@@ -156,6 +157,31 @@ static std::optional<bool> IsSrcRepositioning(const SrcTracker& source, UINT tim
 	return bool(guiThreadInfo.flags & GUI_INMOVESIZE);
 }
 
+bool ScalingRuntime::_InitializeDispatcher() noexcept {
+	// Every failure must release callers waiting for initialization. A null
+	// queue denotes a failed startup and is never used to dispatch commands.
+	const auto publish = wil::scope_exit([this] {
+		_dispatcherInitialized.store(true, std::memory_order_release);
+		_dispatcherInitialized.notify_all();
+	});
+	try {
+		winrt::init_apartment(winrt::apartment_type::single_threaded);
+		winrt::DispatcherQueueController dqc{ nullptr };
+		winrt::check_hresult(CreateDispatcherQueueController(
+			DispatcherQueueOptions{
+				.dwSize = sizeof(DispatcherQueueOptions),
+				.threadType = DQTYPE_THREAD_CURRENT
+			},
+			(PDISPATCHERQUEUECONTROLLER*)winrt::put_abi(dqc)
+		));
+		_dispatcher = dqc.DispatcherQueue();
+		return bool(_dispatcher);
+	} catch (const winrt::hresult_error& e) {
+		Logger::Get().ComError("Initialize scaling dispatcher", e.code());
+		return false;
+	}
+}
+
 void ScalingRuntime::_ScalingThreadProc() noexcept {
 	using namespace std::chrono;
 
@@ -163,29 +189,7 @@ void ScalingRuntime::_ScalingThreadProc() noexcept {
 	SetThreadDescription(GetCurrentThread(), L"Magpie-缩放线程");
 #endif
 
-	winrt::init_apartment(winrt::apartment_type::single_threaded);
-
-	{
-		winrt::DispatcherQueueController dqc{ nullptr };
-		HRESULT hr = CreateDispatcherQueueController(
-			DispatcherQueueOptions{
-				.dwSize = sizeof(DispatcherQueueOptions),
-				.threadType = DQTYPE_THREAD_CURRENT
-			},
-			(PDISPATCHERQUEUECONTROLLER*)winrt::put_abi(dqc)
-		);
-		if (FAILED(hr)) {
-			Logger::Get().ComError("CreateDispatcherQueueController 失败", hr);
-			_dispatcherInitialized.store(true, std::memory_order_release);
-			_dispatcherInitialized.notify_one();
-			return;
-		}
-
-		_dispatcher = dqc.DispatcherQueue();
-		// 如果主线程正在等待则唤醒主线程
-		_dispatcherInitialized.store(true, std::memory_order_release);
-		_dispatcherInitialized.notify_one();
-	}
+	if (!_InitializeDispatcher()) return;
 
 	ScalingWindow& scalingWindow = ScalingWindow::Get();
 	ScalingWindow::Dispatcher(_dispatcher);
@@ -288,16 +292,19 @@ void ScalingRuntime::_ScalingThreadProc() noexcept {
 }
 
 bool ScalingRuntime::_TryEnqueue(const winrt::DispatcherQueueHandler& handler) noexcept {
+	if (_closing.load(std::memory_order_acquire)) return false;
 	const auto& dispatcher = _Dispatcher();
-	return dispatcher && dispatcher.TryEnqueue(handler);
+	if (!dispatcher) return false;
+	try {
+		return dispatcher.TryEnqueue(handler);
+	} catch (const winrt::hresult_error& e) {
+		Logger::Get().ComError("Queue scaling command", e.code());
+		return false;
+	}
 }
 
 const winrt::DispatcherQueue& ScalingRuntime::_Dispatcher() noexcept {
-	if (!_dispatcherInitializedCache) {
-		_dispatcherInitialized.wait(false, std::memory_order_acquire);
-		_dispatcherInitializedCache = true;
-	}
-	
+	_dispatcherInitialized.wait(false, std::memory_order_acquire);
 	return _dispatcher;
 }
 
