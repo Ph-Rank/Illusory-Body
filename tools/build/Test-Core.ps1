@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Run from an x64 Developer PowerShell with Rust and the restored native packages.
 [CmdletBinding()]
-param([switch] $Graphics)
+param([switch] $Graphics, [switch] $InputCoreOnly)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -44,7 +44,14 @@ try {
     Invoke-CoreCheck 'MSBuild.exe' @('tools/InputTests/InputTests.vcxproj','-m:1','-nr:false','-t:Rebuild',
         '-verbosity:minimal','-p:Configuration=Release;Platform=x64;TrackFileAccess=false',
         '-p:OutDir=..\..\work\core-tests\bin\','-p:IntDir=..\..\work\core-tests\obj\')
-    Invoke-CoreCheck (Join-Path $out 'bin/InputTests.exe') @()
+    # Full input coverage needs a quiet desktop. Keep those tests enabled
+    # by default and explicitly identify the reduced, pure input run.
+    $inputArguments = @()
+    if ($InputCoreOnly) {
+        Write-Host 'Input core only. Desktop input cases are excluded from this run.'
+        $inputArguments = @('--input-core')
+    }
+    Invoke-CoreCheck (Join-Path $out 'bin/InputTests.exe') $inputArguments
     Test-NativeWorker 'RenderThreadTests' @('User32.lib')
     Test-NativeWorker 'CaptureRetirementTests' @('User32.lib','WindowsApp.lib','RuntimeObject.lib','OleAut32.lib')
     Test-NativeWorker 'DispatcherTests' @('User32.lib','WindowsApp.lib','RuntimeObject.lib','CoreMessaging.lib')

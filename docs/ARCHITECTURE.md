@@ -2,11 +2,13 @@
 
 ## 隔离版的捕获与权限
 
-Windows 在 AppContainer 内启动 WinUI 和 D3D11 渲染进程。程序用所选 HWND 创建 Windows Graphics Capture 对象，把游戏客户区交给 CuNNy 等着色器，再把结果绘入自己的呈现窗口。游戏窗口的坐标、尺寸、样式和圆角均由游戏控制。关闭源或退出程序时，程序只释放捕获和呈现资源。
+Windows 在 AppContainer 内启动 WinUI 和 D3D11 渲染进程。播放器通过选定的窗口句柄创建 Windows Graphics Capture 对象，读取游戏客户区，将放大结果绘入自己的窗口。放大过程不改写游戏目录或存档。
 
-Windows 开始菜单通过普通用户权限的启动进程打开隔离界面。这个进程在放大当前前台游戏时接收 Windows 鼠标事件，坐标校验和映射仍由隔离播放器完成。它向已确认的游戏窗口投递悬停，并记录自己实际按下的鼠标按键。放大进程退出时，输入组件释放仍由它持有的按键。界面会尝试重建一次渲染进程，恢复后玩家可以重新开始放大。游戏文件和存档由游戏自行管理。[输入组件](../src/Magpie.Core/VnPointerRelay.cpp)
+游戏原窗口通常留在原位置。拖动放大窗口可能露出原窗口时，桌面组件先记录原窗口身份与分层属性，等待独立恢复进程就绪，再临时调节窗口透明度。放大结束或进程异常退出时，恢复前会核对进程、窗口和本次更改的标记，避免覆盖游戏随后设置的属性。无法安全隐藏时，播放器尝试用放大窗口覆盖原窗口。 [窗口管理](../src/Magpie.Core/ScalingWindow.cpp)
 
-窗口和全屏模式共用受隔离的呈现进程。程序通过 `inputInjectionBrokered` 把玩家的鼠标输入送到原游戏，临时交接时把可见指针画在显示位置。指针和画面使用同一棵 DirectComposition 树，窗口捕获也能取得交接期间显示的指针。游戏切换自定义光标时，Windows 隐藏系统指针的阶段可能无法读取新形状。设置、着色器缓存和日志写入包的 `LocalState`。 [应用清单](../src/VnUpscaler.Player/AppxManifest.xml) · [输入实现](../src/Magpie.Core/VnProjectedInput.cpp)
+开始菜单通过普通用户权限的启动进程打开界面。放大期间，桌面输入组件和隔离播放器共同完成本地鼠标映射。播放器根据视口与前台窗口计算游戏像素，桌面组件复核窗口身份、物理位置和按键归属。组件只负责释放自己持有的按键。输入顺序和会话切换由[内核](KERNEL.md)维护，游戏无需安装插件。 [桌面输入组件](../src/Magpie.Core/VnPointerRelay.cpp)
+
+窗口和全屏模式共用呈现进程。触屏、串流和本地鼠标走各自的输入路径。需要模拟输入的路径会使用清单中的 `inputInjectionBrokered` 等能力。切换期间，播放器按当前视口显示光标。系统隐藏指针时，游戏新设置的自定义光标有可能暂时读不到。设置、着色器缓存和日志写入包的 `LocalState`。 [应用清单](../src/VnUpscaler.Player/AppxManifest.xml) · [输入映射](../src/Magpie.Core/VnProjectedInput.cpp)
 
 隔离界面和渲染进程的文件权限取决于 Windows 运行身份和文件系统。一次性 Windows 的 `26100.9974`、`26300.9457` 和 `26300.10075` 上，签名 AppSilo 在 NTFS 模拟存档上的覆写、追加、改时间、改名、删除和创建全部被拒绝，在 exFAT 上全部生效。本机同版本的早期 exFAT 测试得到了不同结果，交付以两台环境一致通过的 NTFS 为范围。 [本机令牌测试](../tools/StreamProbe/player_permissions.py) · [微软 Win32 应用隔离](https://learn.microsoft.com/en-us/windows/win32/secauthz/app-isolation-overview)
 
