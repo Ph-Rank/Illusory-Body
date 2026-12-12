@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Deterministic desktop mouse ordering. No HWNDs, timers, locks, allocations,
+//! injection, GPU or clock reads. The adapter executes the returned commands.
+#![forbid(unsafe_code)]
+
+use crate::motion::{Point, Sample};
+
+const MOTION_WAIT_MS: u64 = 8;
+const PAIR_WAIT_MS: u64 = 18;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Epoch {
+    pub layout: u32,
+    pub physical: u32,
+    pub unrouted: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct Edge {
+    pub message: u32,
+    pub data: u32,
+    pub physical: Point,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct Stamp {
+    pub now: u64,
+    pub time: u32,
+    pub epoch: Epoch,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingEdge {
+    edge: Edge,
+    time: u32,
+    deadline: u64,
+}
+
+impl PendingEdge {
+    fn new(edge: Edge, stamp: Stamp) -> Self {
+        Self {
+            edge,
+            time: stamp.time,
+            deadline: stamp.now.saturating_add(PAIR_WAIT_MS),
+        }
+    }
+    fn matches(self, edge: Edge, time: u32) -> bool {
+        // DWORD input timestamps wrap. The session clock never participates
+        // in device timestamp comparison.
+        self.edge.message == edge.message
+            && self.edge.data >> 16 == edge.data >> 16
+            && (-16..=32).contains(&(time.wrapping_sub(self.time) as i32))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+enum Phase {
+    #[default]
+    Tracking,
+    // Only a hook edge can cause a release. A raw edge establishes ordering.
+    AwaitDevice(PendingEdge),
+    AwaitHook(PendingEdge),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Motion {
+    latest: Sample,
+    time: u32,
+    deadline: u64,
+    delta: Point,
+    confirmed_absolute: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Route {
+    #[default]
+    Continue,
+    Consumed,
+    ReleaseFirst,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Movement {
+    #[default]
+    None,
+    Relative,
+    Absolute,
+}
+
+/// Execute motion, then a buffered hook release, then route the incoming
+/// event. ReleaseFirst bypasses all pending *later* movement.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct Commands {
+    pub deadline: u64,
+    pub route: Route,
+    pub movement: Movement,
+    pub position: Point,
+    pub before: Point,
+    pub time: u32,
+    pub release: Edge,
+}
+
+#[derive(Debug, Default)]
+pub struct Stream {
+    epoch: Epoch,
+    phase: Phase,
+    motion: Option<Motion>,
+    last_absolute: bool,
+}
+
+impl Stream {
+    fn begin(&mut self, epoch: Epoch) {
+        if self.epoch != epoch {
+            *self = Self {
+                epoch,
+                ..Self::default()
+            };
+        }
+    }
+
+    pub fn remember_device(&mut self, epoch: Epoch, absolute: bool) {
+        self.begin(epoch);
+        self.last_absolute = absolute;
+    }
+
+    pub fn deadline(&self) -> u64 {
+        match self.phase {
+            Phase::AwaitDevice(edge) | Phase::AwaitHook(edge) => edge.deadline,
+            Phase::Tracking => self.motion.map_or(0, |m| m.deadline),
+        }
+    }
+
+    pub fn on_motion(&mut self, stamp: Stamp, sample: Sample) -> u64 {
+        self.begin(stamp.epoch);
+        let delta = sample.relative(None);
+        let motion = self.motion.get_or_insert(Motion {
+            latest: sample,
+            time: stamp.time,
+            deadline: stamp.now.saturating_add(MOTION_WAIT_MS),
+            delta: Point::default(),
+            confirmed_absolute: None,
+        });
+        motion.latest = sample;
+        motion.time = stamp.time;
+        motion.delta = motion.delta + delta;
+        motion.confirmed_absolute = None;
+        // Additional reports cannot keep an earlier event alive indefinitely.
+        self.deadline()
+    }
+
+    fn flush_motion(&mut self, out: &mut Commands) {
+        let Some(m) = self.motion.take() else { return };
+        // A small motion near the native game pixel continues from the
+        // displayed pixel, even following an absolute tablet packet.
+        let absolute = m
+            .confirmed_absolute
+            .unwrap_or_else(|| self.last_absolute && m.latest.relative(None).size() > 32);
+        out.movement = if absolute {
+            Movement::Absolute
+        } else {
+            Movement::Relative
+        };
+        out.position = if absolute { m.latest.proposed } else { m.delta };
+        out.before = m.latest.before;
+        out.time = m.time;
+    }
+
+    fn drain(&mut self, out: &mut Commands) {
+        self.flush_motion(out);
+        if let Phase::AwaitDevice(prior) = core::mem::take(&mut self.phase) {
+            out.release = prior.edge;
+        }
+    }
+
+    pub fn on_button(&mut self, stamp: Stamp, edge: Edge, held_up: bool) -> Commands {
+        self.begin(stamp.epoch);
+        let mut out = Commands::default();
+        if let Phase::AwaitHook(raw) = self.phase
+            && held_up
+            && raw.matches(edge, stamp.time)
+        {
+            self.phase = Phase::Tracking;
+            out.route = Route::ReleaseFirst;
+        } else if matches!(self.phase, Phase::Tracking) && held_up && self.motion.is_some() {
+            self.phase = Phase::AwaitDevice(PendingEdge::new(edge, stamp));
+            out.route = Route::Consumed;
+        } else {
+            self.drain(&mut out);
+        }
+        out.deadline = self.deadline();
+        out
+    }
+
+    // A raw packet may contain both movement and an up edge. Pair it once.
+    pub fn on_raw(&mut self, stamp: Stamp, value: Point, absolute: bool, up: Edge) -> Commands {
+        self.begin(stamp.epoch);
+        let mut out = Commands::default();
+        let moved = absolute || value != Point::default();
+        let paired = matches!(self.phase, Phase::AwaitDevice(hook) if hook.matches(up, stamp.time));
+        if moved
+            && let Some(m) = &mut self.motion
+            && (stamp.time.wrapping_sub(m.time) as i32) >= 0
+            && (!absolute || (value - m.latest.proposed).size() <= 2)
+        {
+            // Multiple device packets can arrive while a later motion is
+            // held behind a raw-first release. Correct that sample only once.
+            if m.confirmed_absolute.is_none() {
+                if !absolute {
+                    m.delta = m.delta + (m.latest.relative(Some(value)) - m.latest.relative(None));
+                }
+                m.confirmed_absolute = Some(absolute);
+                self.last_absolute = absolute;
+            }
+            if !matches!(self.phase, Phase::AwaitHook(_)) {
+                self.flush_motion(&mut out);
+            }
+            out.route = Route::Consumed;
+        }
+        if paired {
+            if moved {
+                self.flush_motion(&mut out);
+            }
+            if let Phase::AwaitDevice(hook) = core::mem::take(&mut self.phase) {
+                out.release = hook.edge;
+            }
+        } else if up.message != 0 && matches!(self.phase, Phase::Tracking) {
+            self.phase = Phase::AwaitHook(PendingEdge::new(up, stamp));
+        }
+        out.deadline = self.deadline();
+        out
+    }
+
+    pub fn advance(&mut self, stamp: Stamp) -> Commands {
+        self.begin(stamp.epoch);
+        let mut out = Commands::default();
+        if stamp.now >= self.deadline() {
+            self.drain(&mut out);
+        }
+        out.deadline = self.deadline();
+        out
+    }
+}

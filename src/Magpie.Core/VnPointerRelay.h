@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
+#include "VnProjection.h"
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -76,8 +77,9 @@ public:
 	VnPointerRelay(const VnPointerRelay&) = delete;
 	VnPointerRelay& operator=(const VnPointerRelay&) = delete;
 
-	void Publish(const RECT& picture, const RECT& source, const RECT& revealArea,
-		HWND viewport, HWND guard, HWND toolbar, bool active, std::optional<ParkedPosition> parked) noexcept;
+	void Publish(const VnProjection& projection, const RECT& revealArea,
+		HWND guard, HWND toolbar, bool active, std::optional<ParkedPosition> parked) noexcept;
+	bool MatchesProjection(const Report& report, const VnProjection& projection) const noexcept;
 	void SetSourceAppearance(SourceAppearanceRequest request) noexcept;
 	SourceAppearanceState GetSourceAppearance() const noexcept;
 	void RecordLocalCursorPlacement(POINT target) noexcept;

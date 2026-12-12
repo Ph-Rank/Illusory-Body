@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "pch.h"
 #include "VnPointerRelay.h"
+#include "VnInputCore.h"
+#include "VnInputQueue.h"
 #include "VnShortcutAppearance.h"
 #include "Win32Helper.h"
 #include <array>
@@ -14,14 +16,12 @@
 
 namespace Magpie {
 namespace {
-constexpr uint32_t Protocol = 0x56524C5F;
-constexpr size_t Capacity = 64;
+constexpr uint32_t Protocol = 0x56524C60;
 constexpr size_t ButtonReserve = 4;
 constexpr size_t EchoCapacity = 16;
 constexpr ULONGLONG Lease = 110;
 constexpr ULONGLONG PhysicalMoveLease = 24, HeldMoveLease = 180;
 constexpr ULONGLONG CursorPlacementLifetime = 42;
-constexpr ULONGLONG LocalReleaseWait = 18;
 constexpr ULONG_PTR OwnTouchMask = 0xFFFFFF00;
 constexpr ULONG_PTR OwnTouchValue = 0xFF515700;
 constexpr ULONG_PTR TouchMouseFlag = 0x80;
@@ -103,9 +103,8 @@ struct Shared {
 	std::atomic<ULONGLONG> time = 0;
 	std::atomic<DWORD> layout = 0;
 	std::atomic<bool> active = false;
-	std::atomic<uint32_t> written = 0, seen = 0;
+	InputCore::ReportChannel channel;
 	std::atomic<DWORD> queueOverflow = 0;
-	std::array<VnPointerRelay::Report, Capacity> reports{};
 	std::atomic<DWORD> physical = 0;
 	std::atomic<UINT> physicalEvent = 0;
 	std::atomic<DWORD> deferredPhysical = 0, preparedPhysical = 0, desktopMove = 0, presentedDesktopMove = 0;
@@ -519,65 +518,14 @@ private:
 	Job _job;
 };
 
-struct HardwareMotion {
-	POINT proposed{}, before{};
-	std::array<std::optional<POINT>, 3> otherOrigins;
-
-	POINT RelativeDelta(std::optional<POINT> raw = std::nullopt) const noexcept {
-		const auto from = [&](POINT origin) { return POINT{proposed.x - origin.x, proposed.y - origin.y}; };
-		const auto magnitude = [](POINT displacement) {
-			return (std::max)(std::abs(int64_t(displacement.x)), std::abs(int64_t(displacement.y)));
-		};
-		const auto agrees = [&](POINT displacement) {
-			const auto sameAxis = [](LONG delta, LONG counts) {
-				const auto steps = std::abs(int64_t(counts));
-				const auto pixels = std::abs(int64_t(delta));
-				// Device counts establish the axes and direction. Windows
-				// applies pointer speed and acceleration before the hook.
-				return counts ? (!delta || (delta > 0) == (counts > 0)) &&
-					pixels >= steps / 8 && pixels <= steps * 6 + 2 : delta == 0;
-			};
-			return !raw || (sameAxis(displacement.x, raw->x) && sameAxis(displacement.y, raw->y));
-		};
-		POINT delta = from(before);
-		// Adjacent reports can share a message timestamp and reverse direction.
-		// Preserve a plausible Windows displacement if the raw packet may
-		// describe its neighbor. Use alternate origins for a larger mismatch.
-		if (raw && (agrees(delta) || magnitude(delta) <= (std::max)(int64_t{2}, 3 * magnitude(*raw))))
-			return delta;
-		for (const auto& origin : otherOrigins) {
-			if (!origin) continue;
-			const POINT alternative = from(*origin);
-			if (raw ? (agrees(alternative) && (!agrees(delta) || magnitude(alternative) < magnitude(delta))) :
-				(magnitude(alternative) <= 32 && magnitude(delta) > 4 * magnitude(alternative) + 16))
-				delta = alternative;
-		}
-		return raw && !agrees(delta) ? *raw : delta;
-	}
-};
+using HardwareMotion = InputCore::Sample;
 
 struct Broker {
 	Shared& state;
 	HANDLE notify;
 	NativeButtonDispatch nativeButtons{state};
 	std::optional<POINT> lastRemote, lastLocal;
-	struct LocalMotion {
-		POINT delta;
-		DWORD time, layout;
-		ULONGLONG deadline;
-		HardwareMotion latest;
-		std::optional<bool> absolute;
-	};
-	std::optional<LocalMotion> localMotion;
-	struct LocalRelease {
-		UINT message;
-		DWORD data;
-		POINT physical;
-		DWORD inputTime, layout, physicalSequence, unroutedSequence;
-		ULONGLONG deadline;
-		bool fromRaw = false;
-	};
-	std::optional<LocalRelease> localRelease;
+	InputCore::PointerStream localStream;
 	struct LocalDesktopExit {
 		POINT point;
 		HWND hit;
@@ -606,7 +554,6 @@ struct Broker {
 		ULONGLONG deadline;
 	};
 	std::optional<RemoteDesktopExit> remoteDesktopExit;
-	bool lastLocalAbsolute = false;
 	ULONGLONG localAllowedAt = 0;
 	std::optional<View> lastCompleteView;
 	std::optional<VnPointerRelay::DeliveryRequest> lastHoverDelivery, localMove;
@@ -851,17 +798,17 @@ struct Broker {
 	}
 
 	HardwareMotion RecordHardwareMotion(POINT proposed, POINT before, DWORD layout) const noexcept {
-		HardwareMotion motion{proposed, before, {}};
+		HardwareMotion motion{proposed, before};
 		const auto placementTime = state.cursorPlacementTime.load(std::memory_order_acquire);
 		if (placementTime && GetTickCount64() - placementTime <= CursorPlacementLifetime && layout == state.cursorPlacementLayout) {
-			motion.otherOrigins[0] = UnpackPoint(state.latestCursorPlacement.load(std::memory_order_relaxed));
+			motion.SetOrigin<0>(UnpackPoint(state.latestCursorPlacement.load(std::memory_order_relaxed)));
 			const auto previous = state.previousCursorPlacement.load(std::memory_order_relaxed);
-			if (previous) motion.otherOrigins[1] = UnpackPoint(previous);
+			if (previous) motion.SetOrigin<1>(UnpackPoint(previous));
 		}
-		if (localPlacement) motion.otherOrigins[2] = localPlacement;
-		else if (pendingReturn) motion.otherOrigins[2] = pendingReturn->target;
-		else if (GetTickCount64() - localPlacementTime <= CursorPlacementLifetime)
-			motion.otherOrigins[2] = recentLocalPlacement;
+		if (localPlacement) motion.SetOrigin<2>(*localPlacement);
+		else if (pendingReturn) motion.SetOrigin<2>(pendingReturn->target);
+		else if (recentLocalPlacement && GetTickCount64() - localPlacementTime <= CursorPlacementLifetime)
+			motion.SetOrigin<2>(*recentLocalPlacement);
 		return motion;
 	}
 
@@ -873,7 +820,7 @@ struct Broker {
 	}
 
 	void ObserveRawMove(HRAWINPUT input) noexcept {
-		if (!localMotion && !localRelease && !deferredMove && !remoteDesktopCursorHidden && !(lastLocal && held))
+		if (!localStream.Deadline() && !deferredMove && !remoteDesktopCursorHidden && !(lastLocal && held))
 			return;
 
 		RAWINPUT raw{};
@@ -888,36 +835,22 @@ struct Broker {
 		const bool moved = absolute || mouse.lLastX || mouse.lLastY;
 		const auto inputTime = DWORD(GetMessageTime());
 		const auto* released = RawLocalRelease(mouse.usButtonFlags);
-		const bool confirmsRelease = localRelease && !localRelease->fromRaw && released &&
-			MatchesLocalRelease(released->up, released->data, inputTime);
-		const auto finishRelease = wil::scope_exit([&] {
-			if (confirmsRelease) {
-				FlushLocalRelease(moved);
-			} else if (!localRelease && released && lastLocal && (held & ButtonBit(*released))) {
-				// WM_INPUT can reach this thread before the low-level release.
-				// Keep later motion buffered until that release has been queued.
-				localRelease = LocalRelease{released->up, DWORD(MAKELONG(0, released->data)), {}, inputTime, currentLayout,
-					state.physical.load(std::memory_order_relaxed), state.unroutedHardwareSequence.load(std::memory_order_relaxed),
-					GetTickCount64() + LocalReleaseWait, true};
-			}
-		});
-		if (released && !moved) return;
 		const POINT absolutePoint = absolute ? Win32Helper::AbsoluteRawMousePoint(mouse) : POINT{};
+		if (localStream.Deadline() || released) {
+			const auto stamp = LocalStamp(currentLayout, inputTime, GetTickCount64());
+			InputCore::Edge edge{};
+			if (released) edge = {released->up, DWORD(MAKELONG(0, released->data)), {}};
+			const auto commands = localStream.Raw(stamp,
+				absolute ? absolutePoint : POINT{mouse.lLastX, mouse.lLastY}, absolute, edge);
+			ApplyLocal(commands, stamp.epoch);
+			if (commands.route == InputCore::Route::Consumed) return;
+		}
+		if (!moved || !deferredMove) return;
 		const auto matchesAbsolute = [&](POINT proposed) {
 			return !absolute || (std::abs(int64_t(absolutePoint.x) - proposed.x) <= 2 &&
 				std::abs(int64_t(absolutePoint.y) - proposed.y) <= 2);
 		};
-		if (localMotion && (absolute || mouse.lLastX || mouse.lLastY) &&
-			LONG(DWORD(GetMessageTime()) - localMotion->time) >= 0 &&
-			matchesAbsolute(localMotion->latest.proposed)) {
-			lastLocalAbsolute = absolute;
-			if (!absolute) ConfirmRelativeDelta(localMotion->delta, localMotion->latest, {mouse.lLastX, mouse.lLastY});
-			if (localRelease && localRelease->fromRaw) localMotion->absolute = absolute;
-			else CommitLocalMotion(absolute);
-			return;
-		}
-		if ((!absolute && !mouse.lLastX && !mouse.lLastY) || !deferredMove ||
-			(deferredMove->retireTouch && (deferredMove->observed || !matchesAbsolute(deferredMove->latest))) ||
+		if ((deferredMove->retireTouch && (deferredMove->observed || !matchesAbsolute(deferredMove->latest))) ||
 			(!deferredMove->retireTouch && !AtPoint(deferredMove->before) &&
 				(!deferredMove->followsReturn || !AtPoint(deferredMove->visual))) ||
 			LONG(DWORD(GetMessageTime()) - deferredMove->messageTime) < 0 ||
@@ -929,7 +862,8 @@ struct Broker {
 		if (!view || !view->active || !view->IsFresh(now) || now >= move.deadline ||
 			view->layout != move.layout || state.stop || (!move.followsReturn && !InPicture(move.visual, *view))) return;
 
-		if (move.retireTouch) lastLocalAbsolute = absolute;
+		if (move.retireTouch)
+			localStream.RememberDevice(LocalStamp(move.layout, inputTime, now).epoch, absolute);
 		POINT delta = move.displacement;
 		if (!absolute && move.latestHardwareMotion)
 			ConfirmRelativeDelta(delta, *move.latestHardwareMotion, {mouse.lLastX, mouse.lLastY});
@@ -1221,8 +1155,8 @@ struct Broker {
 		DWORD wait = 70;
 		if (deferredMove)
 			wait = now < deferredMove->deadline ? DWORD(deferredMove->deadline - now) : 0;
-		if (localRelease) wait = std::min(wait, now < localRelease->deadline ? DWORD(localRelease->deadline - now) : 0);
-		else if (localMotion) wait = std::min(wait, now < localMotion->deadline ? DWORD(localMotion->deadline - now) : 0);
+		if (const auto deadline = localStream.Deadline())
+			wait = std::min(wait, now < deadline ? DWORD(deadline - now) : 0);
 		if (localDesktopExit) wait = std::min(wait, 2ul);
 		if (now < localCursorMaskUntil) wait = std::min(wait, DWORD(localCursorMaskUntil - now));
 		if (desktopCursorRefreshAt)
@@ -1601,8 +1535,7 @@ struct Broker {
 		if (lastRemote) localAllowedAt = GetTickCount64() + 500;
 		lastRemote.reset();
 		lastLocal.reset();
-		localMotion.reset();
-		localRelease.reset();
+		localStream.Reset();
 		lastHoverDelivery.reset();
 		held = skippedPresses = 0;
 		state.physicalEvent.store(message, std::memory_order_relaxed);
@@ -1669,13 +1602,9 @@ struct Broker {
 
 		// Retire the worker's touch even when the destination belongs to an
 		// unrelated desktop window and no leave reaches our input surface.
-		const auto next = state.written.load(std::memory_order_relaxed);
-		if (next - state.seen.load(std::memory_order_acquire) < Capacity - ButtonReserve) {
-			state.reports[next % Capacity] = {point, WM_MOUSELEAVE, 0,
-				state.physical.load(std::memory_order_relaxed), view.layout, false, now};
-			state.written.store(next + 1, std::memory_order_release);
-			SetEvent(notify);
-		}
+		const VnPointerRelay::Report leave{point, WM_MOUSELEAVE, 0,
+			state.physical.load(std::memory_order_relaxed), view.layout, false, now};
+		if (state.channel.Push(leave, false, false)) SetEvent(notify);
 	}
 
 	void FollowRemoteDesktopMove(POINT point, HWND foreground, ULONGLONG now) noexcept {
@@ -1743,8 +1672,7 @@ struct Broker {
 			}
 		}
 
-		const auto next = state.written.load(std::memory_order_relaxed);
-		const auto waiting = next - state.seen.load(std::memory_order_acquire);
+		const auto waiting = state.channel.Waiting();
 		const auto maxPressAge = local ? VnPointerRelay::LocalMaxPressAge : VnPointerRelay::MaxPressAge;
 		if (down && !waiting && !state.buttonToRelease && now - mostRecentPress > maxPressAge)
 			held = 0;
@@ -1753,18 +1681,6 @@ struct Broker {
 			// verified native point available to Windows for the following press.
 			const auto native = ConfirmedNativePoint(logical, view, false);
 			if (native && ((local && localCursorMaskUntil) || CursorSuppressedAt(*native))) return true;
-		}
-		if (waiting >= (up ? Capacity : Capacity - ButtonReserve)) {
-			if (message == WM_MOUSEMOVE) pointer = logical;
-			if (down && !(held & bit)) skippedPresses |= bit;
-			if (up) {
-				// A release cannot be lost after the corresponding press reached
-				// the renderer. Cancel the outstanding relay if even its slots fill.
-				held &= ~bit;
-				state.queueOverflow.fetch_add(1, std::memory_order_release);
-				SetEvent(notify);
-			}
-			return true;
 		}
 		// Keep local transitions in the same queue as movement. Passing a
 		// physical button here would let the next motion change the game hit
@@ -1778,10 +1694,19 @@ struct Broker {
 			pointer = logical;
 			if (local) MaskLocalCursor(now + Lease);
 		}
-		state.reports[next % Capacity] = {logical, message, data,
+		const VnPointerRelay::Report event{logical, message, data,
 			state.physical.load(std::memory_order_relaxed), view.layout, originalButton, now, local,
 			state.unroutedHardwareSequence.load(std::memory_order_relaxed)};
-		state.written.store(next + 1, std::memory_order_release);
+		if (!state.channel.Push(event, up, message == WM_MOUSEMOVE && !held)) {
+			if (down && !(held & bit)) skippedPresses |= bit;
+			if (up || originalButton) {
+				// A saturated channel must retire any in-flight native press.
+				held &= ~bit;
+				state.queueOverflow.fetch_add(1, std::memory_order_release);
+				SetEvent(notify);
+			}
+			return true;
+		}
 		SetEvent(notify);
 		if (down) {
 			held |= bit;
@@ -1802,61 +1727,50 @@ struct Broker {
 		return nullptr;
 	}
 
-	bool MatchesLocalRelease(UINT message, WORD data, DWORD inputTime) const noexcept {
-		const auto& release = *localRelease;
-		const auto elapsed = LONG(inputTime - release.inputTime);
-		return message == release.message && data == HIWORD(release.data) && elapsed >= -16 && elapsed <= 32;
-	}
-
-	bool LocalReleaseCurrent(const LocalRelease& release, const View& view, ULONGLONG now) const noexcept {
-		return view.active && view.IsFresh(now) && view.layout == release.layout && lastLocal &&
-			!state.stop && state.physical == release.physicalSequence &&
-			state.unroutedHardwareSequence == release.unroutedSequence && GetForegroundWindow() == state.game;
-	}
-
-	void FlushLocalRelease(bool finishMotion) noexcept {
-		if (!localRelease) return;
-		const auto release = *std::exchange(localRelease, std::nullopt);
-		const auto now = GetTickCount64();
-		const auto view = ReadViewForInput(now, true);
-		if (!view || !LocalReleaseCurrent(release, *view, now)) return;
-		if (finishMotion) CommitUnverifiedLocalMotion();
-		if (lastLocal && !release.fromRaw)
-			QueueLogicalInput(release.message, release.data, *lastLocal, release.physical, *view, now, true);
+	InputCore::Stamp LocalStamp(DWORD layout, DWORD time, ULONGLONG now) const noexcept {
+		return {now, time, {layout, state.physical.load(std::memory_order_relaxed),
+			state.unroutedHardwareSequence.load(std::memory_order_relaxed)}};
 	}
 
 	void AdvanceLocalMotion() noexcept {
+		const auto deadline = localStream.Deadline();
+		if (!deadline) return;
 		const auto now = GetTickCount64();
-		if (localRelease) {
-			if (now >= localRelease->deadline) FlushLocalRelease(true);
-		} else if (localMotion && now >= localMotion->deadline) {
-			CommitUnverifiedLocalMotion();
-		}
+		if (now < deadline) return;
+		const auto stamp = LocalStamp(currentLayout, 0, now);
+		ApplyLocal(localStream.Advance(stamp), stamp.epoch);
 	}
 
-	void CommitUnverifiedLocalMotion() noexcept {
-		if (!localMotion) return;
-		const POINT delta = localMotion->latest.RelativeDelta();
-		// Without the matching device packet, small movement around the
-		// parked game point should continue from the displayed cursor.
-		const bool nearOrigin = std::abs(int64_t(delta.x)) <= 32 && std::abs(int64_t(delta.y)) <= 32;
-		CommitLocalMotion(localMotion->absolute.value_or(lastLocalAbsolute && !nearOrigin));
-	}
-
-	void CommitLocalMotion(bool absolute) noexcept {
-		if (!localMotion || !lastLocal) return;
-		const auto motion = *std::exchange(localMotion, std::nullopt);
+	// The core has already advanced its state. Only this adapter may touch
+	// Windows. Re-check ownership if delivering motion caused a desktop exit.
+	void ApplyLocal(const InputCore::Commands& command, InputCore::Epoch epoch) noexcept {
+		const auto moved = command.movement != InputCore::Movement::None;
+		if ((!moved && !command.release.message) || !lastLocal) return;
 		const auto now = GetTickCount64();
 		const auto view = ReadViewForInput(now, true);
-		if (!view || !view->active || !view->IsFresh(now) || view->layout != motion.layout ||
-			state.stop || GetForegroundWindow() != state.game) {
+		if (!view || !view->active || !view->IsFresh(now) || state.stop ||
+			LocalStamp(view->layout, 0, now).epoch != epoch || GetForegroundWindow() != state.game) {
 			lastLocal.reset();
+			localStream.Reset();
 			return;
 		}
-		POINT visual = absolute ? motion.latest.proposed :
-			POINT{lastLocal->x + motion.delta.x, lastLocal->y + motion.delta.y};
-		if (InPicture(visual, *view) || held) {
-			QueueLogicalInput(WM_MOUSEMOVE, 0, visual, motion.latest.before, *view, now, true);
+		if (moved) CommitLocalMotion(command, *view, now);
+		const auto& up = command.release;
+		if (up.message && lastLocal && !state.stop && state.layout == epoch.layout &&
+			LocalStamp(view->layout, 0, now).epoch == epoch && GetForegroundWindow() == state.game)
+			QueueLogicalInput(up.message, up.data, *lastLocal, up.physical, *view, now, true);
+	}
+
+	void CommitLocalMotion(const InputCore::Commands& motion, const View& view, ULONGLONG now) noexcept {
+		const bool absolute = motion.movement == InputCore::Movement::Absolute;
+		const auto add = [](LONG origin, LONG delta) {
+			return LONG(std::clamp<int64_t>(int64_t(origin) + delta, LONG_MIN, LONG_MAX));
+		};
+		const POINT delta = motion.position;
+		POINT visual = absolute ? motion.position :
+			POINT{add(lastLocal->x, delta.x), add(lastLocal->y, delta.y)};
+		if (InPicture(visual, view) || held) {
+			QueueLogicalInput(WM_MOUSEMOVE, 0, visual, motion.before, view, now, true);
 			return;
 		}
 		if (!MonitorFromPoint(visual, MONITOR_DEFAULTTONULL)) {
@@ -1871,7 +1785,7 @@ struct Broker {
 		const DWORD sequence = state.physical.load(std::memory_order_relaxed) + 1;
 		const HWND hit = WindowFromPoint(visual);
 		localDesktopExit = LocalDesktopExit{visual, hit, sequence, now + VnPointerRelay::MaxPressAge};
-		deferredMove = DeferredMove{physical, visual, {}, visual, view->layout, sequence,
+		deferredMove = DeferredMove{physical, visual, {}, visual, view.layout, sequence,
 			now + VnPointerRelay::MaxPressAge, motion.time, false, true, ObservedMove{visual, absolute},
 			state.hardwareSequence.load(std::memory_order_relaxed), true};
 		state.committedPhysical = 0;
@@ -2011,20 +1925,14 @@ struct Broker {
 		if (!rawMouse || lastRemote || now < localAllowedAt || remoteDesktopCursorHidden ||
 			(desktopCursorRefreshAt && !desktopCursorRefreshFromLocalSample) || deferredMove || pendingReturn) return std::nullopt;
 		if (message != WM_MOUSEMOVE) {
-			if (localRelease && localRelease->fromRaw && MatchesLocalRelease(message, HIWORD(mouse.mouseData), mouse.time) &&
-				LocalReleaseCurrent(*localRelease, view, now)) {
-				localRelease.reset();
-				return QueueLogicalInput(message, mouse.mouseData, *lastLocal, mouse.pt, view, now, true);
-			}
-			FlushLocalRelease(true);
 			const auto* button = FindButtonTransition(message, HIWORD(mouse.mouseData));
-			if (button && message == button->up && localMotion && lastLocal && (held & ButtonBit(*button))) {
-				localRelease = LocalRelease{message, mouse.mouseData, mouse.pt, mouse.time, view.layout,
-					state.physical.load(std::memory_order_relaxed), state.unroutedHardwareSequence.load(std::memory_order_relaxed),
-					now + LocalReleaseWait};
-				return true;
-			}
-			CommitUnverifiedLocalMotion();
+			const bool heldUp = button && message == button->up && lastLocal && (held & ButtonBit(*button));
+			const auto stamp = LocalStamp(view.layout, mouse.time, now);
+			const auto commands = localStream.Button(stamp, {message, mouse.mouseData, mouse.pt}, heldUp);
+			ApplyLocal(commands, stamp.epoch);
+			if (commands.route == InputCore::Route::ReleaseFirst && lastLocal)
+				return QueueLogicalInput(message, mouse.mouseData, *lastLocal, mouse.pt, view, now, true);
+			if (commands.route == InputCore::Route::Consumed) return true;
 			if (HoldDesktopButton(message, mouse.mouseData)) return true;
 			if (deferredMove) return std::nullopt;
 			// A parked game pixel is already in source coordinates. If the local
@@ -2032,7 +1940,7 @@ struct Broker {
 			const auto& parked = view.parked;
 			const bool recovered = parked && !parked->dragging && !held && !state.buttonToRelease &&
 				(!lastLocal || SamePoint(*lastLocal, mouse.pt)) &&
-				state.written.load(std::memory_order_relaxed) == state.seen.load(std::memory_order_acquire) &&
+				!state.channel.Waiting() &&
 				SamePoint(mouse.pt, parked->native) && AtPoint(mouse.pt) &&
 				OwnsGameWindow(WindowFromPoint(mouse.pt)) && InPicture(parked->visual, view);
 			if (recovered) {
@@ -2056,17 +1964,7 @@ struct Broker {
 			}
 		}
 		if (!origin) return std::nullopt;
-		const auto motion = RecordHardwareMotion(mouse.pt, *origin, view.layout);
-		const POINT delta = motion.RelativeDelta();
-		if (localMotion) {
-			localMotion->latest = motion;
-			localMotion->time = mouse.time;
-			localMotion->absolute.reset();
-			localMotion->delta.x += delta.x;
-			localMotion->delta.y += delta.y;
-		} else {
-			localMotion = LocalMotion{delta, mouse.time, view.layout, now + 8, motion, std::nullopt};
-		}
+		localStream.Motion(LocalStamp(view.layout, mouse.time, now), RecordHardwareMotion(mouse.pt, *origin, view.layout));
 		return true;
 	}
 
@@ -2156,8 +2054,7 @@ struct Broker {
 		if (!view || !view->active || !view->IsFresh(viewTime) || foreground != state.game) {
 			lastRemote.reset();
 			lastLocal.reset();
-			localMotion.reset();
-			localRelease.reset();
+			localStream.Reset();
 			held = skippedPresses = 0;
 			return false;
 		}
@@ -2165,8 +2062,7 @@ struct Broker {
 			currentLayout = view->layout;
 			lastRemote.reset();
 			lastLocal.reset();
-			localMotion.reset();
-			localRelease.reset();
+			localStream.Reset();
 			held = skippedPresses = 0;
 		}
 		if (!(mouse.flags & LLMHF_INJECTED)) {
@@ -2203,7 +2099,7 @@ struct Broker {
 		if (!externalMouse) return false;
 		if (lastLocal && !held) {
 			lastLocal.reset();
-			localMotion.reset();
+			localStream.Reset();
 		}
 		return QueueLogicalInput(message, mouse.mouseData, mouse.pt, mouse.pt, *view, now, false);
 	}
@@ -2217,8 +2113,7 @@ struct VnPointerRelay::State {
 	HWND publishedWindow{};
 	uint64_t echoSequence = 0;
 	std::optional<View> lastView;
-	RECT sourceBounds{};
-	HWND viewport{};
+	VnProjection projection{};
 };
 
 void SetVnPointerRelayClient(DWORD client) noexcept { clientPid = client; }
@@ -2271,16 +2166,23 @@ std::unique_ptr<VnPointerRelay> VnPointerRelay::Start(HWND picture, HWND game, D
 	}
 }
 
-void VnPointerRelay::Publish(const RECT& picture, const RECT& source, const RECT& revealArea,
-	HWND viewport, HWND guard, HWND toolbar, bool active, std::optional<ParkedPosition> parked) noexcept {
+bool VnPointerRelay::MatchesProjection(const Report& report, const VnProjection& projection) const noexcept {
+	const auto& state = *_state;
+	return state.lastView && state.lastView->active && state.lastView->layout == report.layout &&
+		state.shared->physical.load(std::memory_order_acquire) == report.physicalSequence &&
+		state.projection.Matches(projection);
+}
+
+void VnPointerRelay::Publish(const VnProjection& projection, const RECT& revealArea,
+	HWND guard, HWND toolbar, bool active, std::optional<ParkedPosition> parked) noexcept {
+	const RECT& picture = projection.picture;
 	auto& state = *_state;
 	auto& map = *state.shared;
 	const auto now = GetTickCount64();
 	const auto& previous = state.lastView;
 	// Showing or hiding the toolbar changes hit-testing but keeps the same
 	// game coordinates. Preserve any hardware motion already in flight.
-	const bool layoutChanged = !previous || !EqualRect(&previous->picture, &picture) ||
-		!EqualRect(&state.sourceBounds, &source) || state.viewport != viewport || previous->active != active;
+	const bool layoutChanged = !previous || !state.projection.Matches(projection) || previous->active != active;
 	if (!layoutChanged && EqualRect(&previous->revealArea, &revealArea) &&
 		previous->guard == guard && previous->toolbar == toolbar &&
 		previous->parked.has_value() == parked.has_value() && (!parked ||
@@ -2319,8 +2221,7 @@ void VnPointerRelay::Publish(const RECT& picture, const RECT& source, const RECT
 	map.active.store(active, std::memory_order_release);
 	map.published.store(publication, std::memory_order_release);
 	state.lastView = View{picture, revealArea, guard, toolbar, now, revision, active, parked};
-	state.sourceBounds = source;
-	state.viewport = viewport;
+	state.projection = projection;
 }
 
 void VnPointerRelay::SetSourceAppearance(SourceAppearanceRequest request) noexcept {
@@ -2366,12 +2267,7 @@ void VnPointerRelay::ExpectInjected(UINT message, POINT position, uint16_t mouse
 }
 
 bool VnPointerRelay::Read(Report& report) noexcept {
-	auto& map = *_state->shared;
-	const auto index = map.seen.load(std::memory_order_relaxed);
-	if (index == map.written.load(std::memory_order_acquire)) return false;
-	report = map.reports[index % Capacity];
-	map.seen.store(index + 1, std::memory_order_release);
-	return true;
+	return _state->shared->channel.Read(report);
 }
 
 void VnPointerRelay::DisarmButtonRelease() noexcept {
@@ -2530,7 +2426,7 @@ static int RunRelay(HWND picture, DWORD pid, HANDLE mapping, HANDLE event, HANDL
 				broker.DispatchCommands();
 			// Let delivery and the physical return deadline run even when
 			// a device keeps this queue populated with raw motion.
-			for (unsigned drained = 0; drained < Capacity && !shared->stop &&
+			for (unsigned drained = 0; drained < InputCore::ReportChannel::Capacity && !shared->stop &&
 				PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE); ++drained) {
 				DispatchMessageW(&message);
 			}

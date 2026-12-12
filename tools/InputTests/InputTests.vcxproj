@@ -39,6 +39,7 @@
   <ItemGroup>
     <ClCompile Include="main.cpp" />
     <ClCompile Include="MouseMotionTests.cpp" />
+    <ClCompile Include="InputCoreTests.cpp" />
     <ClCompile Include="AxmolButtonProbe.cpp" />
     <ClCompile Include="RpgMakerMvButtonProbe.cpp" />
     <ClCompile Include="ReparentedInputTests.cpp" />
@@ -49,4 +50,5 @@
     <ClCompile Include="..\..\src\VnUpscaler\OutputDisplays.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Import Project="..\..\src\ib-core\InputCore.targets" />
 </Project>

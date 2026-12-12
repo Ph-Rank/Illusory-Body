@@ -60,8 +60,11 @@
     <ClInclude Include="VnSamplingRestore.h" />
     <ClInclude Include="VnPlayerGeometry.h" />
     <ClInclude Include="VnGameFrame.h" />
+    <ClInclude Include="VnProjection.h" />
     <ClInclude Include="VnProjectedInput.h" />
     <ClInclude Include="VnPointerRelay.h" />
+    <ClInclude Include="VnInputCore.h" />
+    <ClInclude Include="VnInputQueue.h" />
     <ClInclude Include="VnShortcutAppearance.h" />
     <ClInclude Include="VnPlayerToolbar.h" />
     <ClInclude Include="VnBitmapStageShader.h" />
@@ -245,6 +248,7 @@
     <None Include="shaders\VnRegionGeometry.hlsli" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Import Project="..\ib-core\InputCore.targets" />
   <ImportGroup Label="ExtensionTargets">
     <Import Project="..\..\packages\Microsoft.Windows.ImplementationLibrary.1.0.260126.7\build\native\Microsoft.Windows.ImplementationLibrary.targets" Condition="Exists('..\..\packages\Microsoft.Windows.ImplementationLibrary.1.0.260126.7\build\native\Microsoft.Windows.ImplementationLibrary.targets')" />
     <Import Project="..\..\packages\Microsoft.Windows.CppWinRT.3.0.260818.1\build\native\Microsoft.Windows.CppWinRT.targets" Condition="Exists('..\..\packages\Microsoft.Windows.CppWinRT.3.0.260818.1\build\native\Microsoft.Windows.CppWinRT.targets')" />

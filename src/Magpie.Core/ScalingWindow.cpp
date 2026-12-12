@@ -1838,7 +1838,7 @@ void ScalingWindow::_Show() noexcept {
 		// every physical pixel maps to itself, Windows can deliver the first click,
 		// drags and touch straight to the original foreground window.
 		if (_options.isolatedCapture && _options.playerView == VnPlayerView::Fullscreen &&
-			EqualRect(&_renderer->DestRect(), &_srcTracker.SrcRect()) && _srcTracker.AlignedClientGeometryMatches()) {
+			InputProjection().Aligned() && _srcTracker.AlignedClientGeometryMatches()) {
 			const LONG_PTR style = GetWindowLongPtrW(Handle(), GWL_EXSTYLE);
 			if (style & WS_EX_LAYERED) {
 				SetLastError(ERROR_SUCCESS);
@@ -3072,6 +3072,10 @@ bool ScalingWindow::_CanShowGameOverlay(bool* gameHasCapture) const noexcept {
 		if (gameHasCapture && _srcTracker.OwnsInputWindow(gui.hwndCapture)) *gameHasCapture = true;
 	}
 	return true;
+}
+
+VnProjection ScalingWindow::InputProjection() const noexcept {
+	return {_renderer->DestRect(), _srcTracker.SrcRect(), _srcTracker.InputViewportWindow()};
 }
 
 void ScalingWindow::_AttachPlayerInput() noexcept {

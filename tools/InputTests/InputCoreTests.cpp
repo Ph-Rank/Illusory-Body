@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include "VnInputCore.h"
+#include "VnInputQueue.h"
+#include "VnProjection.h"
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
+
+namespace {
+using namespace Magpie::InputCore;
+
+void Check(bool ok, const char* message) {
+	if (ok) return;
+	std::fprintf(stderr, "FAIL: %s\n", message);
+	std::exit(1);
+}
+
+Report Event(UINT message, LONG n) {
+	return {{n, -n}, message, 0, 1, 9, false, ULONGLONG(n), true, 1};
+}
+
+void TestAbi() {
+	PointerStream stream;
+	const Stamp stamp{110, 100, {7, 5, 3}};
+	const Edge up{WM_LBUTTONUP, 0, {125, 125}};
+	Sample motion{{128, 125}, {977, 570}};
+	motion.SetOrigin<2>({125, 125});
+	Check(motion.RelativeDelta().x == 3 && motion.RelativeDelta({1, 0}).x == 3, "projection warp");
+	stream.Motion(stamp, motion);
+	Check(stream.Button(stamp, up, true).route == Route::Consumed, "hook before raw");
+	const auto commands = stream.Raw(stamp, {1, 0}, false, up);
+	Check(commands.movement == Movement::Relative && commands.position.x == 3 &&
+		commands.before.y == 570 && commands.time == 100 && !commands.deadline &&
+		commands.release.message == up.message && commands.release.physical.y == 125, "motion then release");
+	stream.Raw(stamp, {}, false, up);
+	stream.Motion(stamp, motion);
+	Check(stream.Button(stamp, up, true).route == Route::ReleaseFirst, "raw before hook");
+	Check(stream.Advance({130, 120, stamp.epoch}).position.x == 3, "release then motion");
+	stream.Motion(stamp, motion);
+	Check(stream.Advance({150, 125, {8, 5, 3}}).movement == Movement::None, "invalidate pending motion");
+	stream.Reset();
+	Check(!stream.Deadline(), "no residual deadline");
+}
+
+void TestLayout() {
+	const Magpie::VnProjection view{{-2100, 100, -1100, 800}, {501, 222, 1001, 572}, nullptr};
+	const auto end = view.ToGame({-1101, 799});
+	Check(end && end->x == 1000 && end->y == 571, "last physical pixel");
+	Check(!view.ToGame({-1100, 720}) && !view.ToGame({-2000, 99}), "bars and exclusive edge");
+	const auto drag = view.ToGame({-3000, 1400}, true);
+	Check(drag && drag->x == 501 && drag->y == 571, "captured drag outside picture");
+	Check(!view.Aligned() && view.Matches(view) && !view.Matches({view.source, view.picture, nullptr}), "layout identity");
+	Check(!view.Matches({view.picture, view.source, HWND_MESSAGE}), "changed child");
+	Check(Magpie::VnProjection{view.source, view.source, nullptr}.Aligned(), "aligned native input");
+}
+
+void TestBacklog() {
+	ReportChannel channel;
+	for (int i = 1; i <= 100000; ++i)
+		Check(channel.Push(Event(WM_MOUSEMOVE, i), false, true), "hover backlog");
+	Check(channel.Waiting() == 2, "retain entry and newest hover");
+	Check(channel.Push(Event(WM_LBUTTONDOWN, 100000), false, false), "press admitted");
+	Check(channel.Push(Event(WM_LBUTTONUP, 100000), true, false), "release admitted");
+	Report event{};
+	Check(channel.Read(event) && event.position.x == 1, "entry was preserved");
+	Check(channel.Read(event) && event.position.x == 100000, "latest hover");
+	Check(channel.Read(event) && event.message == WM_LBUTTONDOWN, "press after motion");
+	Check(channel.Read(event) && event.message == WM_LBUTTONUP && !channel.Read(event), "exactly one release");
+
+	for (unsigned i = 0; i < ReportChannel::Capacity - ReportChannel::ReleaseSlots; ++i)
+		Check(channel.Push(Event(WM_MOUSEWHEEL, 5), false, false), "ordered wheel");
+	Check(!channel.Push(Event(WM_MOUSEMOVE, 6), false, true), "motion cannot consume release reserve");
+	for (unsigned i = 0; i < ReportChannel::ReleaseSlots; ++i)
+		Check(channel.Push(Event(WM_LBUTTONUP, 5), true, false), "reserve for all mouse buttons");
+	Check(!channel.Push(Event(WM_LBUTTONUP, 6), true, false), "explicit full case");
+
+	ReportInbox inbox;
+	auto hover = Event(WM_MOUSEMOVE, 1);
+	Check(inbox.Push(hover, false), "first hover");
+	hover.localMouse = false;
+	Check(inbox.Push(hover, false), "remote hover");
+	++hover.unroutedHardwareSequence;
+	Check(inbox.Push(hover, false) && inbox.front().localMouse, "ownership boundary");
+	inbox.pop_front();
+	Check(!inbox.front().localMouse && inbox.front().unroutedHardwareSequence == 1, "remote boundary");
+	inbox.pop_front();
+	Check(inbox.front().unroutedHardwareSequence == 2, "physical boundary");
+	inbox.clear();
+	for (unsigned i = 0; i < ReportChannel::Capacity; ++i)
+		Check(inbox.Push(Event(i == 7 ? WM_MOUSEMOVE : WM_MOUSEWHEEL, LONG(i)), false), "fill inbox");
+	Check(inbox.Push(Event(WM_LBUTTONUP, 64), false), "evict motion before an edge");
+	Check(!inbox.Push(Event(WM_LBUTTONDOWN, 65), false), "never silently erase previous button or wheel");
+	for (int i = 0; i <= 64; ++i) {
+		if (i == 7) continue;
+		Check(inbox.front().position.x == i, "inbox order");
+		inbox.pop_front();
+	}
+	Check(inbox.empty(), "inbox drained");
+}
+
+void TestConcurrentChannel() {
+	ReportChannel channel;
+	constexpr int groups = 20000;
+	constexpr int moves = 32;
+	std::thread producer([&] {
+		for (int i = 0; i < groups; ++i) {
+			const auto push = [&](UINT msg, int n) {
+				while (!channel.Push(Event(msg, n), msg == WM_LBUTTONUP, msg == WM_MOUSEMOVE))
+					std::this_thread::yield();
+			};
+			for (int j = 1; j <= moves; ++j) push(WM_MOUSEMOVE, i * moves + j);
+			push(WM_LBUTTONDOWN, (i + 1) * moves);
+			push(WM_LBUTTONUP, (i + 1) * moves);
+		}
+	});
+	bool down = false;
+	int last = 0;
+	for (int count = 0; count < groups;) {
+		Report e;
+		if (!channel.Read(e)) { std::this_thread::yield(); continue; }
+		const auto n = e.position.x;
+		Check(e.position.y == -n && e.enqueuedAt == ULONGLONG(n), "untorn motion");
+		if (e.message == WM_MOUSEMOVE) {
+			Check(!down && n > last, "strict movement order");
+			last = n;
+		} else {
+			Check(last == n && n == (count + 1) * moves, "button follows latest position");
+			Check(e.message == UINT(down ? WM_LBUTTONUP : WM_LBUTTONDOWN), "exact button order");
+			if (down) ++count;
+			down = !down;
+		}
+	}
+	producer.join();
+	Check(!channel.Waiting(), "no trailing input");
+}
+}
+
+void TestInputCore() {
+	TestAbi();
+	TestLayout();
+	TestBacklog();
+	TestConcurrentChannel();
+	std::puts("PASS: Rust ABI, projection, channel saturation and 20000 concurrent press/release pairs");
+}

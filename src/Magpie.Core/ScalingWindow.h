@@ -9,6 +9,7 @@
 #include "StreamingInput.h"
 #include "VnGameFrame.h"
 #include "VnProjectedInput.h"
+#include "VnProjection.h"
 #include "VnPlayerToolbar.h"
 
 namespace Magpie {
@@ -70,6 +71,8 @@ public:
 	const class SrcTracker& SrcTracker() const noexcept {
 		return _srcTracker;
 	}
+
+	VnProjection InputProjection() const noexcept;
 
 	class Renderer& Renderer() noexcept {
 		return *_renderer;

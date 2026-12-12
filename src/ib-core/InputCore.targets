@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- Compile the allocation-free kernel directly to COFF. No Cargo downloads,
+       Rust runtime installation or intermediate DLL in the player. -->
+  <PropertyGroup>
+    <IB_RUSTC Condition="'$(IB_RUSTC)' == ''">rustc.exe</IB_RUSTC>
+    <IbCoreRoot>$(MSBuildThisFileDirectory)src</IbCoreRoot>
+    <IbCoreObject>$(IntDir)ib_core.obj</IbCoreObject>
+    <IbRustTarget Condition="'$(Platform)' == 'x64'">x86_64-pc-windows-msvc</IbRustTarget>
+    <IbRustTarget Condition="'$(Platform)' == 'ARM64'">aarch64-pc-windows-msvc</IbRustTarget>
+  </PropertyGroup>
+  <ItemGroup>
+    <IbCoreSources Include="$(IbCoreRoot)\*.rs" />
+    <Object Include="$(IbCoreObject)" />
+  </ItemGroup>
+  <Target Name="CompileIbCore" BeforeTargets="Lib;Link" DependsOnTargets="PrepareForBuild"
+          Inputs="@(IbCoreSources);$(MSBuildThisFileFullPath)" Outputs="$(IbCoreObject)">
+    <Error Condition="'$(IbRustTarget)' == ''" Text="Unsupported input kernel target $(Platform)" />
+    <Exec Command="&quot;$(IB_RUSTC)&quot; --edition=2024 --crate-name ib_core --crate-type lib --target $(IbRustTarget) --emit obj -C opt-level=3 -C panic=abort -C codegen-units=1 -o &quot;$(IbCoreObject)&quot; &quot;$(IbCoreRoot)\lib.rs&quot;" />
+    <ItemGroup>
+      <FileWrites Include="$(IbCoreObject)" />
+    </ItemGroup>
+  </Target>
+</Project>

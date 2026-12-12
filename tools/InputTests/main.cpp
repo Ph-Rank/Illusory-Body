@@ -12,6 +12,7 @@
 #include <vector>
 
 void TestMotionBeforeButtons();
+void TestInputCore();
 int VerifyAxmolButtonOnly(const wchar_t* window, const wchar_t* processId, const wchar_t* path, std::wstring_view choice);
 int VerifyRpgMakerMvButtonOnly(wchar_t** args);
 bool TestReparentedInput();
@@ -56,10 +57,12 @@ void TestPlayerWindows() {
 	const RECT frame{ -2703, 82, -2037, 633 };
 	const RECT mirroredContent{ -805, 140, -165, 620 };
 	const RECT mirroredFrame{ -818, 82, -152, 633 };
-	const auto reading = Magpie::FitPlayerWindow(content, frame, work);
-	Require(reading && reading->left == work.left && reading->right - reading->left == 1704 &&
-		reading->bottom - reading->top == 1278, "reading window fits a negative-coordinate work area");
-	const auto pixelReading = Magpie::FitPlayerWindow(content, frame, work, true);
+	const auto reading = Magpie::FitPlayerWindow(content, frame, work, 144);
+	Require(reading && reading->left == work.left && reading->right - reading->left == 1772 &&
+		reading->bottom - reading->top == 1329, "reading window fits a negative-coordinate work area");
+	const auto pixelLimited = Magpie::FitPlayerWindow(content, frame, work, 144, true);
+	Require(pixelLimited && EqualRect(&*pixelLimited, &*reading), "a whole pixel multiple must fit inside the window size limit");
+	const auto pixelReading = Magpie::FitPlayerWindow(content, frame, {-2880, -100, 0, 1620}, 144, true);
 	Require(pixelReading && pixelReading->right - pixelReading->left == 1920 && pixelReading->bottom - pixelReading->top == 1440,
 		"pixel art opens on a complete 3x grid");
 	const auto pixelCompanion = Magpie::FitPlayerCompanion(content, frame, work, 144, nullptr, true);
@@ -78,17 +81,17 @@ void TestPlayerWindows() {
 	const RECT high{ 210, -1820, 850, -1340 };
 	const auto below = Magpie::FitPlayerCompanion(high, high, portraitWork, 144);
 	Require(below && below->top >= high.bottom + 18, "portrait display uses the space below the game");
-	const auto smallReading = Magpie::FitPlayerWindow(high, high, portraitWork);
-	const auto smallPixels = Magpie::FitPlayerWindow(high, high, portraitWork, true);
+	const auto smallReading = Magpie::FitPlayerWindow(high, high, portraitWork, 144);
+	const auto smallPixels = Magpie::FitPlayerWindow(high, high, portraitWork, 144, true);
 	const auto smallCompanion = Magpie::FitPlayerCompanion(high, high, portraitWork, 144, nullptr, true);
 	Require(smallReading && smallPixels && EqualRect(&*smallReading, &*smallPixels) &&
 		below && smallCompanion && EqualRect(&*below, &*smallCompanion), "a narrow display retains its fractional enlargement");
 	Require(!Magpie::FitPlayerCompanion(work, work, work, 96), "maximized input remains in place on a full display");
 	Require(!Magpie::FitPlayerCompanion({-50, 20, 590, 500}, { -63, 0, 603, 513 }, { 0, 0, 1920, 1080 }, 96),
 		"an off-screen input area does not get a companion");
-	Require(!Magpie::FitPlayerWindow({}, frame, work), "empty source rejected");
+	Require(!Magpie::FitPlayerWindow({}, frame, work, 144), "empty source rejected");
 	const RECT lowGame{110, 225, 1070, 321}, tallFrame{107, 158, 1073, 324}, compactWork{0, 0, 1920, 800};
-	const auto captionCovered = Magpie::FitPlayerWindow(lowGame, tallFrame, compactWork);
+	const auto captionCovered = Magpie::FitPlayerWindow(lowGame, tallFrame, compactWork, 96);
 	Require(captionCovered && captionCovered->top <= tallFrame.top && captionCovered->bottom >= tallFrame.bottom,
 		"a shallow game with a tall system title opens with its entire frame covered");
 	const RECT start{-2200, 100, -1240, 820};
@@ -727,6 +730,10 @@ void TestReceiverVideoViewport() {
 
 int wmain(int argc, wchar_t** argv) {
 	const std::wstring_view argument = argc > 1 ? argv[1] : L"";
+	if (argc == 2 && argument == L"--input-core") {
+		TestInputCore();
+		return 0;
+	}
 	if (argc == 2 && argument == L"--reparent-input-probe") {
 		return TestReparentedInput() ? 0 : 1;
 	}
@@ -743,6 +750,7 @@ int wmain(int argc, wchar_t** argv) {
 		return argc == 6 && std::wstring_view(argv[1]) == L"--axmol-button" ?
 			VerifyAxmolButtonOnly(argv[2], argv[3], argv[4], argv[5]) : 2;
 	}
+	TestInputCore();
 	TestGeometry();
 	TestPlayerWindows();
 	TestBlackBorderSuggestion();

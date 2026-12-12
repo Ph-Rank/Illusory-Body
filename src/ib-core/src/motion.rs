@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! A hook supplies Windows pixel coordinates. A relative raw packet supplies
+//! device counts, including direction, but does not include acceleration.
+#![forbid(unsafe_code)]
+
+use core::ops::{Add, Sub};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
+impl Add for Point {
+    type Output = Self;
+    fn add(self, other: Self) -> Self {
+        Self {
+            x: self.x.saturating_add(other.x),
+            y: self.y.saturating_add(other.y),
+        }
+    }
+}
+
+impl Sub for Point {
+    type Output = Self;
+    fn sub(self, other: Self) -> Self {
+        Self {
+            x: self.x.saturating_sub(other.x),
+            y: self.y.saturating_sub(other.y),
+        }
+    }
+}
+
+impl Point {
+    pub fn size(self) -> i64 {
+        i64::from(self.x.unsigned_abs().max(self.y.unsigned_abs()))
+    }
+
+    fn agrees(self, counts: Self) -> bool {
+        fn axis(pixels: i32, counts: i32) -> bool {
+            if counts == 0 {
+                return pixels == 0;
+            }
+            let steps = i64::from(counts).abs();
+            let distance = i64::from(pixels).abs();
+            (pixels == 0 || pixels.signum() == counts.signum())
+                && distance >= steps / 8
+                && distance <= 6 * steps + 2
+        }
+        axis(self.x, counts.x) && axis(self.y, counts.y)
+    }
+}
+
+/// Each alternate origin is a recently confirmed warp, not a second motion.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct Sample {
+    pub proposed: Point,
+    pub before: Point,
+    pub placements: [Point; 3],
+    pub valid: u32,
+}
+
+impl Sample {
+    pub fn relative(&self, counts: Option<Point>) -> Point {
+        let mut best = self.proposed - self.before;
+        // Adjacent reports can share a timestamp and reverse direction. Only
+        // discard a plausible accelerated displacement for a large mismatch.
+        if let Some(raw) = counts
+            && (best.agrees(raw) || best.size() <= (3 * raw.size()).max(2))
+        {
+            return best;
+        }
+        for (i, &origin) in self.placements.iter().enumerate() {
+            if self.valid & (1 << i) == 0 {
+                continue;
+            }
+            let candidate = self.proposed - origin;
+            let prefer = match counts {
+                Some(raw) => {
+                    candidate.agrees(raw) && (!best.agrees(raw) || candidate.size() < best.size())
+                }
+                None => candidate.size() <= 32 && best.size() > 4 * candidate.size() + 16,
+            };
+            if prefer {
+                best = candidate;
+            }
+        }
+        match counts {
+            Some(raw) if !best.agrees(raw) => raw,
+            _ => best,
+        }
+    }
+}

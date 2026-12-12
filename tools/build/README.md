@@ -2,6 +2,21 @@
 
 These tools stage dependencies for the isolated checkout. The native host builds with the existing C++ tooling. WinUI uses the pinned .NET SDK and the self-contained Windows App SDK component.
 
+## Input kernel
+
+The native solution targets Windows MSVC. Install a Rust toolchain with the
+matching target on the build machine (tested with Rust 1.100.1 and
+`x86_64-pc-windows-msvc`). Set `IB_RUSTC` to an absolute rustc.exe path if it
+is outside PATH. The build compiles `src/ib-core` into one COFF object. It
+requires no crates from the network or Rust installation on a player's PC.
+
+~~~powershell
+cargo test --manifest-path src/ib-core/Cargo.toml --offline --locked --release
+cargo clippy --manifest-path src/ib-core/Cargo.toml --offline --locked --all-targets -- -D warnings
+msbuild tools/InputTests/InputTests.vcxproj -p:Configuration=Release -p:Platform=x64 -p:TrackFileAccess=false
+.\artifacts\input-tests\InputTests.exe --input-core
+~~~
+
 ## Native x64 portable archives
 
 With the existing E-local build dependencies restored, commit the source files

@@ -3,9 +3,9 @@
 #include "VnProjectedInput.h"
 #include "VnPointerImage.h"
 #include "VnPointerRelay.h"
+#include "VnInputQueue.h"
 #include "Win32Helper.h"
 #include "Logger.h"
-#include "Renderer.h"
 #include "ScalingWindow.h"
 #include "StreamingInput.h"
 #include <chrono>
@@ -165,7 +165,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	DWORD pid{}, thread{};
 	InputInjector injector{nullptr};
 	std::unique_ptr<VnPointerRelay> relay;
-	std::deque<VnPointerRelay::Report> relayedInput;
+	InputCore::ReportInbox relayedInput;
 	std::optional<VnPointerRelay::DeliveryRequest> relayDelivery;
 	ULONGLONG relayPressReady = 0;
 	std::optional<VnPointerRelay::PointerReturn> relayPointerReturn;
@@ -411,7 +411,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		std::optional<POINT> latest;
 		VisitMouseHistory(at,stamp,[&](POINT p,DWORD time) {
 			if (LONG(time-DWORD(suppressionStarted)) >= 0 && !SamePoint(p,armed) &&
-				PtInRect(&ScalingWindow::Get().Renderer().DestRect(),p)) latest=p;
+				ScalingWindow::Get().InputProjection().Contains(p)) latest=p;
 		});
 		return latest;
 	}
@@ -421,7 +421,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		if (!previousMouseSample || !hoverTransfer || !touchInRange || restoring) return;
 		POINT now{};
 		if (!GetCursorPos(&now)) return;
-		const auto& picture=ScalingWindow::Get().Renderer().DestRect();
+		const auto& picture=ScalingWindow::Get().InputProjection().picture;
 		VisitMouseHistory(now,*previousMouseSample,[&](POINT physical,DWORD time) {
 			if (LONG(time-DWORD(suppressionStarted)) < 0 || !PtInRect(&picture,physical) ||
 				SamePoint(physical,lastNative) || SamePoint(physical,lastVisual)) return;
@@ -441,7 +441,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		const LONG fromDisplay=std::max(std::abs(p.x-lastVisual.x),std::abs(p.y-lastVisual.y));
 		if (!fromNative || fromNative>=fromDisplay || fromNative>32) return false;
 		const POINT nextDisplay{lastVisual.x+dx,lastVisual.y+dy};
-		if (!PtInRect(&ScalingWindow::Get().Renderer().DestRect(),nextDisplay)) return false;
+		if (!ScalingWindow::Get().InputProjection().Contains(nextDisplay)) return false;
 		returningStroke->physical=p;
 		returningStroke->time=time;
 		lastVisual=nextDisplay;
@@ -490,7 +490,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		} catch (const winrt::hresult_error&) {}
 	}
 	bool RememberOutsidePoint(POINT at, HWND hit) noexcept {
-		if (!hit || PtInRect(&ScalingWindow::Get().Renderer().DestRect(), at)) return false;
+		if (!hit || ScalingWindow::Get().InputProjection().Contains(at)) return false;
 		const DWORD threadAtPoint = GetWindowThreadProcessId(hit, nullptr);
 		if (!threadAtPoint) return false;
 		if (!SamePoint(at,lastVisual) || hit != outsideWindow || threadAtPoint != outsideThread)
@@ -514,7 +514,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		if (!restoring && OwnsParkedLocalCursor()) return false;
 		if (SamePoint(at,lastNative) || SamePoint(at,touchPoint) || (issuedReturn && SamePoint(at,*issuedReturn)) ||
 			(relativeAt && SamePoint(at,*relativeAt))) return false;
-		const auto& picture = ScalingWindow::Get().Renderer().DestRect();
+		const auto& picture = ScalingWindow::Get().InputProjection().picture;
 		const HWND surface = WindowFromPoint(at);
 		return surface && PtInRect(&picture,at) && (surface == guard.get() || surface == window);
 	}
@@ -528,7 +528,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		} else beforeReturn.reset();
 		returnStarted = GetTickCount64();
 		issuedReturn = at;
-		if (outsideWindow && SamePoint(at,lastVisual) && !PtInRect(&ScalingWindow::Get().Renderer().DestRect(),at)) {
+		if (outsideWindow && SamePoint(at,lastVisual) && !ScalingWindow::Get().InputProjection().Contains(at)) {
 			const auto before = cancellation;
 			RetireTouchDevice();
 			CheckCancellation(before);
@@ -551,7 +551,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			CheckCancellation(before);
 		}
 		if (relay && relay->Ready() && RelayAllowed() && !relayPointerReturn &&
-			PtInRect(&ScalingWindow::Get().Renderer().DestRect(), at)) {
+			ScalingWindow::Get().InputProjection().Contains(at)) {
 			VnPointerRelay::PointerReturn request{.target=at, .hardwareSequence=relay->HardwareSequence(),
 				.layout=relay->Layout(), .deadline=GetTickCount64()+RelayDeliveryTimeout};
 			if (GetPhysicalCursorPos(&request.observed) && relay->QueuePointerReturn(request)) {
@@ -928,7 +928,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		CURSORINFO state{sizeof(state)};
 		POINT at{};
 		if (!Current() || !GetCursorPos(&at) || WindowFromPoint(at)!=window ||
-			!PtInRect(&ScalingWindow::Get().Renderer().DestRect(),at) ||
+			!ScalingWindow::Get().InputProjection().Contains(at) ||
 			(GetCursorInfo(&state) && (state.flags & CURSOR_SHOWING) && !(state.flags & CURSOR_SUPPRESSED) &&
 			 state.hCursor && state.hCursor!=transparentCursor.get())) {
 			awaitingSystemPointer = false;
@@ -971,7 +971,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			// Apply the whole displacement to the last displayed pointer.
 			relative = !rawAbsolute;
 			if (relative && !rawRelative) {
-				const RECT& picture = player.Renderer().DestRect();
+				const RECT& picture = player.InputProjection().picture;
 				const POINT anchor = relativeAt.value_or(lastNative);
 				visual = {std::clamp(lastVisual.x+physical.x-anchor.x,picture.left,picture.right-1),
 					std::clamp(lastVisual.y+physical.y-anchor.y,picture.top,picture.bottom-1)};
@@ -1002,7 +1002,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		if (rawRelative) {
 			visual = lastVisual;
 		}
-		if (!PtInRect(&player.Renderer().DestRect(),visual) || !OpenAt(physical,true) ||
+		if (!player.InputProjection().Contains(visual) || !OpenAt(physical,true) ||
 			WindowFromPoint(visual) != guard.get()) return false;
 		if (fromParkedMouse) {
 			localTakeoverUntil = GetTickCount64() + 90;
@@ -1023,8 +1023,9 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		if (hasDisplayPointer) displayedPointer.Move(visual);
 		if (ownsPendingHover) { pending.pop_front(); positionSamples = 0; }
 		hover.reset();
-		if (auto native = StreamingGeometry::MapPoint(visual,player.Renderer().DestRect(),player.Renderer().SrcRect()))
-			QueueHover(visual,*native,player.Renderer().DestRect(),player.Renderer().SrcRect(),player.SrcTracker().InputViewportWindow());
+		const auto projection = player.InputProjection();
+		if (auto native = projection.ToGame(visual))
+			QueueHover(visual,*native,projection.picture,projection.source,projection.viewport);
 		restoring = true;
 		ReturnPointer(visual);
 		StopTimer();
@@ -1039,7 +1040,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			(relativeAt && SamePoint(now,*relativeAt))) return;
 		const HWND hit = WindowFromPoint(now);
 		const auto& player = ScalingWindow::Get();
-		const auto& picture = player.Renderer().DestRect();
+		const auto [picture, client, viewport] = player.InputProjection();
 		if (hit != guard.get() && hit != window) {
 			// A later real move may already be over the desktop or another app.
 			// Remember only that exact observed pixel and window. The previous
@@ -1047,13 +1048,12 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			RememberOutsidePoint(now,hit);
 			return;
 		}
-		const auto& client = player.Renderer().SrcRect();
 		if (auto mapped = StreamingGeometry::MapPoint(now,picture,client)) {
 			// An absolute remote pointer can move again between the positioning
 			// and button packets. Its latest real movement owns the return point.
 			lastVisual = now;
 			outsideWindow = nullptr;
-			if (!tracking) QueueHover(now,*mapped,picture,client,player.SrcTracker().InputViewportWindow());
+			if (!tracking) QueueHover(now,*mapped,picture,client,viewport);
 		}
 	}
 
@@ -1062,7 +1062,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		POINT now{};
 		if (!GetCursorPos(&now)) return;
 		auto& player = ScalingWindow::Get();
-		const auto& picture = player.Renderer().DestRect();
+		const auto [picture, client, viewport] = player.InputProjection();
 		std::optional<POINT> latest;
 		VisitMouseHistory(now,nativeTap->sample,[&](POINT p,DWORD time) {
 			if (LONG(time-nativeTap->started) < 0 || SamePoint(p,nativeTap->display) || SamePoint(p,nativeTap->game) || SamePoint(p,lastVisual) ||
@@ -1071,11 +1071,10 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			if (hit == window || hit == guard.get()) latest = p;
 		});
 		if (!latest) return;
-		const auto& client = player.Renderer().SrcRect();
 		if (auto mapped = StreamingGeometry::MapPoint(*latest,picture,client)) {
 			lastVisual = *latest;
 			if (hasDisplayPointer) displayedPointer.Move(lastVisual);
-			QueueHover(lastVisual,*mapped,picture,client,player.SrcTracker().InputViewportWindow());
+			QueueHover(lastVisual,*mapped,picture,client,viewport);
 		}
 	}
 
@@ -1144,7 +1143,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			return true;
 		}
 		if ((!cursorKnown && !touchCursorHidden) || !Current() || !GetCursorPos(&at) || WindowFromPoint(at) != receiver ||
-			!PtInRect(&ScalingWindow::Get().Renderer().DestRect(),at)) return false;
+			!ScalingWindow::Get().InputProjection().Contains(at)) return false;
 		if (receiver == window && localCursorAnchor && !SamePoint(at, *localCursorAnchor))
 			HideDisplayPointer();
 		SetCursor(touchCursorHidden ? nullptr : pictureCursor.get());
@@ -1230,7 +1229,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		}
 		POINT at{};
 		if (!GetCursorPos(&at) || SamePoint(at,lastVisual) || SamePoint(at,lastNative)) return;
-		if (nativeHoverParked && !PtInRect(&ScalingWindow::Get().Renderer().DestRect(),at)) {
+		if (nativeHoverParked && !ScalingWindow::Get().InputProjection().Contains(at)) {
 			if (relayHoverActive && !raw.header.hDevice && !mouse.ulExtraInformation &&
 				!nativeButton && !tracking && !MouseButtonHeld()) {
 				Cancel(true);
@@ -1256,7 +1255,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		const POINT delta{at.x-prev.x,at.y-prev.y};
 		if (!MatchesRelativeMotion(delta,mouse)) return;
 		const POINT logical{lastVisual.x+delta.x,lastVisual.y+delta.y};
-		if (!PtInRect(&ScalingWindow::Get().Renderer().DestRect(),logical)) return;
+		if (!ScalingWindow::Get().InputProjection().Contains(logical)) return;
 		absoluteAt.reset();
 		relativeAt=at;
 		lastVisual=logical;
@@ -1306,7 +1305,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		RECT clip{};
 		if (!GetClipCursor(&clip) || IsRectEmpty(&clip) || clip.right-clip.left > 5 || clip.bottom-clip.top > 5 ||
 			!GetPhysicalCursorPos(&at) || !PtInRect(&clip,at)) return false;
-		const auto& sourceBounds = ScalingWindow::Get().Renderer().SrcRect();
+		const auto& sourceBounds = ScalingWindow::Get().InputProjection().source;
 		return PtInRect(&sourceBounds,{clip.left,clip.top}) && PtInRect(&sourceBounds,{clip.right-1,clip.bottom-1});
 	}
 	bool UpdateGamePointerLock() noexcept {
@@ -1419,12 +1418,11 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	bool AdvanceSdlMouseSample(Gesture& action) {
 		auto& sample = *action.sdlMouseSample;
 		const auto& player = ScalingWindow::Get();
-		const auto& renderer = player.Renderer();
+		const auto projection = player.InputProjection();
 		const POINT expected = sample.returningToTarget ? sample.target : sample.adjacent;
 		const POINT previous = sample.returningToTarget ? sample.adjacent : sample.target;
 		POINT physical{};
-		if (!Current() || action.viewport != player.SrcTracker().InputViewportWindow() ||
-			!EqualRect(&action.source,&renderer.SrcRect()) || !EqualRect(&action.picture,&renderer.DestRect()) ||
+		if (!Current() || !projection.Matches({action.picture, action.source, action.viewport}) ||
 			!GetPhysicalCursorPos(&physical) || !GameAt(expected)) {
 			Cancel();
 			return false;
@@ -1470,10 +1468,10 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	void PrepareLocalCursorRecovery() noexcept {
 		if (localCursorRecovery || !relayLocalMouse || detached || !relay || !relay->Ready() ||
 			GetForegroundWindow() != source || !IsWindowVisible(window)) return;
-		const auto& renderer = ScalingWindow::Get().Renderer();
+		const auto projection = ScalingWindow::Get().InputProjection();
 		const auto displayed = displayedPointer.Position();
 		if (!displayed) return;
-		const auto mapped = StreamingGeometry::MapPoint(*displayed, renderer.DestRect(), renderer.SrcRect());
+		const auto mapped = projection.ToGame(*displayed);
 		if (!mapped || SamePoint(*displayed, *mapped)) return;
 
 		const DWORD hardware = relay->HardwareSequence();
@@ -1486,7 +1484,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			target.x += actual.x - mapped->x;
 			target.y += actual.y - mapped->y;
 			const HWND hit = WindowFromPoint(target);
-			if (!PtInRect(&renderer.DestRect(), target) || (hit != window && hit != guard.get())) return;
+			if (!projection.Contains(target) || (hit != window && hit != guard.get())) return;
 			displayedPointer.Move(target);
 		}
 
@@ -1558,7 +1556,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		POINT now{};
 		if (relayHoverActive && nativeHoverParked && !restoring && !nativeButton && !tracking &&
 			!MouseButtonHeld() && GetPhysicalCursorPos(&now) &&
-			!PtInRect(&ScalingWindow::Get().Renderer().DestRect(),now) && !GameAt(now)) {
+			!ScalingWindow::Get().InputProjection().Contains(now) && !GameAt(now)) {
 			// Windows already dispatched the move to the desktop. Retire the
 			// game's hover without replaying any older cursor position.
 			Cancel(true);
@@ -1734,7 +1732,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		canceling = true;
 		ClearLocalPressHits();
 		PrepareLocalCursorRecovery();
-		if (relay) relay->Publish({}, {}, {}, nullptr, nullptr, nullptr, false, std::nullopt);
+		if (relay) relay->Publish({}, {}, nullptr, nullptr, false, std::nullopt);
 		relayedInput.clear();
 		relayDelivery.reset();
 		relayPointerReturn.reset();
@@ -1858,8 +1856,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			(relativeAt && SamePoint(reported,*relativeAt)));
 		const POINT at = stationary ? lastVisual : reported;
 		auto& player = ScalingWindow::Get();
-		const RECT picture = player.Renderer().DestRect(), client = player.Renderer().SrcRect();
-		const HWND viewport = player.SrcTracker().InputViewportWindow();
+		const auto [picture, client, viewport] = player.InputProjection();
 		const auto mapped = StreamingGeometry::MapPoint(at,picture,client,tracking.has_value());
 		POINT current{};
 		if (!stationary && mapped && (!returning || (GetCursorPos(&current) && SamePoint(current,at)))) {
@@ -1984,8 +1981,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			(SamePoint(info.ptPixelLocation,lastNative) || (relativeAt && SamePoint(info.ptPixelLocation,*relativeAt)));
 		const POINT at = stationaryOnGuard ? lastVisual : info.ptPixelLocation;
 		auto& player = ScalingWindow::Get();
-		const RECT picture = player.Renderer().DestRect(), client = player.Renderer().SrcRect();
-		const HWND viewport = player.SrcTracker().InputViewportWindow();
+		const auto [picture, client, viewport] = player.InputProjection();
 		const auto mapped = StreamingGeometry::MapPoint(at,picture,client,tracking.has_value());
 		POINT current{};
 		const bool realPosition = !stationaryOnGuard && mapped &&
@@ -2089,10 +2085,10 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 				return;
 			}
 			auto& player = ScalingWindow::Get();
-			const RECT picture = player.Renderer().DestRect(), client = player.Renderer().SrcRect();
+			const auto [picture, client, viewport] = player.InputProjection();
 			if (auto pos = StreamingGeometry::MapPoint(at,picture,client)) {
 				lastVisual = at;
-				candidate = Gesture{.source=client,.picture=picture,.viewport=player.SrcTracker().InputViewportWindow(),
+				candidate = Gesture{.source=client,.picture=picture,.viewport=viewport,
 					.points={*pos},.release=at,.hover=true};
 			}
 		}
@@ -2116,13 +2112,12 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			!GetPointerInfo(id,&info) || (info.pointerType != PT_TOUCH && info.pointerType != PT_PEN) ||
 			info.hwndTarget != receiver || !(info.pointerFlags & POINTER_FLAG_UP) ||
 			(info.pointerFlags & POINTER_FLAG_CANCELED) || !Current()) return false;
-		const auto& render = ScalingWindow::Get().Renderer();
-		const RECT client = render.SrcRect(), picture = render.DestRect();
+		const auto [picture, client, viewport] = ScalingWindow::Get().InputProjection();
 		const auto mapped = StreamingGeometry::MapPoint(info.ptPixelLocation,picture,client);
 		if (!mapped || pending.size() >= MaxPending) return false;
 		lastVisual = info.ptPixelLocation;
 		const auto& tracker = ScalingWindow::Get().SrcTracker();
-		pending.push_back(Gesture{.source=client,.picture=picture,.viewport=tracker.InputViewportWindow(),
+		pending.push_back(Gesture{.source=client,.picture=picture,.viewport=viewport,
 			.initialControl=tracker.InputControlAt(*mapped),.button={Mouse::LeftDown,Mouse::LeftUp},
 			.points={*mapped},.release=info.ptPixelLocation,.drawPointerForTap=false});
 		Schedule(1);
@@ -2136,15 +2131,14 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	void PublishRelay() noexcept {
 		if (!relay) return;
 		const auto& player = ScalingWindow::Get();
-		const auto& picture = player.Renderer().DestRect();
+		const auto projection = player.InputProjection();
 		const bool receiverLeave = moonlightReceiver && !gamePointerLocked && !canceling && !detached && Current();
 		const bool allowed = RelayAllowed();
 		const bool parked = allowed && (touchInRange || relayNativeMouse) && nativeHoverParked &&
 			(relayPress || (relayHoverActive && relayedInput.empty() && !relayDelivery && !nativeButton && !restoring));
 		// A game that owns a press keeps receiving motion through the hidden toolbar area.
-		const RECT revealArea = relayPress ? RECT{} : player.PlayerToolbarRevealArea(picture);
-		relay->Publish(picture, player.Renderer().SrcRect(), revealArea,
-			player.SrcTracker().InputViewportWindow(), guard.get(), player.VisiblePlayerToolbar(),
+		const RECT revealArea = relayPress ? RECT{} : player.PlayerToolbarRevealArea(projection.picture);
+		relay->Publish(projection, revealArea, guard.get(), player.VisiblePlayerToolbar(),
 			receiverLeave || allowed,
 			parked ? std::optional{VnPointerRelay::ParkedPosition{lastNative, lastVisual, relayPress}} : std::nullopt);
 		const bool ready = relay->Ready();
@@ -2180,25 +2174,11 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		}
 		while (relay->Read(report)) {
 			if (report.physicalSequence != revision || report.layout != layout) continue;
-			const bool onlyEntryInFlight = relayedInput.size() == 1 && touchPosition && touchPosition->outsideEntry;
-			if (report.message == WM_MOUSEMOVE && !relayedInput.empty() &&
-				relayedInput.back().message == WM_MOUSEMOVE && !onlyEntryInFlight) {
-				relayedInput.back() = report;
-				continue;
+			if (!relayedInput.Push(report, touchPosition && touchPosition->outsideEntry)) {
+				Cancel();
+				while (relay->Read(report)) {}
+				return false;
 			}
-			if (relayedInput.size() == MaxPending) {
-				if (!RelayedButton(report.message, report.data)) continue;
-				const auto disposable = std::find_if(relayedInput.begin(),relayedInput.end(),[](const auto& queued) {
-					return !RelayedButton(queued.message, queued.data);
-				});
-				if (disposable == relayedInput.end()) {
-					Cancel();
-					while (relay->Read(report)) {}
-					return false;
-				}
-				relayedInput.erase(disposable);
-			}
-			relayedInput.push_back(report);
 		}
 		return !relayedInput.empty() || relayDelivery.has_value() || relayPointerReturn.has_value() || retiredPointer ||
 			relayTakeoverStarted != std::chrono::steady_clock::time_point{};
@@ -2239,7 +2219,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		const auto state = *retiredPointer;
 		const bool untouched = state.hardwareSequence == relay->HardwareSequence();
 		if (!state.returnAttempted && untouched && SamePoint(actual, lastNative) && !SamePoint(state.target, lastNative) &&
-			PtInRect(&ScalingWindow::Get().Renderer().DestRect(), state.target)) {
+			ScalingWindow::Get().InputProjection().Contains(state.target)) {
 			// Windows may promote one last touch movement during device
 			// teardown. Keep the already witnessed mouse point in that case.
 			retiredPointer->returnAttempted = true;
@@ -2304,7 +2284,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 					const auto now = GetTickCount64();
 					if (!localDesktopPresentAfter) localDesktopPresentAfter = now + 14;
 					const auto& player = ScalingWindow::Get();
-					const RECT& picture = player.Renderer().DestRect();
+					const RECT& picture = player.InputProjection().picture;
 					const HWND toolbar = player.VisiblePlayerToolbar();
 					const HWND hit = toolbar ? WindowFromPoint(physical) : nullptr;
 					const bool revealsToolbar = player.PlayerToolbarCanRevealAt(physical, picture);
@@ -2623,9 +2603,15 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		if (!pending.empty() || tracking || restoring || (nativeButton && !relayPress)) return false;
 		gameCursorHover.reset();
 		const auto& player = ScalingWindow::Get();
-		const RECT view = player.Renderer().DestRect();
+		const auto projection = player.InputProjection();
+		const auto& view = projection.picture;
 		const auto report = relayedInput.front();
-		const auto coordinate = StreamingGeometry::MapPoint(report.position, view, player.Renderer().SrcRect(), relayPress);
+		// Do not reinterpret queued coordinates using a later window layout.
+		if (!relay->MatchesProjection(report, projection)) {
+			Cancel();
+			return true;
+		}
+		const auto coordinate = projection.ToGame(report.position, relayPress);
 		if (!coordinate || (!relayPress && player.PlayerToolbarCanRevealAt(report.position, view))) {
 			relayedInput.pop_front();
 			if (!relayedInput.empty()) Schedule(1);
@@ -2741,7 +2727,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		}
 		bool adjacent = false;
 		if (down && !nativeButton) {
-			const RECT& sourceRect = player.Renderer().SrcRect();
+			const RECT& sourceRect = projection.source;
 			const POINT neighboringPixels[] = {
 				{at.x - 1, at.y - 1}, {at.x + 1, at.y - 1}, {at.x - 1, at.y + 1}, {at.x + 1, at.y + 1}
 			};
@@ -2770,7 +2756,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		lastNative = at;
 		hover.reset();
 		deliveredHover = at;
-		hoverViewport = player.SrcTracker().InputViewportWindow();
+		hoverViewport = projection.viewport;
 		returning = hoverTransfer = keepSoftwareCursorAtGame = nativeHoverParked = true;
 		relayHoverActive = true;
 		relayFinishDue = GetTickCount64() + 8;
@@ -2927,8 +2913,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		auto& player = ScalingWindow::Get();
 		auto& action = pending.front();
 		hoverTransfer = action.hover;
-		if (action.viewport != player.SrcTracker().InputViewportWindow() || !EqualRect(&action.picture,&player.Renderer().DestRect()) ||
-			!EqualRect(&action.source,&player.Renderer().SrcRect())) { Cancel(); return; }
+		if (!player.InputProjection().Matches({action.picture, action.source, action.viewport})) { Cancel(); return; }
 		// Deliver the last drag coordinate while the button is still held;
 		// sliders and streamed hosts may commit their selection on that move.
 		const size_t last = action.points.size();
@@ -3439,7 +3424,7 @@ void VnProjectedInput::Attach(HWND window) noexcept {
 		// Observe its actual cursor before the presentation covers the game.
 		CURSORINFO initial{sizeof(initial)};
 		if (GetCursorInfo(&initial) && s->GameAt(initial.ptScreenPos) && GetForegroundWindow()==s->source &&
-			PtInRect(&ScalingWindow::Get().Renderer().SrcRect(),initial.ptScreenPos)) {
+			ScalingWindow::Get().InputProjection().InSource(initial.ptScreenPos)) {
 			if (initial.flags & CURSOR_SUPPRESSED) s->touchCursorHidden = true;
 			else {
 				s->lastNative=initial.ptScreenPos;

@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! IB input kernel. Only this module exports C symbols. The native owner
+//! constructs one private, aligned Stream per broker, initializes it before
+//! first use and borrows it exclusively for the duration of each call.
+#![no_std]
+
+mod motion;
+mod stream;
+#[cfg(test)]
+mod tests;
+
+use core::mem::{MaybeUninit, align_of, needs_drop, size_of};
+use motion::{Point, Sample};
+use stream::{Commands, Edge, Epoch, Stamp, Stream};
+
+// The corresponding C++ ABI checks are in VnInputCore.h. The state is
+// opaque, never shared between processes and never copied by the host.
+const _: () = {
+    assert!(size_of::<Stream>() <= 128 && align_of::<Stream>() <= 8 && !needs_drop::<Stream>());
+    assert!(size_of::<Stamp>() == 24 && size_of::<Sample>() == 44);
+    assert!(size_of::<Commands>() == 56 && size_of::<Edge>() == 16);
+};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ib_mouse_init(storage: &mut MaybeUninit<Stream>) {
+    storage.write(Stream::default());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ib_mouse_motion(state: &mut Stream, stamp: Stamp, sample: &Sample) -> u64 {
+    state.on_motion(stamp, *sample)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ib_mouse_button(
+    state: &mut Stream,
+    stamp: Stamp,
+    edge: Edge,
+    held_up: u32,
+) -> Commands {
+    state.on_button(stamp, edge, held_up != 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ib_mouse_raw(
+    state: &mut Stream,
+    stamp: Stamp,
+    value: Point,
+    absolute: u32,
+    up: Edge,
+) -> Commands {
+    state.on_raw(stamp, value, absolute != 0, up)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ib_mouse_advance(state: &mut Stream, stamp: Stamp) -> Commands {
+    state.advance(stamp)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ib_mouse_device(state: &mut Stream, epoch: Epoch, absolute: u32) -> u64 {
+    state.remember_device(epoch, absolute != 0);
+    state.deadline()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ib_mouse_delta(sample: &Sample, raw: Point, measured: u32) -> Point {
+    sample.relative((measured != 0).then_some(raw))
+}

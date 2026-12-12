@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use super::*;
+use stream::{Movement, Route};
+const L: Edge = Edge {
+    message: 0x202,
+    data: 0,
+    physical: Point { x: 321, y: 232 },
+};
+const EPOCH: Epoch = Epoch {
+    layout: 13,
+    physical: 5,
+    unrouted: 53,
+};
+
+fn at(time: u32) -> Stamp {
+    Stamp {
+        now: time as u64 + 123,
+        time,
+        epoch: EPOCH,
+    }
+}
+fn movement(dx: i32) -> Sample {
+    Sample {
+        proposed: Point {
+            x: 321 + dx,
+            y: 232,
+        },
+        before: L.physical,
+        ..Sample::default()
+    }
+}
+fn assert_empty(c: Commands) {
+    assert_eq!(c.movement, Movement::None);
+    assert_eq!(c.release.message, 0);
+}
+
+#[test]
+fn raw_before_hook_keeps_next_motion_behind_release() {
+    let mut s = Stream::default();
+    assert_empty(s.on_raw(at(10), Point::default(), false, L));
+    s.on_motion(at(11), movement(7));
+    assert_empty(s.on_raw(at(11), Point { x: 7, y: 0 }, false, Edge::default()));
+    let up = s.on_button(at(10), L, true);
+    assert_eq!(up.route, Route::ReleaseFirst);
+    assert_empty(up);
+    let m = s.advance(at(19));
+    assert_eq!(m.movement, Movement::Relative);
+    assert_eq!(m.position.x, 7);
+    assert_eq!(m.deadline, 0);
+}
+
+#[test]
+fn hook_before_raw_obeys_the_release_packet() {
+    for moved in [true, false] {
+        let mut s = Stream::default();
+        s.on_motion(at(12), movement(7));
+        assert_eq!(s.on_button(at(13), L, true).route, Route::Consumed);
+        assert_empty(s.advance(at(21)));
+        let up = s.on_raw(
+            at(13),
+            Point {
+                x: if moved { 7 } else { 0 },
+                y: 0,
+            },
+            false,
+            L,
+        );
+        assert_eq!(up.release.message, L.message);
+        assert_eq!(up.release.physical, L.physical);
+        assert_eq!(
+            up.movement,
+            if moved {
+                Movement::Relative
+            } else {
+                Movement::None
+            }
+        );
+        let next = s.advance(at(40));
+        assert_eq!(next.release.message, 0);
+        assert_eq!(
+            next.movement,
+            if moved {
+                Movement::None
+            } else {
+                Movement::Relative
+            }
+        );
+    }
+}
+
+#[test]
+fn missing_counterpart_does_not_synthesize_or_repeat_buttons() {
+    let mut s = Stream::default();
+    s.on_raw(at(1), Point::default(), false, L);
+    assert_empty(s.advance(at(19)));
+    s.on_motion(at(20), movement(5));
+    s.on_button(at(20), L, true);
+    assert_empty(s.advance(at(37)));
+    let first = s.advance(at(38));
+    assert_eq!(first.release.message, L.message);
+    assert_eq!(first.position.x, 5);
+    assert_empty(s.advance(at(100)));
+}
+
+#[test]
+fn new_input_epochs_cannot_replay_old_displacements_or_releases() {
+    for epoch in [
+        Epoch {
+            layout: 14,
+            ..EPOCH
+        },
+        Epoch {
+            physical: 6,
+            ..EPOCH
+        },
+        Epoch {
+            unrouted: 54,
+            ..EPOCH
+        },
+    ] {
+        let mut s = Stream::default();
+        s.on_motion(at(2), movement(20));
+        s.on_button(at(3), L, true);
+        let c = s.advance(Stamp { epoch, ..at(35) });
+        assert_empty(c);
+        assert_eq!(c.deadline, 0);
+    }
+}
+
+#[test]
+fn raw_correction_is_consumed_once() {
+    let mut s = Stream::default();
+    s.on_raw(at(1), Point::default(), false, L);
+    s.on_motion(at(2), movement(450));
+    for t in 2..6 {
+        assert_empty(s.on_raw(at(t), Point { x: 4, y: 0 }, false, Edge::default()));
+    }
+    assert_eq!(s.on_button(at(1), L, true).route, Route::ReleaseFirst);
+    assert_eq!(s.advance(at(22)).position.x, 4);
+}
+
+#[test]
+fn delayed_raw_fallback_and_wraparound_respect_device_time() {
+    let mut s = Stream::default();
+    s.on_motion(
+        Stamp {
+            time: u32::MAX,
+            ..at(1)
+        },
+        movement(5),
+    );
+    let c = s.on_raw(at(1), Point { x: 5, y: 0 }, false, Edge::default());
+    assert_eq!(c.position.x, 5);
+    s.on_raw(
+        Stamp {
+            time: u32::MAX,
+            ..at(2)
+        },
+        Point::default(),
+        false,
+        L,
+    );
+    assert_eq!(s.on_button(at(3), L, true).route, Route::ReleaseFirst);
+    for t in 10..16 {
+        assert_eq!(s.on_motion(at(t), movement(1)), at(10).now + 8);
+    }
+    assert_eq!(s.advance(at(18)).position.x, 6);
+}
+
+#[test]
+fn unrelated_raw_inputs_cannot_confirm_an_edge_or_teleport() {
+    let mut s = Stream::default();
+    let x1 = Edge {
+        message: 0x20c,
+        data: 1 << 16,
+        ..L
+    };
+    let x2 = Edge {
+        data: 2 << 16,
+        ..x1
+    };
+    s.on_raw(at(1), Point::default(), false, x1);
+    assert_eq!(s.on_button(at(1), x2, true).route, Route::Continue);
+    s.on_motion(at(3), movement(3));
+    assert_empty(s.on_raw(at(2), Point { x: 2, y: 0 }, false, Edge::default()));
+    assert_empty(s.on_raw(at(3), Point { x: 70, y: 90 }, true, Edge::default()));
+    let c = s.on_raw(at(3), Point { x: 324, y: 231 }, true, Edge::default());
+    assert_eq!(c.movement, Movement::Absolute);
+    assert_eq!(c.position, Point { x: 324, y: 232 });
+}
+
+#[test]
+fn later_button_drains_earlier_release_exactly_once() {
+    let mut s = Stream::default();
+    s.on_motion(at(2), movement(2));
+    s.on_button(at(3), L, true);
+    let down = Edge {
+        message: 0x201,
+        ..L
+    };
+    let c = s.on_button(at(4), down, false);
+    assert_eq!(c.route, Route::Continue);
+    assert_eq!(c.position.x, 2);
+    assert_eq!(c.release.message, L.message);
+    assert_empty(s.advance(at(30)));
+}
+
+#[test]
+fn placement_and_acceleration_use_physical_origins() {
+    let sample = Sample {
+        before: Point { x: 860, y: 550 },
+        placements: [L.physical; 3],
+        valid: 1,
+        ..movement(9)
+    };
+    for raw in [None, Some(Point { x: 4, y: 0 })] {
+        assert_eq!(sample.relative(raw), Point { x: 9, y: 0 });
+    }
+    assert_eq!(movement(8).relative(Some(Point { x: 3, y: 0 })).x, 8);
+    let extreme = Sample {
+        before: Point {
+            x: i32::MIN,
+            y: i32::MAX,
+        },
+        proposed: Point {
+            x: i32::MAX,
+            y: i32::MIN,
+        },
+        ..Sample::default()
+    };
+    assert_eq!(
+        extreme.relative(None),
+        Point {
+            x: i32::MAX,
+            y: i32::MIN
+        }
+    );
+}
+
+#[test]
+fn arrival_orders_never_create_extra_releases() {
+    // Exhaust every length-six sequence including double taps, timeouts,
+    // layout changes, absolute packets and unmatched releases.
+    for mut code in 0..7u32.pow(6) {
+        let mut s = Stream::default();
+        let mut epoch = EPOCH;
+        let (mut hooks, mut delivered) = (0, 0);
+        for i in 0..6 {
+            let stamp = Stamp { epoch, ..at(i * 4) };
+            let action = code % 7;
+            code /= 7;
+            let c = match action {
+                0 => {
+                    s.on_motion(stamp, movement(2));
+                    continue;
+                }
+                1 => s.on_raw(stamp, Point::default(), false, L),
+                2 => {
+                    hooks += 1;
+                    let c = s.on_button(stamp, L, true);
+                    if c.route != Route::Consumed {
+                        delivered += 1;
+                    }
+                    c
+                }
+                3 => s.on_raw(stamp, Point { x: 323, y: 232 }, true, Edge::default()),
+                4 => s.on_button(
+                    stamp,
+                    Edge {
+                        message: 0x201,
+                        ..L
+                    },
+                    false,
+                ),
+                5 => {
+                    epoch.layout += 1;
+                    hooks = 0;
+                    delivered = 0;
+                    continue;
+                }
+                _ => s.advance(stamp),
+            };
+            delivered += u32::from(c.release.message != 0);
+            assert!(delivered <= hooks);
+        }
+        let c = s.advance(Stamp { epoch, ..at(64) });
+        delivered += u32::from(c.release.message != 0);
+        assert!(delivered <= hooks);
+        assert_eq!(c.deadline, 0);
+    }
+}
