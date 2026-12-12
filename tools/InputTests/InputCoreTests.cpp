@@ -166,9 +166,12 @@ void TestLayout() {
 
 void TestBacklog() {
 	ReportChannel channel;
+	const auto initial = channel.ReadTicket();
+	Check(!channel.IsSettled(0) && channel.IsSettled(initial), "direct press requires a published view");
 	for (int i = 1; i <= 100000; ++i)
 		Check(channel.Push(Event(WM_MOUSEMOVE, i), false, true), "hover backlog");
 	Check(channel.Waiting() == 2, "retain entry and newest hover");
+	Check(!channel.IsSettled(initial), "motion invalidates a direct press ticket");
 	Check(channel.Push(Event(WM_LBUTTONDOWN, 100000), false, false), "press admitted");
 	Check(channel.Push(Event(WM_LBUTTONUP, 100000), true, false), "release admitted");
 	Report event{};
@@ -176,6 +179,8 @@ void TestBacklog() {
 	Check(channel.Read(event) && event.position.x == 100000, "latest hover");
 	Check(channel.Read(event) && event.message == WM_LBUTTONDOWN, "press after motion");
 	Check(channel.Read(event) && event.message == WM_LBUTTONUP && !channel.Read(event), "exactly one release");
+	Check(!channel.IsSettled(initial) && channel.IsSettled(channel.ReadTicket()),
+		"an empty channel cannot validate a stale hover");
 
 	for (unsigned i = 0; i < ReportChannel::Capacity - ReportChannel::ReleaseSlots; ++i)
 		Check(channel.Push(Event(WM_MOUSEWHEEL, 5), false, false), "ordered wheel");

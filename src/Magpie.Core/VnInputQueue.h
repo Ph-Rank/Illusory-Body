@@ -28,6 +28,17 @@ public:
 		return _written.load(std::memory_order_relaxed) - _seen.load(std::memory_order_acquire);
 	}
 
+	// Only the consumer can attest that a particular view reflects a drained
+	// queue. A later enqueue invalidates that view even if the consumer has
+	// already fetched the new item into its private backlog.
+	uint64_t ReadTicket() const noexcept {
+		return uint64_t(_seen.load(std::memory_order_relaxed)) + 1;
+	}
+	bool IsSettled(uint64_t ticket) const noexcept {
+		return ticket != 0 && ticket == uint64_t(_written.load(std::memory_order_relaxed)) + 1 &&
+			Waiting() == 0;
+	}
+
 	bool Push(const Report& event, bool release, bool hovering) noexcept {
 		const auto next = _written.load(std::memory_order_relaxed);
 		const auto waiting = next - _seen.load(std::memory_order_acquire);

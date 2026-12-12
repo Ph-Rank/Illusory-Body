@@ -16,7 +16,7 @@
 
 namespace Magpie {
 namespace {
-constexpr uint32_t Protocol = 0x56524C60;
+constexpr uint32_t Protocol = 0x56524C61;
 constexpr size_t ButtonReserve = 4;
 constexpr size_t EchoCapacity = 16;
 constexpr ULONGLONG Lease = 110;
@@ -69,6 +69,7 @@ struct SharedView {
 	std::atomic<HWND> guard = nullptr, toolbar = nullptr;
 	std::atomic<DWORD> layout = 0;
 	std::atomic<bool> active = false;
+	std::atomic<uint64_t> nativePressTicket = 0;
 	std::atomic<bool> hasParkedPointer = false, parkedDragging = false;
 	std::atomic<LONG> parkedNativeX = 0, parkedNativeY = 0, parkedVisualX = 0, parkedVisualY = 0;
 };
@@ -969,7 +970,8 @@ struct Broker {
 				slot.guard, slot.toolbar, state.time, slot.layout, slot.active, {}};
 			if (slot.hasParkedPointer) {
 				view.parked = VnPointerRelay::ParkedPosition{
-					{slot.parkedNativeX, slot.parkedNativeY}, {slot.parkedVisualX, slot.parkedVisualY}, slot.parkedDragging};
+					{slot.parkedNativeX, slot.parkedNativeY}, {slot.parkedVisualX, slot.parkedVisualY}, slot.parkedDragging,
+					slot.nativePressTicket};
 			}
 			std::atomic_thread_fence(std::memory_order_acquire);
 			if (revision == state.published.load(std::memory_order_relaxed) && view.layout == state.layout &&
@@ -1056,7 +1058,17 @@ struct Broker {
 	}
 
 	bool CanPassOriginalButton(UINT message, WORD mouseData, POINT physical, POINT visual,
-		const View& view, bool release) const noexcept {
+		const View& view, bool release, bool local) const noexcept {
+		if (local) {
+			// Only a physical down on the last confirmed, idle game pixel.
+			// Do not let a delayed hover, an unrelated capture or a pointer
+			// handoff turn into a native click at a different location.
+			const auto& parked = view.parked;
+			if (release || !parked || parked->dragging || !localCursorMaskUntil || !state.localGameCursorMasked ||
+				!state.channel.IsSettled(parked->nativePressTicket) || !SamePoint(visual, parked->visual) ||
+				!SamePoint(physical, parked->native) || localStream.Deadline() || pendingPress ||
+				pendingRelease || pendingReturn || nativeButtons.Busy()) return false;
+		}
 		const auto native = ConfirmedNativePoint(visual, view, release);
 		if (!native || !SamePoint(*native, physical)) return false;
 
@@ -1067,7 +1079,7 @@ struct Broker {
 
 		const HWND target = WindowFromPoint(physical);
 		GUITHREADINFO game{sizeof(game)};
-		return GetGUIThreadInfo(0, &game) && (!game.hwndCapture || OwnsGameWindow(game.hwndCapture)) &&
+		return GetGUIThreadInfo(0, &game) && (!game.hwndCapture || (!local && OwnsGameWindow(game.hwndCapture))) &&
 			(OwnsGameWindow(target) || (release && target == view.guard && game.hwndCapture)) &&
 			GetForegroundWindow() == state.game;
 	}
@@ -1641,7 +1653,7 @@ struct Broker {
 	}
 
 	bool QueueLogicalInput(UINT message, DWORD data, POINT proposed, POINT physical,
-		const View& view, ULONGLONG now, bool local) noexcept {
+		const View& view, ULONGLONG now, bool local, bool inPhysicalHook = false) noexcept {
 		const WORD mouseData = HIWORD(data);
 		auto& pointer = local ? lastLocal : lastRemote;
 
@@ -1691,11 +1703,11 @@ struct Broker {
 			const auto native = ConfirmedNativePoint(logical, view, false);
 			if (native && ((local && localCursorMaskUntil) || CursorSuppressedAt(*native))) return true;
 		}
-		// Keep local transitions in the same queue as movement. Passing a
-		// physical button here would let the next motion change the game hit
-		// region before Windows finishes dispatching the button.
-		const bool originalButton = !local && !waiting &&
-			((down && !held && !state.buttonToRelease) || up) && CanPassOriginalButton(message, mouseData, physical, logical, view, up);
+		// A direct press still enters the ordered report stream. Its release
+		// and any drag motion keep the same owner as a relayed button.
+		const bool originalButton = !waiting && (!local || (inPhysicalHook && down)) &&
+			((down && !held && !state.buttonToRelease) || up) &&
+			CanPassOriginalButton(message, mouseData, physical, logical, view, up, local);
 		if (originalButton && down) {
 			state.buttonToRelease.store(MAKELONG(message, mouseData), std::memory_order_release);
 		}
@@ -1958,7 +1970,8 @@ struct Broker {
 				QueueLogicalInput(WM_MOUSEMOVE, 0, mouse.pt, mouse.pt, view, now, true);
 			}
 			if (!lastLocal) return std::nullopt;
-			return QueueLogicalInput(message, mouse.mouseData, *lastLocal, mouse.pt, view, now, true);
+			const bool settled = !recovered && commands.movement == InputCore::Movement::None && !commands.release.message;
+			return QueueLogicalInput(message, mouse.mouseData, *lastLocal, mouse.pt, view, now, true, settled);
 		}
 		if (!lastLocal) {
 			const auto& parked = view.parked;
@@ -2182,6 +2195,10 @@ bool VnPointerRelay::MatchesProjection(const Report& report, const VnProjection&
 		state.projection.Matches(projection);
 }
 
+uint64_t VnPointerRelay::ReadTicket() const noexcept {
+	return _state->shared->channel.ReadTicket();
+}
+
 void VnPointerRelay::Publish(const VnProjection& projection, const RECT& revealArea,
 	HWND guard, HWND toolbar, bool active, std::optional<ParkedPosition> parked) noexcept {
 	const RECT& picture = projection.picture;
@@ -2197,7 +2214,8 @@ void VnPointerRelay::Publish(const VnProjection& projection, const RECT& revealA
 		previous->parked.has_value() == parked.has_value() && (!parked ||
 			(previous->parked->native.x == parked->native.x && previous->parked->native.y == parked->native.y &&
 			 previous->parked->visual.x == parked->visual.x && previous->parked->visual.y == parked->visual.y &&
-			 previous->parked->dragging == parked->dragging))) {
+			 previous->parked->dragging == parked->dragging &&
+			 previous->parked->nativePressTicket == parked->nativePressTicket))) {
 		map.time.store(now, std::memory_order_release);
 		return;
 	}
@@ -2224,6 +2242,7 @@ void VnPointerRelay::Publish(const VnProjection& projection, const RECT& revealA
 		slot.parkedVisualX = parked->visual.x;
 		slot.parkedVisualY = parked->visual.y;
 		slot.parkedDragging = parked->dragging;
+		slot.nativePressTicket = parked->nativePressTicket;
 	}
 	map.time.store(now, std::memory_order_relaxed);
 	map.layout.store(revision, std::memory_order_release);

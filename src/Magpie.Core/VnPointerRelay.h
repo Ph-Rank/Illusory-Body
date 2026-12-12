@@ -53,6 +53,7 @@ public:
 	struct ParkedPosition {
 		POINT native{}, visual{};
 		bool dragging = false;
+		uint64_t nativePressTicket = 0;
 	};
 
 	struct CommittedMove {
@@ -77,6 +78,7 @@ public:
 	VnPointerRelay(const VnPointerRelay&) = delete;
 	VnPointerRelay& operator=(const VnPointerRelay&) = delete;
 
+	uint64_t ReadTicket() const noexcept;
 	void Publish(const VnProjection& projection, const RECT& revealArea,
 		HWND guard, HWND toolbar, bool active, std::optional<ParkedPosition> parked) noexcept;
 	bool MatchesProjection(const Report& report, const VnProjection& projection) const noexcept;

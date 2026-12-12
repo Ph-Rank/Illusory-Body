@@ -2115,11 +2115,15 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		const bool allowed = RelayAllowed();
 		const bool parked = allowed && (touchInRange || pointerSession.IsNative()) && nativeHoverParked &&
 			(pointerSession.Pressed() || (pointerSession.Hovering() && relayedInput.empty() && !relayDelivery && !nativeButton && !restoring));
+		const bool directPress = parked && pointerSession.IsNative() && !pointerSession.Pressed() &&
+			!pointerSession.Draining() && !relayPointerReturn && pending.empty() && !tracking &&
+			!relayPressReady && relayTakeoverStarted == std::chrono::steady_clock::time_point{} && !touchInRange;
 		// A game that owns a press keeps receiving motion through the hidden toolbar area.
 		const RECT revealArea = pointerSession.Pressed() ? RECT{} : player.PlayerToolbarRevealArea(projection.picture);
 		relay->Publish(projection, revealArea, guard.get(), player.VisiblePlayerToolbar(),
 			receiverLeave || allowed,
-			parked ? std::optional{VnPointerRelay::ParkedPosition{lastNative, lastVisual, pointerSession.Pressed()}} : std::nullopt);
+			parked ? std::optional{VnPointerRelay::ParkedPosition{lastNative, lastVisual,
+				pointerSession.Pressed(), directPress ? relay->ReadTicket() : 0}} : std::nullopt);
 		const bool ready = relay->Ready();
 		if (ready && !relayAdvertised) relayAdvertised = SetPropW(window, RelayReadyProperty, reinterpret_cast<HANDLE>(1)) != FALSE;
 		if (!ready && std::exchange(relayAdvertised, false)) RemovePropW(window, RelayReadyProperty);
@@ -2546,13 +2550,16 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			}
 		}
 		if (pointerSession.Draining()) {
-			// Only a subsequent placement competes with the released pixel.
-			// A stationary pointer needs no timer, even for permanent capture.
-			if (relayedInput.empty() && pointerSession.IsNative()) return true;
 			bool captured = false;
 			if (!ReadGameCapture(captured)) { Cancel(); return true; }
 			pointerSession.Observe(captured, InputClockMs());
-			if (pointerSession.Draining()) { Schedule(2); return true; }
+			if (pointerSession.Draining()) {
+				// Publish a fresh idle ticket after a stationary release. New
+				// input wakes the relay immediately, independent of this timer.
+				Schedule(relayedInput.empty() && pointerSession.IsNative() ? 8 : 2);
+				return true;
+			}
+			if (relayedInput.empty() && pointerSession.IsNative()) PublishRelay();
 		}
 		if (relayedInput.empty()) {
 			if (pointerSession.IsNative() && pointerSession.Hovering() && !pointerSession.Pressed() && pending.empty() && !tracking) {
@@ -2668,10 +2675,11 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			}
 			relayedInput.pop_front();
 			relayPressReady = 0;
-			if (!pointerSession.BeginPress(true) || !pointerSession.ConfirmPress()) {
+			if (!pointerSession.BeginPress(!report.localMouse) || !pointerSession.ConfirmPress()) {
 				Cancel();
 				return true;
 			}
+			if (report.localMouse) localPressHits.Remember(at, GetTickCount64() + PressHitLifetime);
 			nativeButton = *button;
 			relayFinishDue = GetTickCount64() + 8;
 			PublishRelay();
