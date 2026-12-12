@@ -332,6 +332,7 @@ void CursorManager::_ReliableSetCursorPos(POINT pos) const noexcept {
 }
 
 winrt::fire_and_forget CursorManager::_SrcHitTestAsync(POINT screenPos) noexcept {
+	const auto dispatcher = ScalingWindow::Dispatcher();
 	const uint32_t runId = ScalingWindow::RunId();
 	const uint32_t id = _nextHitTestId++;
 	const HWND hwndSrc = ScalingWindow::Get().SrcTracker().Handle();
@@ -340,7 +341,7 @@ winrt::fire_and_forget CursorManager::_SrcHitTestAsync(POINT screenPos) noexcept
 
 	const int16_t area = Win32Helper::AdvancedWindowHitTest(hwndSrc, screenPos, 100);
 
-	co_await ScalingWindow::Get().Dispatcher();
+	if (!(co_await dispatcher)) co_return;
 
 	if (runId != ScalingWindow::RunId() || id <= _lastCompletedHitTestId) {
 		co_return;

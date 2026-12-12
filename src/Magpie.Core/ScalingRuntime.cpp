@@ -4,47 +4,26 @@
 #include "Logger.h"
 #include "ScalingWindow.h"
 #include "Win32Helper.h"
-#include <dispatcherqueue.h>
+#include "StaDispatcher.h"
 
 namespace Magpie {
 
-ScalingRuntime::ScalingRuntime() : _scalingThread(&ScalingRuntime::_ScalingThreadProc, this) {
+ScalingRuntime::ScalingRuntime() {
+	if (!_link.Initialize()) {
+		_link.Close();
+		Logger::Get().Win32Error("Create scaling thread events");
+		return;
+	}
+	_scalingThread = std::thread(&ScalingRuntime::_ScalingThreadProc, this);
 }
 
 ScalingRuntime::~ScalingRuntime() {
-	_closing.store(true, std::memory_order_release);
-	if (_scalingThread.joinable()) {
-		const HANDLE hScalingThread = _scalingThread.native_handle();
-
-		if (!wil::handle_wait(hScalingThread, 0)) {
-			const DWORD threadId = GetThreadId(hScalingThread);
-			// 持续尝试直到 _scalingThread 创建了消息队列
-			while (!PostThreadMessage(threadId, WM_QUIT, 0, 0)) {
-				if (wil::handle_wait(hScalingThread, 1)) {
-					break;
-				}
-			}
-
-			// 等待缩放线程退出，在此期间必须处理消息队列，否则缩放线程调用
-			// SetWindowLongPtr 会导致死锁
-			while (true) {
-				MSG msg;
-				while (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE)) {
-					TranslateMessage(&msg);
-					DispatchMessage(&msg);
-				}
-
-				if (MsgWaitForMultipleObjectsEx(1, &hScalingThread,
-					INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0) {
-					// WAIT_OBJECT_0 表示缩放线程已退出
-					// WAIT_OBJECT_0 + 1 表示有新消息
-					break;
-				}
-			}
-		}
-		
-		_scalingThread.join();
+	_link.Close();
+	if (!_scalingThread.joinable()) return;
+	if (!WaitForScalingThread(_scalingThread.native_handle())) {
+		Logger::Get().Win32Error("Wait for scaling thread");
 	}
+	_scalingThread.join();
 }
 
 bool ScalingRuntime::Start(HWND hwndSrc, ScalingOptions&& options, bool force) {
@@ -53,14 +32,21 @@ bool ScalingRuntime::Start(HWND hwndSrc, ScalingOptions&& options, bool force) {
 		ScalingWindow& scalingWindow = ScalingWindow::Get();
 		// A cancelled start must not tear down its replacement. The player
 		// also needs a terminal reply if admission failed after enqueueing.
-		if (feedback && feedback->Cancelled()) return;
+		const auto abandoned = [&] {
+			if (_link.Closing()) {
+				if (feedback) feedback->Finished();
+				return true;
+			}
+			return feedback && feedback->Cancelled();
+		};
+		if (abandoned()) return;
 		if ((scalingWindow && !force) || (feedback && !feedback->MatchesSource(hwndSrc))) {
 			if (feedback) feedback->Failed(ScalingError::InvalidSourceWindow);
 			return;
 		}
 
 		scalingWindow.Stop();
-		if (feedback && feedback->Cancelled()) return;
+		if (abandoned()) return;
 
 		// 初始化时视为处于缩放状态
 		_State(ScalingState::Scaling);
@@ -162,31 +148,6 @@ static std::optional<bool> IsSrcRepositioning(const SrcTracker& source, UINT tim
 	return bool(guiThreadInfo.flags & GUI_INMOVESIZE);
 }
 
-bool ScalingRuntime::_InitializeDispatcher() noexcept {
-	// Every failure must release callers waiting for initialization. A null
-	// queue denotes a failed startup and is never used to dispatch commands.
-	const auto publish = wil::scope_exit([this] {
-		_dispatcherInitialized.store(true, std::memory_order_release);
-		_dispatcherInitialized.notify_all();
-	});
-	try {
-		winrt::init_apartment(winrt::apartment_type::single_threaded);
-		winrt::DispatcherQueueController dqc{ nullptr };
-		winrt::check_hresult(CreateDispatcherQueueController(
-			DispatcherQueueOptions{
-				.dwSize = sizeof(DispatcherQueueOptions),
-				.threadType = DQTYPE_THREAD_CURRENT
-			},
-			(PDISPATCHERQUEUECONTROLLER*)winrt::put_abi(dqc)
-		));
-		_dispatcher = dqc.DispatcherQueue();
-		return bool(_dispatcher);
-	} catch (const winrt::hresult_error& e) {
-		Logger::Get().ComError("Initialize scaling dispatcher", e.code());
-		return false;
-	}
-}
-
 void ScalingRuntime::_ScalingThreadProc() noexcept {
 	using namespace std::chrono;
 
@@ -194,10 +155,24 @@ void ScalingRuntime::_ScalingThreadProc() noexcept {
 	SetThreadDescription(GetCurrentThread(), L"Magpie-缩放线程");
 #endif
 
-	if (!_InitializeDispatcher()) return;
-
+	if (_link.Closing()) return;
+	StaDispatcher dispatcher;
+	if (const HRESULT hr = dispatcher.Start(_dispatcher); FAILED(hr)) {
+		_link.Close();
+		Logger::Get().ComError("Initialize scaling dispatcher", hr);
+		return;
+	}
 	ScalingWindow& scalingWindow = ScalingWindow::Get();
 	ScalingWindow::Dispatcher(_dispatcher);
+	const auto retire = wil::scope_exit([&] {
+		_link.Close();
+		scalingWindow.Stop();
+		if (const HRESULT hr = dispatcher.Shutdown(); FAILED(hr)) {
+			Logger::Get().ComError("Shut down scaling dispatcher", hr);
+		}
+		ScalingWindow::Dispatcher(nullptr);
+	});
+	if (!_link.Publish()) return;
 
 	// Give ready input a turn before either kind of frame. An animated source
 	// can post render messages often enough to bypass the periodic render path.
@@ -211,12 +186,11 @@ void ScalingRuntime::_ScalingThreadProc() noexcept {
 
 	time_point<steady_clock> lastRenderTime;
 
-	MSG msg;
-	while (true) {
+	MSG msg{};
+	while (!_link.Closing()) {
 		unsigned dispatchedMessages = 0;
-		while (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE)) {
-			if (msg.message == WM_QUIT) {
-				scalingWindow.Stop();
+		while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+			if (msg.message == WM_QUIT || _link.Closing()) {
 				return;
 			} else if (msg.message == CommonSharedConstants::WM_FRONTEND_RENDER &&
 				msg.hwnd == scalingWindow.Handle()) {
@@ -234,6 +208,8 @@ void ScalingRuntime::_ScalingThreadProc() noexcept {
 			}
 		}
 
+		if (_link.Closing()) return;
+		ScalingWake wake;
 		if (scalingWindow) {
 			_State(ScalingState::Scaling);
 
@@ -260,16 +236,11 @@ void ScalingRuntime::_ScalingThreadProc() noexcept {
 			const DWORD restMs = DWORD((rest.count() + ratio - 1) / ratio);
 			// Meet input deadlines on this STA without enabling a process-wide
 			// timer period or changing the renderer's wake cadence.
-			const HANDLE inputTimer = scalingWindow._projectedInput.InputTimer();
-			scalingWindow._projectedInput.UpdateRelay();
-			const HANDLE relayEvent = scalingWindow._projectedInput.RelayEvent();
-			HANDLE waits[2]{};
-			DWORD count = 0;
-			if (inputTimer) waits[count++] = inputTimer;
-			if (relayEvent) waits[count++] = relayEvent;
-			const DWORD woke = MsgWaitForMultipleObjectsEx(count, waits, restMs, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-			if (inputTimer && woke == WAIT_OBJECT_0) scalingWindow._projectedInput.Tick();
-			if (relayEvent && woke == WAIT_OBJECT_0 + (inputTimer ? 1 : 0)) scalingWindow._projectedInput.ReadRelay();
+			auto& input = scalingWindow._projectedInput;
+			input.UpdateRelay();
+			wake = _link.Wait(restMs, input.InputTimer(), input.RelayEvent());
+			if (wake == ScalingWake::Timer) input.Tick();
+			else if (wake == ScalingWake::Relay) input.ReadRelay();
 		} else if (scalingWindow.IsSrcRepositioning()) {
 			std::optional<bool> repositioning =
 				IsSrcRepositioning(scalingWindow.SrcTracker(), scalingWindow.Options().sourceStartupTimeoutMs);
@@ -277,40 +248,41 @@ void ScalingRuntime::_ScalingThreadProc() noexcept {
 				if (*repositioning) {
 					// 等待调整完成
 					_State(ScalingState::Waiting);
-					MsgWaitForMultipleObjectsEx(0, nullptr, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+					wake = _link.Wait(10);
 				} else {
 					// 重新缩放。初始化时视为处于缩放状态
 					_State(ScalingState::Scaling);
-					ScalingWindow::Get().RestartAfterSrcRepositioned();
+					if (!_link.Closing()) scalingWindow.RestartAfterSrcRepositioned();
+					continue;
 				}
 			} else {
 				// 取消缩放
-				ScalingWindow::Get().CleanAfterSrcRepositioned();
+				scalingWindow.CleanAfterSrcRepositioned();
 				_State(ScalingState::Idle);
+				continue;
 			}
 		} else {
 			_State(ScalingState::Idle);
 			lastRenderTime = {};
-			WaitMessage();
+			wake = _link.Wait(INFINITE);
+		}
+		if (wake == ScalingWake::Stop) return;
+		if (wake == ScalingWake::Failure) {
+			Logger::Get().Win32Error("Wait for scaling events");
+			return;
 		}
 	}
 }
 
 bool ScalingRuntime::_TryEnqueue(const winrt::DispatcherQueueHandler& handler) noexcept {
-	if (_closing.load(std::memory_order_acquire)) return false;
-	const auto& dispatcher = _Dispatcher();
-	if (!dispatcher) return false;
+	constexpr DWORD startupTimeoutMs = 15'000;
+	if (!_scalingThread.joinable() || !_link.Ready(_scalingThread.native_handle(), startupTimeoutMs)) return false;
 	try {
-		return dispatcher.TryEnqueue(handler);
+		return _dispatcher.TryEnqueue(handler);
 	} catch (const winrt::hresult_error& e) {
 		Logger::Get().ComError("Queue scaling command", e.code());
 		return false;
 	}
-}
-
-const winrt::DispatcherQueue& ScalingRuntime::_Dispatcher() noexcept {
-	_dispatcherInitialized.wait(false, std::memory_order_acquire);
-	return _dispatcher;
 }
 
 void ScalingRuntime::_State(ScalingState value) {

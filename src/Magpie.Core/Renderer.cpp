@@ -36,7 +36,7 @@
 #endif
 #include <d3dkmthk.h>
 #include <future>
-#include <dispatcherqueue.h>
+#include "StaDispatcher.h"
 
 namespace Magpie {
 
@@ -1291,10 +1291,9 @@ void Renderer::_BackendThreadProc() noexcept {
 	SetThreadDescription(GetCurrentThread(), L"Magpie-缩放后端线程");
 #endif
 
-	try {
-		winrt::init_apartment(winrt::apartment_type::single_threaded);
-	} catch (const winrt::hresult_error& error) {
-		Logger::Get().ComError("Initialize the renderer apartment", error.code());
+	StaDispatcher dispatcher;
+	if (const HRESULT hr = dispatcher.Start(_backendThreadDispatcher); FAILED(hr)) {
+		Logger::Get().ComError("Initialize the renderer dispatcher", hr);
 		_backendLink.Publish(std::nullopt);
 		return;
 	}
@@ -1311,7 +1310,7 @@ void Renderer::_BackendThreadProc() noexcept {
 	}
 	Logger::Get().Info("Backend texture and capture are ready");
 
-	auto se = wil::scope_exit([this] {
+	auto se = wil::scope_exit([this, &dispatcher] {
 		_jobs.Close();
 		// Service accepted coroutines. A rejected dispatcher switch can also
 		// finish on a pool thread, so do not depend on one last window message.
@@ -1321,6 +1320,12 @@ void Renderer::_BackendThreadProc() noexcept {
 			while (_jobs.Pending() && PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
 				DispatchMessage(&msg);
 			}
+		}
+
+		// Queued resize and capture calls still borrow the frame source.
+		// Retire the dispatcher on this STA before releasing those resources.
+		if (const HRESULT hr = dispatcher.Shutdown(); FAILED(hr)) {
+			Logger::Get().ComError("Shut down renderer dispatcher", hr);
 		}
 
 		// 不能在前端线程释放
@@ -1481,24 +1486,6 @@ void Renderer::_BackendThreadProc() noexcept {
 }
 
 std::optional<HANDLE> Renderer::_InitBackend() noexcept {
-	// 创建 DispatcherQueue
-	{
-		winrt::Windows::System::DispatcherQueueController dqc{ nullptr };
-		HRESULT hr = CreateDispatcherQueueController(
-			DispatcherQueueOptions{
-				.dwSize = sizeof(DispatcherQueueOptions),
-				.threadType = DQTYPE_THREAD_CURRENT
-			},
-			(PDISPATCHERQUEUECONTROLLER*)winrt::put_abi(dqc)
-		);
-		if (FAILED(hr)) {
-			Logger::Get().ComError("CreateDispatcherQueueController 失败", hr);
-			return std::nullopt;
-		}
-
-		_backendThreadDispatcher = dqc.DispatcherQueue();
-	}
-
 	if (!_backendResources.Initialize(false)) {
 		return std::nullopt;
 	}

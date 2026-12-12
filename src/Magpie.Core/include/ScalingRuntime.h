@@ -1,6 +1,7 @@
 #pragma once
 #include "CaptureSnapshot.h"
 #include "Event.h"
+#include "ScalingThreadLink.h"
 
 namespace Magpie {
 
@@ -39,18 +40,14 @@ public:
 	MultithreadEvent<ScalingState> StateChanged;
 
 private:
-	bool _InitializeDispatcher() noexcept;
 	void _ScalingThreadProc() noexcept;
 
-	// 确保 _dispatcher 完成初始化
-	const winrt::DispatcherQueue& _Dispatcher() noexcept;
 	bool _TryEnqueue(const winrt::DispatcherQueueHandler& handler) noexcept;
 
 	void _State(ScalingState value);
 
 	winrt::DispatcherQueue _dispatcher{ nullptr };
-	std::atomic<bool> _dispatcherInitialized = false;
-	std::atomic<bool> _closing = false;
+	ScalingThreadLink _link;
 	std::atomic<ScalingState> _state = ScalingState::Idle;
 
 	// Start the worker last. It publishes the dispatcher and initial state

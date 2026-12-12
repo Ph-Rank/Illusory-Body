@@ -2615,6 +2615,7 @@ winrt::fire_and_forget ScalingWindow::_UpdateFocusStateAsync() noexcept {
 					SetWindowPos(Handle(), HWND_TOP, 0, 0, 0, 0, SWP_NO_ACTIVATE_MOVE_SIZE);
 				}
 			} else {
+				const auto dispatcher = ScalingWindow::Dispatcher();
 				const uint32_t runId = ScalingWindow::RunId();
 				bool isInBackground = false;
 
@@ -2644,7 +2645,7 @@ winrt::fire_and_forget ScalingWindow::_UpdateFocusStateAsync() noexcept {
 				}
 
 				if (isInBackground) {
-					co_await ScalingWindow::Get().Dispatcher();
+					if (!(co_await dispatcher)) co_return;
 
 					// 等待时源窗口重新回到前台了应放弃后续操作
 					if (runId != ScalingWindow::RunId() || _srcTracker.IsFocused()) {

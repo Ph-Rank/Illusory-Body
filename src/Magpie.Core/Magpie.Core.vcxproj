@@ -104,6 +104,7 @@
     <ClInclude Include="include\VnPlayerLanguage.h" />
     <ClInclude Include="include\OutputAlignment.h" />
     <ClInclude Include="include\ScalingRuntime.h" />
+    <ClInclude Include="include\ScalingThreadLink.h" />
     <ClInclude Include="include\Win32Helper.h" />
     <ClInclude Include="include\BaseWindow.h" />
     <ClInclude Include="include\WindowHelper.h" />
@@ -116,6 +117,7 @@
     <ClInclude Include="ScalingWindow.h" />
     <ClInclude Include="SrcTracker.h" />
     <ClInclude Include="RenderThreadLink.h" />
+    <ClInclude Include="StaDispatcher.h" />
     <ClInclude Include="StepTimer.h" />
     <ClInclude Include="AdaptivePresenter.h" />
     <ClInclude Include="TextureHelper.h" />
