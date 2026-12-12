@@ -5,6 +5,7 @@
 #include "PlaybackSession.h"
 #include "include/ScalingFeedback.h"
 #include "VnInputQueue.h"
+#include "VnNativeDelivery.h"
 #include "VnProjection.h"
 #include <cstdio>
 #include <cstdlib>
@@ -232,6 +233,76 @@ void TestBacklog() {
 	Check(inbox.empty(), "inbox drained");
 }
 
+void TestNativeDelivery() {
+	using Step = NativeDelivery::Step;
+	NativeDelivery::Request request;
+	request.position = {-17, 117};
+	request.moveFrom = POINT{-21, 116};
+	request.unroutedHardwareSequence = 0;
+	Check(NativeDelivery::MatchesPixel(request, *request.moveFrom, true, true), "pending move at origin");
+	Check(!NativeDelivery::MatchesPixel(request, *request.moveFrom, false, true), "edge cannot use origin");
+	Check(NativeDelivery::MatchesPixel(request, request.position, false, true), "edge at exact target");
+	Check(!NativeDelivery::MatchesPixel(request, request.position, true, false), "mask retired");
+	Check(!NativeDelivery::MatchesPixel(request, {-18,117}, true, true), "unrelated mouse movement");
+	request.unroutedHardwareSequence.reset();
+	Check(!NativeDelivery::MatchesPixel(request, request.position, true, true), "remote cannot order a masked move");
+	request.unroutedHardwareSequence = 17;
+	NativeDelivery motion{request, 0, 1};
+	Check(motion.Inspect(1, WM_MOUSEMOVE, 0) == Step::Complete, "moving without a click");
+	Check(!motion.CanSendRelease(10), "motion is never a release");
+
+	request.nativePress = true;
+	request.message = WM_XBUTTONDOWN;
+	request.buttonData = XBUTTON2;
+	const DWORD activity = MAKELONG(WM_XBUTTONDOWN, XBUTTON2);
+	NativeDelivery down{request, activity, 2};
+	Check(down.Inspect(2, WM_MOUSEMOVE, 0) == Step::MoveBeforeEdge, "prefix does not acknowledge down");
+	Check(down.Inspect(2, WM_XBUTTONDOWN, XBUTTON1) == Step::Reject, "different button rejected");
+	Check(down.Inspect(2, WM_XBUTTONDOWN, XBUTTON2) == Step::Complete, "press received");
+	down.passedHook = true;
+	Check(down.Inspect(2, WM_XBUTTONDOWN, XBUTTON2) == Step::Reject && !down.CanSendRelease(30), "no duplicate press");
+
+	request.nativePress = false;
+	request.message = WM_XBUTTONUP;
+	NativeDelivery up{request, activity};
+	Check(up.CanSendRelease(1) && up.Inspect(0, WM_XBUTTONUP, XBUTTON2) == Step::Reject, "unarmed release");
+	up.SubmittedRelease(3, 1);
+	Check(!up.CanSendRelease(10) && up.CanSendRelease(11), "wait for original up");
+	up.SubmittedRelease(4, 11);
+	Check(!up.CanSendRelease(90) && up.Inspect(3, WM_XBUTTONUP, XBUTTON2) == Step::Reject, "retired first tag");
+	Check(up.Inspect(4, WM_XBUTTONUP, XBUTTON2) == Step::Complete, "retried up");
+	request.originalRelease = true;
+	Check(!NativeDelivery{request, activity}.CanSendRelease(1), "no second up after a physical release");
+
+	const auto follows = [](Report move, Report edge) {
+		ReportInbox inbox;
+		Check(inbox.Push(move, false) && inbox.Push(edge, false), "queue adjacent reports");
+		const auto* next = inbox.FollowingLocalEdge();
+		Check(inbox.front().message == move.message, "inspection must not consume");
+		inbox.pop_front();
+		return next && next == &inbox.front();
+	};
+	const auto move = Event(WM_MOUSEMOVE, 9);
+	for (UINT message : { WM_LBUTTONDOWN, WM_LBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP }) {
+		const auto edge = Event(message, 9);
+		Check(follows(move, edge), "same-pixel motion and edge");
+		for (int field = 0; field < 7; ++field) {
+			auto other = edge;
+			switch (field) {
+			case 0: ++other.layout; break;
+			case 1: ++other.unroutedHardwareSequence; break;
+			case 2: ++other.physicalSequence; break;
+			case 3: other.localMouse = false; break;
+			case 4: other.originalButton = true; break;
+			case 5: ++other.position.x; break;
+			case 6: ++other.position.y; break;
+			}
+			Check(!follows(move, other), "never merge across position, ownership or routing");
+		}
+	}
+	Check(!follows(move, Event(WM_MOUSEWHEEL, 9)), "wheel does not replace motion");
+}
+
 void TestConcurrentChannel() {
 	ReportChannel channel;
 	constexpr int groups = 20000;
@@ -309,6 +380,7 @@ void TestInputCore() {
 	Check(!pointer.Pressed() && !pointer.Hovering() && !pointer.IsLocal(), "adapter reset");
 	TestLayout();
 	TestBacklog();
+	TestNativeDelivery();
 	TestConcurrentChannel();
-	std::puts("PASS: Rust ABI, playback, worker notifications, hit regions, projection, channel saturation and 20000 concurrent press/release pairs");
+	std::puts("PASS: Rust ABI, playback, worker notifications, hit regions, projection, native deliveries, channel saturation and 20000 concurrent press/release pairs");
 }

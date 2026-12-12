@@ -2629,6 +2629,17 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		const auto& player = ScalingWindow::Get();
 		const auto projection = player.InputProjection();
 		const auto& view = projection.picture;
+		if (pointerSession.IsNative() && opened && relay->LocalGameCursorMasked()) {
+			if (const auto* edge = relayedInput.FollowingLocalEdge()) {
+				const auto button = RelayedButton(edge->message, edge->data);
+				const bool release = button && edge->message == ButtonMessage(button->up);
+				const bool ownsRelease = release && pointerSession.Pressed() && nativeButton &&
+					button->down == nativeButton->down && button->data == nativeButton->data;
+				const bool freshPress = button && !release && !nativeButton && !pointerSession.Pressed() &&
+					GetTickCount64() <= edge->enqueuedAt + VnPointerRelay::LocalMaxPressAge;
+				if (ownsRelease || freshPress) relayedInput.pop_front();
+			}
+		}
 		const auto report = relayedInput.front();
 		// Do not reinterpret queued coordinates using a later window layout.
 		if (!relay->MatchesProjection(report, projection)) {

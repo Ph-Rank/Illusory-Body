@@ -3,6 +3,7 @@
 #include "VnPointerRelay.h"
 #include "VnInputCore.h"
 #include "VnInputQueue.h"
+#include "VnNativeDelivery.h"
 #include "VnShortcutAppearance.h"
 #include "Win32Helper.h"
 #include <array>
@@ -405,15 +406,7 @@ std::optional<INPUT> PointerPacket(POINT target) noexcept {
 	return input;
 }
 
-// A move is accepted only at its observed origin or the requested end.
-// An edge cannot use the origin. This keeps authorization tied to the
-// current source pixel even if a packet is rejected part way through.
-bool DeliveryPointMatches(const Shared& state, const VnPointerRelay::DeliveryRequest& request,
-	POINT actual, bool moving) noexcept {
-	if (request.moveFrom && (!request.unroutedHardwareSequence || !state.localGameCursorMasked)) return false;
-	const auto matches = [actual](POINT p) { return p.x == actual.x && p.y == actual.y; };
-	return matches(request.position) || (moving && request.moveFrom && matches(*request.moveFrom));
-}
+using InputCore::NativeDelivery;
 
 // Sending a native input event can wait for the low-level hook installed
 // by this process. A separate worker keeps the hook responsive.
@@ -504,7 +497,7 @@ private:
 			POINT cursor{};
 			valid = !state.stop && state.active && state.layout == request.layout &&
 				state.physical == request.physicalSequence && GetForegroundWindow() == state.game &&
-				GetPhysicalCursorPos(&cursor) && DeliveryPointMatches(state, request, cursor, true) &&
+				GetPhysicalCursorPos(&cursor) && NativeDelivery::MatchesPixel(request, cursor, true, state.localGameCursorMasked) &&
 				WindowFromPoint(request.position) == request.hit;
 		}
 		bool inserted = false;
@@ -575,13 +568,7 @@ struct Broker {
 	ULONGLONG localAllowedAt = 0;
 	std::optional<View> lastCompleteView;
 	std::optional<VnPointerRelay::DeliveryRequest> lastHoverDelivery;
-	struct PendingMotion {
-		VnPointerRelay::DeliveryRequest request;
-		DWORD activity;
-		ULONG_PTR tag;
-		bool passedHook = false;
-	};
-	std::optional<PendingMotion> pendingMotion;
+	std::optional<NativeDelivery> delivery;
 	uint32_t held = 0, skippedPresses = 0;
 	ULONGLONG mostRecentPress = 0;
 	DWORD currentLayout = 0;
@@ -613,20 +600,6 @@ struct Broker {
 	ULONGLONG localPlacementTime = 0;
 	DWORD hardwareMotionSequence = 0;
 	std::optional<VnPointerRelay::PointerReturn> cursorRefresh;
-	struct PendingRelease {
-		VnPointerRelay::DeliveryRequest request;
-		DWORD activity;
-		ULONGLONG retryAt;
-		ULONG_PTR tag = 0;
-		bool retried = false, passedHook = false;
-	};
-	std::optional<PendingRelease> pendingRelease;
-	struct PendingPress {
-		VnPointerRelay::DeliveryRequest request;
-		ULONG_PTR tag;
-		bool passedHook = false;
-	};
-	std::optional<PendingPress> pendingPress;
 	struct CleanupRelease {
 		DWORD activity, hardware, deferred;
 		ULONGLONG deadline;
@@ -1017,13 +990,11 @@ struct Broker {
 		if (hasDelivery) {
 			const auto result = DeliverMouse(state.delivery);
 			if (result != VnPointerRelay::DeliveryResult::Pending) {
-				if (pendingPress && !pendingPress->passedHook) {
-					DWORD armed = MAKELONG(pendingPress->request.message, pendingPress->request.buttonData);
+				if (delivery && delivery->Press() && !delivery->passedHook) {
+					DWORD armed = delivery->activity;
 					state.buttonToRelease.compare_exchange_strong(armed, 0, std::memory_order_acq_rel);
 				}
-				pendingPress.reset();
-				pendingRelease.reset();
-				pendingMotion.reset();
+				delivery.reset();
 				state.deliveryResult = result;
 				state.deliverySeen.store(sent, std::memory_order_release);
 				delivered = true;
@@ -1083,8 +1054,8 @@ struct Broker {
 			const auto& parked = view.parked;
 			if (!parked || parked->dragging != release || !localCursorMaskUntil || !state.localGameCursorMasked ||
 				!state.channel.IsSettled(parked->nativeEdgeTicket) || !SamePoint(visual, parked->visual) ||
-				!SamePoint(physical, parked->native) || localStream.Deadline() || pendingPress ||
-				pendingRelease || pendingMotion || pendingReturn || nativeInput.Busy()) return false;
+				!SamePoint(physical, parked->native) || localStream.Deadline() ||
+				delivery || pendingReturn || nativeInput.Busy()) return false;
 		}
 		const auto native = ConfirmedNativePoint(visual, view, release);
 		if (!native || !SamePoint(*native, physical)) return false;
@@ -1187,7 +1158,7 @@ struct Broker {
 	}
 
 	DWORD WaitForInput() const noexcept {
-		if (pendingReturn || pendingRelease || pendingPress || cleanupRelease) return 2;
+		if (pendingReturn || delivery || cleanupRelease) return 2;
 		const auto now = GetTickCount64();
 		DWORD wait = 70;
 		if (deferredMove)
@@ -1298,8 +1269,8 @@ struct Broker {
 		if (!button || !MatchesDeliveryInput(state, request))
 			return Result::Outside;
 
-		if (pendingPress) {
-			if (pendingPress->passedHook && GetAsyncKeyState(button->virtualKey) < 0) return Result::Delivered;
+		if (delivery) {
+			if (delivery->passedHook && GetAsyncKeyState(button->virtualKey) < 0) return Result::Delivered;
 			return nativeInput.FinishedWithoutInput() ? Result::Rejected : Result::Pending;
 		}
 		if (nativeInput.Busy()) return Result::Pending;
@@ -1315,7 +1286,7 @@ struct Broker {
 		input.mi.dwFlags = button->press;
 		input.mi.mouseData = button->data;
 		input.mi.dwExtraInfo = tag;
-		pendingPress = PendingPress{request, tag};
+		delivery = NativeDelivery{request, activity, tag};
 		if (nativeInput.Queue(request, activity, input)) return Result::Pending;
 
 		auto owned = activity;
@@ -1333,33 +1304,25 @@ struct Broker {
 			!state.stop && state.active && state.layout == request.layout && state.buttonToRelease == activity &&
 			MatchesDeliveryInput(state, request) && state.physical == request.physicalSequence &&
 			GetForegroundWindow() == state.game && GetPhysicalCursorPos(&native) &&
-			DeliveryPointMatches(state, request, native, moving) && WindowFromPoint(request.position) == request.hit;
-	}
-
-	bool AcceptNativeMotion(const VnPointerRelay::DeliveryRequest& request, DWORD activity, POINT point) noexcept {
-		if (!request.unroutedHardwareSequence || !ScopedTargetCurrent(request, activity, point, true)) return false;
-		if (request.moveFrom) {
-			recentLocalPlacement = point;
-			localPlacementTime = GetTickCount64();
-		}
-		return true;
-	}
-
-	bool AcceptScopedButton(const VnPointerRelay::DeliveryRequest& request, DWORD activity, bool& seen,
-		UINT message, const MSLLHOOKSTRUCT& mouse) noexcept {
-		if (seen || message != request.message || HIWORD(mouse.mouseData) != request.buttonData ||
-			!ScopedTargetCurrent(request, activity, mouse.pt, false))
-			return false;
-		seen = true;
-		return true;
+			NativeDelivery::MatchesPixel(request, native, moving, state.localGameCursorMasked) && WindowFromPoint(request.position) == request.hit;
 	}
 
 	bool AcceptNativePacket(UINT message, const MSLLHOOKSTRUCT& mouse) noexcept {
-		if (pendingMotion && pendingMotion->tag == mouse.dwExtraInfo) {
-			auto& motion = *pendingMotion;
-			if (message != WM_MOUSEMOVE || motion.passedHook ||
-				!AcceptNativeMotion(motion.request, motion.activity, mouse.pt)) return false;
-			motion.passedHook = true;
+		if (delivery && mouse.dwExtraInfo == delivery->tag) {
+			auto& packet = *delivery;
+			const auto step = packet.Inspect(mouse.dwExtraInfo, message, HIWORD(mouse.mouseData));
+			if (step == NativeDelivery::Step::Reject) return false;
+			if (packet.Release()) {
+				const auto* button = TrackedButton(packet.activity);
+				if (!button || GetAsyncKeyState(button->virtualKey) >= 0) return false;
+			}
+			const bool moving = message == WM_MOUSEMOVE;
+			if (!ScopedTargetCurrent(packet.request, packet.activity, mouse.pt, moving)) return false;
+			if (moving && packet.request.moveFrom) {
+				recentLocalPlacement = mouse.pt;
+				localPlacementTime = GetTickCount64();
+			}
+			packet.passedHook = step == NativeDelivery::Step::Complete;
 			return true;
 		}
 		if (localDesktopExit && localDesktopExit->tag == mouse.dwExtraInfo) {
@@ -1376,21 +1339,6 @@ struct Broker {
 					GetTickCount64() + VnPointerRelay::MaxPressAge, mouse.dwExtraInfo};
 			}
 			return true;
-		}
-		if (pendingPress && mouse.dwExtraInfo == pendingPress->tag) {
-			const auto& request = pendingPress->request;
-			const DWORD activity = MAKELONG(request.message, request.buttonData);
-			if (message == WM_MOUSEMOVE)
-				return !pendingPress->passedHook && AcceptNativeMotion(request, activity, mouse.pt);
-			return AcceptScopedButton(request, activity, pendingPress->passedHook, message, mouse);
-		}
-		if (pendingRelease && mouse.dwExtraInfo == pendingRelease->tag) {
-			const auto* button = TrackedButton(pendingRelease->activity);
-			if (!button || GetAsyncKeyState(button->virtualKey) >= 0) return false;
-			const auto& request = pendingRelease->request;
-			if (message == WM_MOUSEMOVE)
-				return !pendingRelease->passedHook && AcceptNativeMotion(request, pendingRelease->activity, mouse.pt);
-			return AcceptScopedButton(request, pendingRelease->activity, pendingRelease->passedHook, message, mouse);
 		}
 		if (cleanupRelease && mouse.dwExtraInfo == cleanupRelease->tag &&
 			state.buttonToRelease == cleanupRelease->activity &&
@@ -1410,22 +1358,15 @@ struct Broker {
 		if (!button || button->data != request.buttonData || request.message != button->up)
 			return Result::Outside;
 
-		if (!MatchesDeliveryInput(state, request) || (pendingRelease && armed != pendingRelease->activity))
+		if (!MatchesDeliveryInput(state, request) || (delivery && armed != delivery->activity))
 			return Result::Outside;
 		if (GetAsyncKeyState(button->virtualKey) >= 0) {
 			state.buttonToRelease.compare_exchange_strong(armed, 0, std::memory_order_acq_rel);
 			return Result::Delivered;
 		}
 		const auto now = GetTickCount64();
-		if (!pendingRelease) {
-			pendingRelease = PendingRelease{request, armed, now};
-		}
-		// Keep polling the original release until Windows applies it. The
-		// gesture timeout handles a genuinely stuck button.
-		if (request.originalRelease) return Result::Pending;
-
-		auto& pending = *pendingRelease;
-		if (pending.passedHook || pending.retried || now < pending.retryAt || nativeInput.Busy()) return Result::Pending;
+		if (!delivery) delivery = NativeDelivery{request, armed};
+		if (!delivery->CanSendRelease(now) || nativeInput.Busy()) return Result::Pending;
 		// The low-level hook sees a packet before Windows applies its state.
 		// Only retry a queued release that never reached the hook.
 		const ULONG_PTR tag = NextNativePacketTag();
@@ -1435,17 +1376,14 @@ struct Broker {
 		input.mi.mouseData = button->data;
 		input.mi.dwExtraInfo = tag;
 		if (nativeInput.Queue(request, armed, input)) {
-			pending.retried = pending.tag != 0;
-			pending.tag = tag;
-			pending.retryAt = now + 10;
+			delivery->SubmittedRelease(tag, now);
 		}
 		return Result::Pending;
 	}
 
 	VnPointerRelay::DeliveryResult DeliverMouse(const VnPointerRelay::DeliveryRequest& request) noexcept {
 		using Result = VnPointerRelay::DeliveryResult;
-		if (request.unroutedHardwareSequence && ((pendingPress && pendingPress->passedHook) ||
-			(pendingRelease && pendingRelease->passedHook))) {
+		if (request.unroutedHardwareSequence && delivery && !delivery->Motion() && delivery->passedHook) {
 			// The hook already validated the event's recipient and pixel. Keep
 			// that hit region open while Windows applies the accepted edge.
 			const DWORD activity = state.buttonToRelease.load(std::memory_order_acquire);
@@ -1464,7 +1402,7 @@ struct Broker {
 			}
 			return Result::Delivered;
 		}
-		if ((request.originalRelease || (pendingRelease && pendingRelease->passedHook)) &&
+		if ((request.originalRelease || (delivery && delivery->Release() && delivery->passedHook)) &&
 			request.physicalSequence == state.physical.load(std::memory_order_acquire) && MatchesDeliveryInput(state, request)) {
 			// The release reached the game while it owned capture. A successful
 			// release can remove capture before this acknowledgement.
@@ -1483,7 +1421,7 @@ struct Broker {
 			GetForegroundWindow() != state.game) return Result::Outside;
 
 		POINT native{};
-		if (!GetPhysicalCursorPos(&native) || !DeliveryPointMatches(state, request, native, true))
+		if (!GetPhysicalCursorPos(&native) || !NativeDelivery::MatchesPixel(request, native, true, state.localGameCursorMasked))
 			return Result::Outside;
 		HWND target = WindowFromPoint(request.position);
 		if (target != request.hit) return Result::Outside;
@@ -1521,16 +1459,16 @@ struct Broker {
 			// and observe this packet before the next edge can take its place.
 			if (!MatchesDeliveryInput(state, request)) return Result::Outside;
 			if (nativeInput.Busy()) return Result::Pending;
-			if (pendingMotion) {
+			if (delivery) {
 				if (nativeInput.FinishedWithoutInput()) return Result::Rejected;
-				if (!pendingMotion->passedHook || !SamePoint(native, request.position)) return Result::Pending;
+				if (!delivery->passedHook || !SamePoint(native, request.position)) return Result::Pending;
 				lastHoverDelivery = request;
 				return Result::Delivered;
 			}
 			auto input = PointerPacket(request.position);
 			if (!input) return Result::Rejected;
 			input->mi.dwExtraInfo = NextNativePacketTag();
-			pendingMotion = PendingMotion{request, activity, input->mi.dwExtraInfo};
+			delivery = NativeDelivery{request, activity, input->mi.dwExtraInfo};
 			return nativeInput.Queue(request, activity, *input) ? Result::Pending : Result::Rejected;
 		}
 		POINT clientPoint = native;
@@ -2142,7 +2080,7 @@ struct Broker {
 						auto armed = state.buttonToRelease.load(std::memory_order_acquire);
 						if (const auto* button = TrackedButton(armed);
 							button && message == button->up && HIWORD(mouse.mouseData) == button->data &&
-							!(held & ButtonBit(*button)) && !pendingPress && !pendingRelease && !pendingMotion &&
+							!(held & ButtonBit(*button)) && !delivery &&
 							!nativeInput.Busy() && !state.channel.Waiting())
 							state.buttonToRelease.compare_exchange_strong(armed, 0, std::memory_order_acq_rel);
 					}
@@ -2514,7 +2452,7 @@ static int RunRelay(HWND picture, DWORD pid, HANDLE mapping, HANDLE event, HANDL
 				DispatchMessageW(&message);
 			}
 			if (!shared->stop && ((wait >= WAIT_OBJECT_0 + 2 && wait < WAIT_OBJECT_0 + count) ||
-				broker.pendingPress || broker.pendingRelease || broker.pendingMotion)) broker.DispatchCommands();
+				broker.delivery)) broker.DispatchCommands();
 			broker.RestoreDesktopCursorAfterInput();
 			broker.AdvanceLocalMotion();
 			broker.ConfirmDeferredReturn();

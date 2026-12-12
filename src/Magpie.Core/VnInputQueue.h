@@ -9,10 +9,13 @@ using Report = VnPointerRelay::Report;
 
 // Never collapse a local/remote handoff, an unhandled hardware event, a
 // toolbar/desktop exit, or a new target into an older hover.
-inline bool SameMotionRun(const Report& a, const Report& b) noexcept {
-	return a.message == WM_MOUSEMOVE && b.message == WM_MOUSEMOVE &&
-		a.layout == b.layout && a.physicalSequence == b.physicalSequence &&
+inline bool SameRoute(const Report& a, const Report& b) noexcept {
+	return a.layout == b.layout && a.physicalSequence == b.physicalSequence &&
 		a.localMouse == b.localMouse && a.unroutedHardwareSequence == b.unroutedHardwareSequence;
+}
+
+inline bool SameMotionRun(const Report& a, const Report& b) noexcept {
+	return a.message == WM_MOUSEMOVE && b.message == WM_MOUSEMOVE && SameRoute(a, b);
 }
 
 // One producer (desktop thread) and one consumer (player thread). No heap,
@@ -93,6 +96,23 @@ public:
 	void pop_front() noexcept {
 		_head = (_head + 1) % _data.size();
 		--_size;
+	}
+
+	// A local edge already emits a native move at this exact pixel.
+	// A candidate stays in the queue until the caller confirms ownership.
+	const Report* FollowingLocalEdge() noexcept {
+		if (_size < 2) return nullptr;
+		const auto& move = front();
+		const auto& edge = At(1);
+		if (move.message != WM_MOUSEMOVE || !move.localMouse || edge.originalButton || !SameRoute(move, edge) ||
+			move.position.x != edge.position.x || move.position.y != edge.position.y) return nullptr;
+		switch (edge.message) {
+		case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_RBUTTONDOWN: case WM_RBUTTONUP:
+		case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_XBUTTONDOWN: case WM_XBUTTONUP:
+			return &edge;
+		default:
+			return nullptr;
+		}
 	}
 
 	bool Push(const Report& event, bool entering) noexcept {
