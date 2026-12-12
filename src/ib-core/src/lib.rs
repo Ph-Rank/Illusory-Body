@@ -5,6 +5,7 @@
 #![no_std]
 
 mod motion;
+mod playback;
 mod relay;
 mod stream;
 #[cfg(test)]
@@ -17,6 +18,11 @@ use stream::{Commands, Edge, Epoch, Stamp, Stream};
 // The corresponding C++ ABI checks are in VnInputCore.h. The state is
 // opaque, never shared between processes and never copied by the host.
 const _: () = {
+    assert!(
+        size_of::<playback::Run>() == 16
+            && align_of::<playback::Run>() == 8
+            && !needs_drop::<playback::Run>()
+    );
     assert!(
         size_of::<relay::Session>() <= 32
             && align_of::<relay::Session>() <= 8
@@ -91,4 +97,19 @@ pub extern "C" fn ib_relay_step(
         Some(event) => state.step(event),
         None => state.view(false),
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ib_run_init(storage: &mut MaybeUninit<playback::Run>) -> playback::Run {
+    *storage.write(playback::Run::default())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ib_run_command(
+    state: &mut playback::Run,
+    observed: u64,
+    code: u32,
+    capabilities: u32,
+) -> playback::Run {
+    state.command(observed, code, capabilities)
 }
