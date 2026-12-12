@@ -10,6 +10,8 @@
 namespace Magpie {
 
 class EffectDrawer;
+class FrameSourceBase;
+enum class FrameSourceState;
 class VnAutoDialogue;
 class VnSamplingRestore;
 
@@ -53,6 +55,9 @@ public:
 	ID3D11Texture2D* HistoryTexture() const noexcept { return _reference.Get(); }
 	ID3D11Texture2D* SpareCapture() const noexcept;
 	bool AcceptCapture(ID3D11Texture2D* written, VnCaptureInputs inputs) noexcept;
+	// Own the compare/accept boundary and retire a prepared comparison
+	// before the next capture can write into the same uncommitted texture.
+	FrameSourceState UpdateCapture(FrameSourceBase& source, VnCaptureInputs inputs) noexcept;
 	void Invalidate() noexcept { _history = History::Empty; }
 
 	ID3D11Buffer* Arguments() const noexcept { return _arguments.resource.Get(); }
@@ -62,6 +67,10 @@ public:
 	ID3D11ShaderResourceView* DialogueOrigins() const noexcept { return _dialogueOrigins.Get(); }
 
 private:
+	class Comparison;
+	void _BindGeometry(bool forceFull) noexcept;
+	void _Compare(ID3D11ShaderResourceView* previous, ID3D11ShaderResourceView* incoming) noexcept;
+
 	struct PlanBuffer {
 		Microsoft::WRL::ComPtr<ID3D11Buffer> resource;
 		Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> read;
@@ -84,6 +93,7 @@ private:
 	Microsoft::WRL::ComPtr<ID3D11ComputeShader> _planShader;
 	Microsoft::WRL::ComPtr<ID3D11Buffer> _geometry;
 	PlanBuffer _bounds;
+	Microsoft::WRL::ComPtr<ID3D11Buffer> _boundsReadback;
 	PlanBuffer _compareArguments;
 	PlanBuffer _origins;
 	Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> _fitOrigins;
@@ -95,7 +105,7 @@ private:
 	UINT _animePasses = 0;
 	UINT _fitPasses = 0;
 	bool _plansDialogue = false;
-	enum class History { Empty, Reference, Current };
+	enum class History { Empty, Reference, Current, Compared };
 	History _history = History::Empty;
 };
 

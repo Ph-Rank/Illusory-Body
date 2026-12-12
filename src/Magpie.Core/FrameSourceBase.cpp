@@ -57,7 +57,7 @@ bool FrameSourceBase::Initialize(DeviceResources& deviceResources, BackendDescri
 	return true;
 }
 
-FrameSourceState FrameSourceBase::UpdateInto(ID3D11Texture2D* spare) noexcept {
+FrameSourceState FrameSourceBase::UpdateInto(ID3D11Texture2D* spare, FrameComparison* comparison) noexcept {
 	if (!spare || spare == _output.get() || !CanRotateOutput()) return FrameSourceState::Error;
 	auto* view = _descriptorStore->GetShaderResourceView(spare);
 	if (!view) return FrameSourceState::Error;
@@ -68,7 +68,7 @@ FrameSourceState FrameSourceBase::UpdateInto(ID3D11Texture2D* spare) noexcept {
 	auto* currentView = _outputSrv;
 	_output.copy_from(spare);
 	_outputSrv = view;
-	const auto result = _Acquire(currentView);
+	const auto result = _Acquire(currentView, comparison);
 	if (result != FrameSourceState::NewFrame) {
 		_output = std::move(current);
 		_outputSrv = currentView;
@@ -77,10 +77,10 @@ FrameSourceState FrameSourceBase::UpdateInto(ID3D11Texture2D* spare) noexcept {
 }
 
 FrameSourceState FrameSourceBase::Update() noexcept {
-	return _Acquire(nullptr);
+	return _Acquire(nullptr, nullptr);
 }
 
-FrameSourceState FrameSourceBase::_Acquire(ID3D11ShaderResourceView* retained) noexcept {
+FrameSourceState FrameSourceBase::_Acquire(ID3D11ShaderResourceView* retained, FrameComparison* comparison) noexcept {
 	// In-place capture may write before returning Waiting, BlackOpening or
 	// Error. Save at most once, until a new frame is accepted. A rotating
 	// capture already has the old pixels and never needs that copy.
@@ -104,7 +104,10 @@ FrameSourceState FrameSourceBase::_Acquire(ID3D11ShaderResourceView* retained) n
 		return FrameSourceState::NewFrame;
 	}
 
-	const bool duplicate = check && _IsDuplicateFrame(_savedLastFrame ? _prevFrameSrv.get() : retained);
+	const auto analyzed = check && !_savedLastFrame && comparison ?
+		comparison->Duplicate(_output.get()) : std::nullopt;
+	const bool duplicate = analyzed ? *analyzed :
+		check && _IsDuplicateFrame(_savedLastFrame ? _prevFrameSrv.get() : retained);
 	if (_isCheckingForDuplicateFrame && duplicate) {
 		_framesLeft = INITIAL_CHECK_COUNT;
 		_nextSkipCount = INITIAL_SKIP_COUNT;

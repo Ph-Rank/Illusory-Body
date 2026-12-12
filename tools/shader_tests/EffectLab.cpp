@@ -415,7 +415,7 @@ void CheckCapture(DeviceResources& resources, const fs::path& file, const fs::pa
 
 // Source timings include a resident GPU copy and the real duplicate gate.
 // They deliberately exclude WGC, composition and presentation.
-enum class SourceTiming { Off, Detect, Submit };
+enum class SourceTiming { Off, Detect, Submit, Fused };
 
 void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& frames, const fs::path& folder,
     ID3D11Texture2D* source, std::vector<EffectDrawer>& graph, VnAutoDialogue& ink,
@@ -462,11 +462,12 @@ void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& fra
     BackendDescriptorStore store;
     std::optional<CropSource> capture;
     if (timedSource) {
-        Require(repeats && changes && original.Format == DXGI_FORMAT_B8G8R8A8_UNORM,
+        Require((repeats || measure == SourceTiming::Fused) && changes && original.Format == DXGI_FORMAT_B8G8R8A8_UNORM,
                 "Source timings require a positive repeat count and a region graph with BGRA input");
         store.Initialize(device);
         capture.emplace(source);
-        const auto mode = measure == SourceTiming::Detect ? DuplicateFrameDetectionMode::Dynamic :
+        Require(rotate || measure != SourceTiming::Fused, "Fused detection needs retained BGRA");
+        const auto mode = measure != SourceTiming::Submit ? DuplicateFrameDetectionMode::Dynamic :
             DuplicateFrameDetectionMode::Never;
         Require(capture->Initialize(resources, store, {mode, false, true}), "Cannot initialize the capture timer");
     }
@@ -476,12 +477,15 @@ void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& fra
             context->CopyResource(spare ? spare : source, pixels);
         } else {
             capture->incoming = pixels;
-            const auto result = spare ? capture->UpdateInto(spare) : capture->Update();
+            const bool fused = measure == SourceTiming::Fused;
+            const auto result = fused ? changes->UpdateCapture(*capture, readers) :
+                (spare ? capture->UpdateInto(spare) : capture->Update());
             if (result == FrameSourceState::Waiting) return false;
             Require(result == FrameSourceState::NewFrame, "Capture benchmark failed to acquire the surface");
         }
         if (spare) {
-            Require(changes->AcceptCapture(spare, readers), "Could not rotate the capture");
+            if (measure != SourceTiming::Fused)
+                Require(changes->AcceptCapture(spare, readers), "Could not rotate the capture");
             source = spare;
         }
         return true;
@@ -517,6 +521,7 @@ void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& fra
     for (size_t i = 0; i < frames.size() * (repeats ? repeats : 1u); ++i) {
         auto frame = repeats ? resident[i % frames.size()] : loadFrame(i);
         context->ClearState();
+        bool deferred = false;
         if (rotate && !repeats && i) {
             auto* spare = changes->SpareCapture();
             Require(spare && spare != source && !changes->AcceptCapture(source, readers),
@@ -527,8 +532,8 @@ void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& fra
                 context->ClearState();
             }
             if (i % 3 == 2) {
-                acquire(loadFrame(0).get()); // An undrawn intermediate capture.
-                Require(!changes->SpareCapture(), "Uncommitted input replaced history");
+                deferred = acquire(loadFrame(0).get()); // An undrawn intermediate capture.
+                Require(deferred == !changes->SpareCapture(), "Uncommitted input replaced history");
             }
         }
         using Timer = std::chrono::steady_clock;
@@ -536,7 +541,7 @@ void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& fra
         const auto issued = Timer::now();
         context->Begin(clock.get());
         context->End(begin.get());
-        const bool changed = !timedSource || acquire(frame.get());
+        const bool changed = !timedSource || acquire(frame.get()) || deferred;
         const auto acquired = Timer::now();
         Require(!probe || probe->CanRotate(source), "Sampling probe retained an obsolete input");
         auto* output = changed ? draw() : ink.Output();
@@ -563,7 +568,8 @@ void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& fra
             const auto* numbers = static_cast<const UINT*>(mapped.pData);
             std::cout << ",\"groups\":[";
             for (UINT pass = 0; pass < changes->PassCount(); ++pass) {
-                std::cout << (pass ? "," : "") << fmt::format("[{},{},{}]", numbers[pass * 3], numbers[pass * 3 + 1], numbers[pass * 3 + 2]);
+                std::cout << (pass ? "," : "") << (changed ?
+                    fmt::format("[{},{},{}]", numbers[pass * 3], numbers[pass * 3 + 1], numbers[pass * 3 + 2]) : "[0,0,0]");
             }
             std::cout << ']';
             context->Unmap(arguments.get(), 0);
@@ -596,7 +602,10 @@ int wmain(int argc, wchar_t** argv) {
     }
     std::wstring_view tail = argc > 1 ? std::wstring_view(argv[argc - 1]) : std::wstring_view{};
     auto measure = SourceTiming::Off;
-    if (tail.starts_with(L"--sequence-regions-bgra") && (tail.ends_with(L"-detect") || tail.ends_with(L"-submit"))) {
+    if (tail == L"--sequence-regions-bgra-rotate-fused") {
+        measure = SourceTiming::Fused;
+        tail.remove_suffix(6);
+    } else if (tail.starts_with(L"--sequence-regions-bgra") && (tail.ends_with(L"-detect") || tail.ends_with(L"-submit"))) {
         measure = tail.ends_with(L"-detect") ? SourceTiming::Detect : SourceTiming::Submit;
         tail.remove_suffix(7);
     }
@@ -624,6 +633,7 @@ int wmain(int argc, wchar_t** argv) {
                      "Use --check-capture to verify an exact 2x bilinear grid and RGBA/BGRA handoff.\n"
                      "For a directory of PNG frames and a new output directory, append --sequence-full or --sequence-regions.\n"
                      "Append -bgra to either sequence option to use the capture format.\n"
+                     "Use --sequence-regions-bgra-rotate-fused to share capture comparisons with region planning.\n"
                      "Use --sequence-regions-bgra-rotate to keep the committed WGC crop.\n"
                      "For resident BGRA region timings append -detect or -submit to include capture with or without duplicate detection.\n"
                      "Use zero samples for per-frame comparisons or a positive lap count for resident GPU timings.\n";

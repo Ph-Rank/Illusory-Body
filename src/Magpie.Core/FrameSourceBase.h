@@ -34,6 +34,15 @@ struct CaptureTimestamps {
 	int64_t dequeued = 0;
 };
 
+// Optional GPU analysis of a retained pair. An unavailable result falls
+// back to the local duplicate test. Only called on scheduled checks.
+class FrameComparison {
+public:
+	virtual std::optional<bool> Duplicate(ID3D11Texture2D* incoming) noexcept = 0;
+protected:
+	~FrameComparison() = default;
+};
+
 class FrameSourceBase {
 public:
 	FrameSourceBase() noexcept;
@@ -53,7 +62,7 @@ public:
 	// Opt in only when capture writes directly to the output and does not
 	// retain resources such as UAVs that would still target the old texture.
 	virtual bool CanRotateOutput() const noexcept { return false; }
-	FrameSourceState UpdateInto(ID3D11Texture2D* spare) noexcept;
+	FrameSourceState UpdateInto(ID3D11Texture2D* spare, FrameComparison* comparison = nullptr) noexcept;
 
 	ID3D11Texture2D* GetOutput() noexcept {
 		return _output.get();
@@ -106,7 +115,7 @@ protected:
 
 private:
 	FrameDetection _detection{};
-	FrameSourceState _Acquire(ID3D11ShaderResourceView* retained) noexcept;
+	FrameSourceState _Acquire(ID3D11ShaderResourceView* retained, FrameComparison* comparison) noexcept;
 	bool _InitCheckingForDuplicateFrame() noexcept;
 	bool _SaveLastFrame() noexcept;
 	bool _IsDuplicateFrame(ID3D11ShaderResourceView* previous) noexcept;

@@ -2,6 +2,7 @@
 
 #include "pch.h"
 #include "VnIndirectState.h"
+#include "FrameSourceBase.h"
 #include "VnAnimeModel.h"
 #include "VnAutoDialogue.h"
 #include "VnSamplingRestore.h"
@@ -203,16 +204,17 @@ bool VnIndirectState::_Initialize(ID3D11DeviceContext* context, ID3D11Texture2D*
 		return false;
 	}
 
+	// Optional staging of four bounds and the dense-frame decision only.
+	D3D11_BUFFER_DESC readback{};
+	readback.Usage = D3D11_USAGE_STAGING;
+	readback.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+	readback.ByteWidth = 17 * sizeof(uint32_t);
+	Check(device->CreateBuffer(&readback, nullptr, &candidate._boundsReadback), "Create VN comparison readback");
 	*this = std::move(candidate);
 	return true;
 }
 
-bool VnIndirectState::Plan(bool forceFull) noexcept {
-	if (!_context) {
-		return false;
-	}
-	forceFull |= _history == History::Empty;
-
+void VnIndirectState::_BindGeometry(bool forceFull) noexcept {
 	// Drawer binds its own origin SRV after the planner unbinds write access.
 	ID3D11ShaderResourceView* nullInput = nullptr;
 	_context->CSSetShaderResources(PlansAnime4K() ? VnAnimeOriginSlot : VnCuNNyOriginSlot, 1, &nullInput);
@@ -220,29 +222,82 @@ bool VnIndirectState::Plan(bool forceFull) noexcept {
 		UINT(_fit.height), _fitPasses, forceFull, 60, _animePasses};
 	_context->UpdateSubresource(_geometry.Get(), 0, nullptr, limits, 0, 0);
 	_context->CSSetConstantBuffers(0, 1, _geometry.GetAddressOf());
+}
 
+void VnIndirectState::_Compare(ID3D11ShaderResourceView* previous, ID3D11ShaderResourceView* incoming) noexcept {
 	ID3D11ShaderResourceView* nullTextures[2]{};
 	ID3D11UnorderedAccessView* nullTargets[2]{};
 	// Four tile quadrants followed by the frame-wide animation decision.
 	const uint32_t clear[]{UINT32_MAX, UINT32_MAX, 0, 0, UINT32_MAX, UINT32_MAX, 0, 0,
 		UINT32_MAX, UINT32_MAX, 0, 0, UINT32_MAX, UINT32_MAX, 0, 0, 0};
 	_context->UpdateSubresource(_bounds.resource.Get(), 0, nullptr, clear, 0, 0);
-	if (!forceFull) {
-		// A redraw without another capture still targets the committed image.
+	if (!incoming) return;
+	ID3D11ShaderResourceView* textures[]{previous, incoming};
+	_context->CSSetShaderResources(0, 2, textures);
+	_context->CSSetUnorderedAccessViews(0, 1, _bounds.write.GetAddressOf(), nullptr);
+	_context->CSSetUnorderedAccessViews(3, 1, _compareArguments.write.GetAddressOf(), nullptr);
+	_context->CSSetShader(_probeShader.Get(), nullptr, 0);
+	_context->Dispatch(1, 1, 1);
+	_context->CSSetUnorderedAccessViews(3, 1, nullTargets, nullptr);
+	_context->CSSetShader(_compareShader.Get(), nullptr, 0);
+	_context->DispatchIndirect(_compareArguments.resource.Get(), 0);
+	_context->CSSetShaderResources(0, 2, nullTextures);
+	_context->CSSetUnorderedAccessViews(0, 1, nullTargets, nullptr);
+}
+
+class VnIndirectState::Comparison final : public FrameComparison {
+public:
+	explicit Comparison(VnIndirectState& state) noexcept : _state(state) {}
+	std::optional<bool> Duplicate(ID3D11Texture2D* incoming) noexcept override {
+		auto& s = _state;
+		if (!s._boundsReadback || incoming != s.SpareCapture()) return {};
+		s._BindGeometry(false);
+		s._Compare(s._sourceView.Get(), s._referenceView.Get());
+		s._context->CopyResource(s._boundsReadback.Get(), s._bounds.resource.Get());
+		D3D11_MAPPED_SUBRESOURCE mapped{};
+		if (FAILED(s._context->Map(s._boundsReadback.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return {};
+		const auto* bounds = static_cast<const uint32_t*>(mapped.pData);
+		// A nonempty quadrant always has a positive exclusive right edge.
+		const bool empty = !(bounds[2] | bounds[6] | bounds[10] | bounds[14] | bounds[16]);
+		s._context->Unmap(s._boundsReadback.Get(), 0);
+		prepared = true;
+		return empty;
+	}
+	bool prepared = false;
+private:
+	VnIndirectState& _state;
+};
+
+FrameSourceState VnIndirectState::UpdateCapture(FrameSourceBase& source, VnCaptureInputs inputs) noexcept {
+	auto* spare = SpareCapture();
+	if (!spare) {
+		// Back pressure: the next write can replace the not-yet-drawn input.
+		if (_history == History::Compared) _history = History::Reference;
+		return source.Update();
+	}
+	if (source.GetOutput() != _source.Get()) return FrameSourceState::Error;
+	Comparison delta(*this);
+	const auto result = source.UpdateInto(spare, &delta);
+	if (result == FrameSourceState::NewFrame) {
+		if (!AcceptCapture(spare, inputs)) return FrameSourceState::Error;
+		if (delta.prepared) _history = History::Compared;
+	}
+	return result;
+}
+
+bool VnIndirectState::Plan(bool forceFull) noexcept {
+	if (!_context) return false;
+	forceFull |= _history == History::Empty;
+	_BindGeometry(forceFull);
+	if (forceFull) {
+		_Compare(nullptr, nullptr);
+	} else if (_history != History::Compared) {
 		auto* previous = _history == History::Current ? _sourceView.Get() : _referenceView.Get();
-		ID3D11ShaderResourceView* textures[]{previous, _sourceView.Get()};
-		_context->CSSetShaderResources(0, 2, textures);
-		_context->CSSetUnorderedAccessViews(0, 1, _bounds.write.GetAddressOf(), nullptr);
-		_context->CSSetUnorderedAccessViews(3, 1, _compareArguments.write.GetAddressOf(), nullptr);
-		_context->CSSetShader(_probeShader.Get(), nullptr, 0);
-		_context->Dispatch(1, 1, 1);
-		_context->CSSetUnorderedAccessViews(3, 1, nullTargets, nullptr);
-		_context->CSSetShader(_compareShader.Get(), nullptr, 0);
-		_context->DispatchIndirect(_compareArguments.resource.Get(), 0);
-		_context->CSSetShaderResources(0, 2, nullTextures);
-		_context->CSSetUnorderedAccessViews(0, 1, nullTargets, nullptr);
+		_Compare(previous, _sourceView.Get());
 	}
 
+	ID3D11ShaderResourceView* nullTextures[2]{};
+	ID3D11UnorderedAccessView* nullTargets[2]{};
 	_context->CSSetShader(_planShader.Get(), nullptr, 0);
 	_context->CSSetShaderResources(2, 1, _bounds.read.GetAddressOf());
 	ID3D11UnorderedAccessView* plan[]{_origins.write.Get(), _arguments.write.Get()};

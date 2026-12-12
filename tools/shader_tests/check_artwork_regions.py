@@ -87,7 +87,7 @@ def exercise(args, case, model, work, inputs, target, label, variant, count):
     if args.bgra and (variant == "regions" or count):
         command[-1] += "-bgra"
         if args.rotate and variant == "regions":
-            command[-1] += "-rotate"
+            command[-1] += "-rotate-fused" if args.fused else "-rotate"
     result = subprocess.run(command, capture_output=True, timeout=300)
     destination.with_suffix(".log").write_bytes(result.stdout + b"\n" + result.stderr)
     result.check_returncode()
@@ -223,6 +223,7 @@ def main():
     parser.add_argument("--output", required=True, type=lambda p: Path(p).resolve())
     parser.add_argument("--check-capture", action="store_true", help="Verify BGRA, alpha and confirmed grid transitions instead of animated cases")
     parser.add_argument("--bgra", action="store_true", help="Compare BGRA regional updates against original RGBA frames")
+    parser.add_argument("--fused", action="store_true", help="Share a capture comparison with the regional graph")
     parser.add_argument("--rotate", action="store_true", help="Keep the committed BGRA crop and reuse the spare for new frames")
     parser.add_argument("--model", choices=NETWORKS, action="append")
     parser.add_argument("--case", choices=SIZES, action="append")
@@ -232,6 +233,8 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.laps <= 200:
         parser.error("Expected 0..200 laps")
+    if args.fused and not args.rotate:
+        parser.error("--fused requires --rotate")
     if args.rotate and not args.bgra:
         parser.error("--rotate requires --bgra")
     if args.check_capture and args.bgra:
@@ -255,6 +258,7 @@ def main():
         for model in dict.fromkeys(args.model or NETWORKS):
             result = compare(args, case, model, args.output, inputs, target, kinds)
             result["rotate_capture"] = args.rotate
+            result["fused_detection"] = args.fused
             result["region_format"] = "BGRA" if args.bgra else "RGBA"
             report[f"{case}/{model}"] = result
             ok = all(result["checks"].values())
