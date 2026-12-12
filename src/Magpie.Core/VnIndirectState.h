@@ -3,6 +3,7 @@
 
 #include "VnDirtyRegions.h"
 
+#include <optional>
 #include <span>
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -57,7 +58,7 @@ public:
 	bool AcceptCapture(ID3D11Texture2D* written, VnCaptureInputs inputs) noexcept;
 	// Own the compare/accept boundary and retire a prepared comparison
 	// before the next capture can write into the same uncommitted texture.
-	FrameSourceState UpdateCapture(FrameSourceBase& source, VnCaptureInputs inputs) noexcept;
+	FrameSourceState UpdateCapture(FrameSourceBase& source, std::optional<VnCaptureInputs> inputs) noexcept;
 	void Invalidate() noexcept { _history = History::Empty; }
 
 	ID3D11Buffer* Arguments() const noexcept { return _arguments.resource.Get(); }

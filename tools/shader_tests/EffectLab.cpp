@@ -543,6 +543,11 @@ void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& fra
         context->End(begin.get());
         const bool changed = !timedSource || acquire(frame.get()) || deferred;
         const auto acquired = Timer::now();
+        if (!repeats && measure == SourceTiming::Fused && changed && i % 9 == 4) {
+            // An abandoned forced plan must not leave stale prepared bounds.
+            Require(changes->Plan(true), "Failed to prepare an unused complete plan");
+            context->ClearState();
+        }
         Require(!probe || probe->CanRotate(source), "Sampling probe retained an obsolete input");
         auto* output = changed ? draw() : ink.Output();
         const auto submitted = Timer::now();

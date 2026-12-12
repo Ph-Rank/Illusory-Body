@@ -1697,21 +1697,14 @@ ID3D11Texture2D* Renderer::_RetainableCapture() const noexcept {
 }
 
 FrameSourceState Renderer::_UpdateCapture() noexcept {
-	auto* spare = _vnIndirect ? _vnIndirect->SpareCapture() : nullptr;
-	if (!spare) return _frameSource->Update();
-	if (!_RetainableCapture()) {
-		// A comparison view or a new graph may pin the current texture.
-		_vnIndirect->Invalidate();
-		return _frameSource->Update();
+	if (!_vnIndirect) return _frameSource->Update();
+	std::optional<VnCaptureInputs> readers;
+	if (_RetainableCapture()) {
+		readers.emplace(VnCaptureInputs{_effectDrawers.front(), _autoDialogue.get(), _samplingRestore.get()});
 	}
-
-	const auto state = _frameSource->UpdateInto(spare);
-	if (state == FrameSourceState::NewFrame && !_vnIndirect->AcceptCapture(spare,
-		{_effectDrawers.front(), _autoDialogue.get(), _samplingRestore.get()})) {
-		Logger::Get().Error("Failed to bind the captured frame to all readers");
-		return FrameSourceState::Error;
-	}
-	return state;
+	// The plan owns the lifetime of its prepared comparison even if this
+	// update overwrites an intermediate frame before the next draw.
+	return _vnIndirect->UpdateCapture(*_frameSource, readers);
 }
 
 void Renderer::_BackendRender(ID3D11Texture2D* effectsOutput, bool forced) noexcept {

@@ -268,9 +268,12 @@ private:
 	VnIndirectState& _state;
 };
 
-FrameSourceState VnIndirectState::UpdateCapture(FrameSourceBase& source, VnCaptureInputs inputs) noexcept {
+FrameSourceState VnIndirectState::UpdateCapture(FrameSourceBase& source, std::optional<VnCaptureInputs> inputs) noexcept {
 	auto* spare = SpareCapture();
-	if (!spare) {
+	if (!inputs || !spare) {
+		// An in-place write destroys the only baseline if another graph
+		// (for example the comparison view) now pins the current texture.
+		if (_history == History::Current) Invalidate();
 		// Back pressure: the next write can replace the not-yet-drawn input.
 		if (_history == History::Compared) _history = History::Reference;
 		return source.Update();
@@ -279,7 +282,10 @@ FrameSourceState VnIndirectState::UpdateCapture(FrameSourceBase& source, VnCaptu
 	Comparison delta(*this);
 	const auto result = source.UpdateInto(spare, &delta);
 	if (result == FrameSourceState::NewFrame) {
-		if (!AcceptCapture(spare, inputs)) return FrameSourceState::Error;
+		if (!AcceptCapture(spare, *inputs)) {
+			Logger::Get().Error("Failed to bind the captured frame to all readers");
+			return FrameSourceState::Error;
+		}
 		if (delta.prepared) _history = History::Compared;
 	}
 	return result;
@@ -290,6 +296,9 @@ bool VnIndirectState::Plan(bool forceFull) noexcept {
 	forceFull |= _history == History::Empty;
 	_BindGeometry(forceFull);
 	if (forceFull) {
+		// This clears the prepared bounds. A second plan before Commit
+		// must compare again against the still valid reference.
+		if (_history == History::Compared) _history = History::Reference;
 		_Compare(nullptr, nullptr);
 	} else if (_history != History::Compared) {
 		auto* previous = _history == History::Current ? _sourceView.Get() : _referenceView.Get();
