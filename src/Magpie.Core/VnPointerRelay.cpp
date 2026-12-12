@@ -3,6 +3,7 @@
 #include "VnPointerRelay.h"
 #include "VnInputCore.h"
 #include "VnInputQueue.h"
+#include "VnRelayViews.h"
 #include "VnMouseButtons.h"
 #include "VnNativeDelivery.h"
 #include "VnShortcutAppearance.h"
@@ -18,11 +19,11 @@
 
 namespace Magpie {
 namespace {
-// 0x63 adds the original expiry to post-touch pointer corrections.
-constexpr uint32_t Protocol = 0x56524C63;
+// 0x64 publishes the layout and input scope with the selected view.
+constexpr uint32_t Protocol = 0x56524C64;
 constexpr size_t ButtonReserve = 4;
 constexpr size_t EchoCapacity = 16;
-constexpr ULONGLONG Lease = 110;
+using View = InputCore::RelayView;
 constexpr ULONGLONG PhysicalMoveLease = 24, HeldMoveLease = 180;
 constexpr ULONGLONG CursorPlacementLifetime = 42;
 constexpr ULONG_PTR OwnTouchMask = 0xFFFFFF00;
@@ -50,33 +51,6 @@ constexpr wchar_t RelayHoverWake[] = L"VN.PointerRelay.HoverWake";
 constexpr wchar_t RelayStartupError[] = L"VN.PointerRelay.StartupError";
 DWORD clientPid = 0;
 
-struct View {
-	RECT picture{};
-	RECT revealArea{};
-	HWND guard{}, toolbar{};
-	ULONGLONG time = 0;
-	DWORD layout = 0;
-	bool active = false;
-	std::optional<VnPointerRelay::ParkedPosition> parked;
-
-	bool IsFresh(ULONGLONG now) const noexcept {
-		// The renderer can refresh the view after the hook samples its clock.
-		return now <= time || now - time <= Lease;
-	}
-};
-
-struct SharedView {
-	std::atomic<LONG> left = 0, top = 0, right = 0, bottom = 0;
-	std::atomic<LONG> revealLeft = 0, revealTop = 0, revealRight = 0, revealBottom = 0;
-	std::atomic<HWND> guard = nullptr, toolbar = nullptr;
-	std::atomic<DWORD> layout = 0;
-	std::atomic<bool> active = false;
-	std::atomic<uint64_t> nativeEdgeTicket = 0;
-	std::atomic<HWND> sampledHit = nullptr;
-	std::atomic<bool> hasParkedPointer = false, parkedDragging = false;
-	std::atomic<LONG> parkedNativeX = 0, parkedNativeY = 0, parkedVisualX = 0, parkedVisualY = 0;
-};
-
 struct Echo {
 	std::atomic<uint64_t> ticket = 0;
 	std::atomic<LONG> x = 0, y = 0;
@@ -102,11 +76,7 @@ struct Shared {
 	// a sequence in the upper bits. An old concealment cannot authorize a move.
 	std::atomic<uint32_t> sourceAppearanceRequest = 0, sourceAppearanceResult = 0;
 	std::atomic<ULONG_PTR> sourceAppearanceMark = 0;
-	std::atomic<uint32_t> published = 0;
-	std::array<SharedView, 2> views{};
-	std::atomic<ULONGLONG> time = 0;
-	std::atomic<DWORD> layout = 0;
-	std::atomic<bool> active = false;
+	InputCore::RelayViews views;
 	InputCore::ReportChannel channel;
 	std::atomic<DWORD> queueOverflow = 0;
 	std::atomic<DWORD> physical = 0;
@@ -479,7 +449,7 @@ private:
 		if (valid && job.request) {
 			const auto& request = *job.request;
 			POINT cursor{};
-			valid = !state.stop && state.active && state.layout == request.layout &&
+			valid = !state.stop && state.views.Current().Allows(request.layout) &&
 				state.physical == request.physicalSequence && GetForegroundWindow() == state.game &&
 				GetPhysicalCursorPos(&cursor) && NativeDelivery::MatchesPixel(request, cursor, true, state.localGameCursorMasked) &&
 				WindowFromPoint(request.position) == request.hit;
@@ -946,9 +916,9 @@ struct Broker {
 		// still has its own expiry, independent of later arrivals.
 		const bool burst = (held || skippedPresses || state.channel.Waiting()) && mostRecentPress &&
 			now - mostRecentPress <= VnPointerRelay::LocalMaxPressAge;
-		if (!view.active || state.stop || !state.active || !view.time ||
+		if (!view.active || state.stop || !view.time ||
 			(!burst && now > view.time && now - view.time > VnPointerRelay::LocalTapBudget) ||
-			view.layout != currentLayout || view.layout != state.layout ||
+			view.layout != currentLayout || !state.views.Current().Allows(view.layout) ||
 			!lastLocal || !localCursorMaskUntil || !state.localGameCursorMasked || localDesktopExit ||
 			!LocalRouteAvailable(now) || !OwnsGameWindow(state.game) || GetForegroundWindow() != state.game ||
 			!IsWindowVisible(state.picture) || IsIconic(state.picture) || IsIconic(state.game) ||
@@ -962,8 +932,8 @@ struct Broker {
 		auto view = ReadView();
 		if (view) {
 			lastCompleteView = view;
-		} else if (allowPrevious && lastCompleteView && lastCompleteView->active && state.active &&
-			lastCompleteView->layout == state.layout &&
+		} else if (allowPrevious && lastCompleteView && lastCompleteView->active &&
+			state.views.Current().Allows(lastCompleteView->layout) &&
 			(lastCompleteView->IsFresh(now) || CanBufferLocal(*lastCompleteView, now))) {
 			// Publication can overlap a physical report. The last view is
 			// usable for that same active layout.
@@ -972,25 +942,7 @@ struct Broker {
 		return view;
 	}
 
-	std::optional<View> ReadView() const noexcept {
-		for (int attempt = 0; attempt < 4; ++attempt) {
-			const auto revision = state.published.load(std::memory_order_acquire);
-			// A stalled publisher leaves the previous complete snapshot available.
-			const auto& slot = state.views[revision % state.views.size()];
-			View view{{slot.left, slot.top, slot.right, slot.bottom},
-				{slot.revealLeft, slot.revealTop, slot.revealRight, slot.revealBottom},
-				slot.guard, slot.toolbar, state.time, slot.layout, slot.active, {}};
-			if (slot.hasParkedPointer) {
-				view.parked = VnPointerRelay::ParkedPosition{
-					{slot.parkedNativeX, slot.parkedNativeY}, {slot.parkedVisualX, slot.parkedVisualY}, slot.parkedDragging,
-					slot.nativeEdgeTicket, slot.sampledHit};
-			}
-			std::atomic_thread_fence(std::memory_order_acquire);
-			if (revision == state.published.load(std::memory_order_relaxed) && view.layout == state.layout &&
-				view.active == state.active) return view;
-		}
-		return std::nullopt;
-	}
+	std::optional<View> ReadView() const noexcept { return state.views.Read(); }
 
 	bool InPicture(POINT at, const View& view) const noexcept {
 		if (!PtInRect(&view.picture, at) || PtInRect(&view.revealArea, at)) return false;
@@ -1366,7 +1318,7 @@ struct Broker {
 	bool ScopedTargetCurrent(const VnPointerRelay::DeliveryRequest& request, DWORD activity, POINT point, bool moving) const noexcept {
 		POINT native{};
 		return SamePoint(point, request.position) && GetTickCount64() <= request.deadline &&
-			!state.stop && state.active && state.layout == request.layout && state.buttonToRelease == activity &&
+			!state.stop && state.views.Current().Allows(request.layout) && state.buttonToRelease == activity &&
 			MatchesDeliveryInput(state, request) && state.physical == request.physicalSequence &&
 			GetForegroundWindow() == state.game && GetPhysicalCursorPos(&native) &&
 			NativeDelivery::MatchesPixel(request, native, moving, state.localGameCursorMasked) && WindowFromPoint(request.position) == request.hit;
@@ -1461,7 +1413,7 @@ struct Broker {
 			// that hit region open while Windows applies the accepted edge.
 			const DWORD activity = state.buttonToRelease.load(std::memory_order_acquire);
 			const auto* button = TrackedButton(activity);
-			if (!button || state.stop || !state.active || state.layout != request.layout ||
+			if (!button || state.stop || !state.views.Current().Allows(request.layout) ||
 				state.physical != request.physicalSequence || GetForegroundWindow() != state.game ||
 				!MatchesDeliveryInput(state, request))
 				return Result::Outside;
@@ -1522,7 +1474,7 @@ struct Broker {
 
 		if (request.message != WM_MOUSEMOVE) {
 			POINT confirmedPoint{};
-			if (state.stop || !state.active || state.layout != request.layout || GetTickCount64() > request.deadline ||
+			if (state.stop || !state.views.Current().Allows(request.layout) || GetTickCount64() > request.deadline ||
 				GetForegroundWindow() != state.game || !GetPhysicalCursorPos(&confirmedPoint) ||
 				(!SamePoint(native, confirmedPoint) && !(delivery && delivery->OwnsTransition(native, confirmedPoint, state.localGameCursorMasked))) ||
 				request.physicalSequence != state.physical.load(std::memory_order_acquire)) return Result::Outside;
@@ -1561,7 +1513,7 @@ struct Broker {
 		};
 		WPARAM modifiers = 0;
 		for (auto [key, flag] : keys) if (GetAsyncKeyState(key) < 0) modifiers |= flag;
-		if (state.stop || !state.active || state.layout != request.layout ||
+		if (state.stop || !state.views.Current().Allows(request.layout) ||
 			GetForegroundWindow() != state.game || !OwnsGameWindow(target) ||
 			request.physicalSequence != state.physical.load(std::memory_order_acquire)) return Result::Outside;
 		if (!PostMessageW(target, WM_MOUSEMOVE, modifiers, MAKELPARAM(clientPoint.x, clientPoint.y))) return Result::Rejected;
@@ -1617,9 +1569,9 @@ struct Broker {
 
 	bool BufferPhysicalMove(const MSLLHOOKSTRUCT& mouse, POINT origin, ULONGLONG now) noexcept {
 		POINT actual{};
-		if (!state.active || GetForegroundWindow() != state.game || !GetPhysicalCursorPos(&actual)) return false;
-
-		const DWORD layout = state.layout.load(std::memory_order_acquire);
+		const DWORD layout = state.views.Current().layout;
+		if (GetForegroundWindow() != state.game || !GetPhysicalCursorPos(&actual) ||
+			!state.views.Current().Allows(layout)) return false;
 		const DWORD physical = state.physical.load(std::memory_order_acquire);
 		const DWORD hardware = state.hardwareSequence.load(std::memory_order_acquire);
 		if (deferredMove) {
@@ -1777,7 +1729,7 @@ struct Broker {
 		}
 		if (message == WM_MOUSEMOVE) {
 			pointer = logical;
-			if (local) MaskLocalCursor(now + Lease);
+			if (local) MaskLocalCursor(now + View::Lifetime);
 		}
 		const VnPointerRelay::Report event{logical, message, data,
 			state.physical.load(std::memory_order_relaxed), view.layout, originalButton, now, local,
@@ -1844,7 +1796,7 @@ struct Broker {
 		}
 		if (moved) CommitLocalMotion(command, *view, now);
 		const auto& up = command.release;
-		if (up.message && lastLocal && !state.stop && state.layout == epoch.layout &&
+		if (up.message && lastLocal && !state.stop && state.views.Current().layout == epoch.layout &&
 			LocalEpoch(view->layout) == epoch && GetForegroundWindow() == state.game)
 			QueueLogicalInput(up.message, up.data, *lastLocal, up.physical, *view, now, true);
 	}
@@ -2070,8 +2022,8 @@ struct Broker {
 
 	bool Handle(UINT message, const MSLLHOOKSTRUCT& mouse) noexcept {
 		if (mouse.dwExtraInfo == OwnCursorRefresh) {
-			const bool reject = !cursorRefresh || message != WM_MOUSEMOVE || state.stop || !state.active ||
-				cursorRefresh->layout != state.layout || GetTickCount64() > cursorRefresh->deadline ||
+			const bool reject = !cursorRefresh || message != WM_MOUSEMOVE || state.stop ||
+				!state.views.Current().Allows(cursorRefresh->layout) || GetTickCount64() > cursorRefresh->deadline ||
 				cursorRefresh->hardwareSequence != state.hardwareSequence || GetForegroundWindow() != state.game ||
 				!SamePoint(mouse.pt, cursorRefresh->target) || !AtPoint(cursorRefresh->observed) ||
 				!RefreshAllowed(*cursorRefresh);
@@ -2240,7 +2192,7 @@ bool VnPointerRelay::IsPointerReturn(ULONG_PTR extraInfo) noexcept {
 VnPointerRelay::VnPointerRelay() noexcept = default;
 VnPointerRelay::~VnPointerRelay() {
 	if (_state && _state->shared) {
-		_state->shared->active = false;
+		_state->shared->views.Deactivate();
 		_state->shared->stop = true;
 		SetEvent(_state->hoverEvent.get());
 	}
@@ -2310,40 +2262,13 @@ void VnPointerRelay::Publish(const VnProjection& projection, const RECT& revealA
 			 previous->parked->dragging == parked->dragging &&
 			 previous->parked->nativeEdgeTicket == parked->nativeEdgeTicket &&
 			 previous->parked->sampledHit == parked->sampledHit))) {
-		map.time.store(now, std::memory_order_release);
+		map.views.Refresh(now);
 		return;
 	}
 
 	const DWORD revision = previous ? previous->layout + DWORD(layoutChanged) : 1;
-	const auto publication = map.published.load(std::memory_order_relaxed) + 1;
-	auto& slot = map.views[publication % map.views.size()];
-	slot.left = picture.left;
-	slot.top = picture.top;
-	slot.right = picture.right;
-	slot.bottom = picture.bottom;
-	slot.revealLeft = revealArea.left;
-	slot.revealTop = revealArea.top;
-	slot.revealRight = revealArea.right;
-	slot.revealBottom = revealArea.bottom;
-	slot.guard = guard;
-	slot.toolbar = toolbar;
-	slot.layout = revision;
-	slot.active = active;
-	slot.hasParkedPointer = parked.has_value();
-	if (parked) {
-		slot.parkedNativeX = parked->native.x;
-		slot.parkedNativeY = parked->native.y;
-		slot.parkedVisualX = parked->visual.x;
-		slot.parkedVisualY = parked->visual.y;
-		slot.parkedDragging = parked->dragging;
-		slot.nativeEdgeTicket = parked->nativeEdgeTicket;
-		slot.sampledHit = parked->sampledHit;
-	}
-	map.time.store(now, std::memory_order_relaxed);
-	map.layout.store(revision, std::memory_order_release);
-	map.active.store(active, std::memory_order_release);
-	map.published.store(publication, std::memory_order_release);
 	state.lastView = View{picture, revealArea, guard, toolbar, now, revision, active, parked};
+	map.views.Publish(*state.lastView);
 	state.projection = projection;
 }
 
@@ -2374,7 +2299,7 @@ void VnPointerRelay::RecordLocalCursorPlacement(POINT target) noexcept {
 	const auto encoded = PackPoint(target);
 	const auto previous = map.latestCursorPlacement.exchange(encoded, std::memory_order_relaxed);
 	if (encoded != previous) map.previousCursorPlacement.store(previous, std::memory_order_relaxed);
-	map.cursorPlacementLayout.store(map.layout, std::memory_order_relaxed);
+	map.cursorPlacementLayout.store(map.views.Current().layout, std::memory_order_relaxed);
 	map.cursorPlacementTime.store(GetTickCount64(), std::memory_order_release);
 }
 
@@ -2449,7 +2374,7 @@ void VnPointerRelay::HoldLocalCursorMask(ULONGLONG deadline) noexcept {
 	_state->shared->localCursorMaskHold.store(deadline, std::memory_order_release);
 	SetEvent(_state->hoverEvent.get());
 }
-DWORD VnPointerRelay::Layout() const noexcept { return _state->shared->layout; }
+DWORD VnPointerRelay::Layout() const noexcept { return _state->shared->views.Current().layout; }
 bool VnPointerRelay::Ready() const noexcept { return _state->shared->ready; }
 DWORD VnPointerRelay::PhysicalSequence() const noexcept { return _state->shared->physical; }
 UINT VnPointerRelay::PhysicalEvent() const noexcept { return _state->shared->physicalEvent; }
@@ -2540,7 +2465,7 @@ static int RunRelay(HWND picture, DWORD pid, HANDLE mapping, HANDLE event, HANDL
 			// window without capture. Release only a relay-owned button.
 			if (broker.cleanupRelease)
 				broker.ReleaseOwnedButton(broker.cleanupRelease->deferred);
-			else if (shared->buttonToRelease && (!shared->active || GetForegroundWindow() != shared->game))
+			else if (shared->buttonToRelease && (!shared->views.Current().active || GetForegroundWindow() != shared->game))
 				broker.ReleaseOwnedButton();
 			// A confirmed hover already has its native point. Post it before
 			// draining raw traffic, without advancing a button or pointer return.

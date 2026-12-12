@@ -6,6 +6,7 @@
 #include "PlaybackSession.h"
 #include "include/ScalingFeedback.h"
 #include "VnInputQueue.h"
+#include "VnRelayViews.h"
 #include "VnNativeDelivery.h"
 #include "VnProjection.h"
 #include <cstdio>
@@ -519,6 +520,66 @@ void TestNativeDelivery() {
 	}
 }
 
+void TestRelayViews() {
+	RelayViews views;
+	Check(!views.Current().active && !views.Current().Allows(0), "empty publication is inactive");
+	const auto frame = [](LONG n) noexcept {
+		const DWORD layout = 0x80000000u + DWORD(n / 8);
+		RelayView v{{-n, 2, 8, n}, {0, n, n + 7, 8}, HWND(UINT_PTR(n)), HWND(UINT_PTR(n + 3)),
+			2 * ULONGLONG(n), layout, (n & 8) == 0, {}};
+		if (n % 3) v.parked = Magpie::VnPointerRelay::ParkedPosition{
+			{n, -n}, {-n, n + 1}, (n & 1) != 0, 0xFFFFFFFF00000000ULL + uint64_t(n), HWND(UINT_PTR(n + 6))};
+		return v;
+	};
+	const auto validate = [frame](const RelayView& view) {
+		const LONG n = LONG(view.time / 2);
+		const auto expect = frame(n);
+		Check(n > 0 && view.picture.left == -n && view.picture.bottom == n &&
+			view.revealArea.top == n && view.revealArea.right == n + 7 &&
+			view.guard == expect.guard && view.toolbar == expect.toolbar &&
+			view.layout == expect.layout && view.active == expect.active &&
+			bool(view.parked) == bool(expect.parked), "snapshot belongs to its own heartbeat and layout");
+		if (view.parked) {
+			const auto& a = *view.parked;
+			const auto& b = *expect.parked;
+			Check(a.native.x == n && a.native.y == -n && a.visual.x == -n && a.visual.y == n + 1 &&
+				a.dragging == b.dragging && a.nativeEdgeTicket == b.nativeEdgeTicket &&
+				a.sampledHit == b.sampledHit, "parked positions and hit share a publication");
+		}
+	};
+	views.Publish(frame(1));
+	views.Refresh(3);
+	const auto first = views.Read();
+	Check(first && first->time == 3 && first->IsFresh(113) && !first->IsFresh(114) &&
+		views.Current().Allows(first->layout) && !views.Current().Allows(first->layout + 1), "view heartbeat lease");
+	validate(*first);
+	constexpr LONG Last = 200001;
+	std::atomic<bool> start{}, done{};
+	std::thread publisher([&] {
+		start.wait(false);
+		for (LONG i = 2; i <= Last; ++i) {
+			views.Publish(frame(i));
+			views.Refresh(2 * ULONGLONG(i) + 1);
+			if ((i & 1023) == 0) std::this_thread::yield();
+		}
+		done.store(true, std::memory_order_release);
+	});
+	start.store(true);
+	start.notify_one();
+	do {
+		if (const auto v = views.Read()) validate(*v);
+	} while (!done.load(std::memory_order_acquire));
+	publisher.join();
+	const auto last = views.Read();
+	Check(last && last->time == 2 * ULONGLONG(Last) + 1 && views.Current().Allows(last->layout),
+		"newest view is readable after publication stops");
+	validate(*last);
+	views.Deactivate();
+	const auto stopped = views.Read();
+	Check(stopped && !stopped->active && !views.Current().Allows(last->layout) &&
+		last->layout == stopped->layout, "stopping revokes the published view");
+}
+
 void TestConcurrentChannel() {
 	ReportChannel channel;
 	constexpr int groups = 20000;
@@ -610,6 +671,7 @@ void TestInputCore() {
 	TestSubmissionRace();
 	TestNativePlacement();
 	TestNativeDelivery();
+	TestRelayViews();
 	TestConcurrentChannel();
-	std::puts("PASS: Rust ABI, playback, worker notifications, hit regions, projection, native deliveries, channel saturation and 20000 concurrent press/release pairs");
+	std::puts("PASS: Rust ABI, playback, worker notifications, hit regions, projection, native deliveries, 200000 view changes, channel saturation and 20000 concurrent press/release pairs");
 }
