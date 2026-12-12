@@ -69,7 +69,7 @@ public:
 
 private:
 	class Comparison;
-	void _BindGeometry(bool forceFull) noexcept;
+	void _BindGeometry() noexcept;
 	void _Compare(ID3D11ShaderResourceView* previous, ID3D11ShaderResourceView* incoming) noexcept;
 
 	struct PlanBuffer {
@@ -101,8 +101,6 @@ private:
 	Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> _dialogueOrigins;
 	PlanBuffer _arguments;
 
-	VnDirtySize _size{};
-	VnDirtySize _fit{};
 	UINT _animePasses = 0;
 	UINT _fitPasses = 0;
 	bool _plansDialogue = false;

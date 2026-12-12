@@ -129,7 +129,7 @@ void Plan(uint3 group : SV_GroupID) {
     const uint passIndex = group.x;
     const uint depth = (passIndex == NetworkPasses() + FitPasses) ? 4u : 1u;
     const int4 canvas = int4(0, 0, SourceSize);
-    if (ForceFull != 0u || Decisions[16] != 0u) {
+    if (Decisions[16] != 0u) {
         DirectPlan(passIndex, PassFootprint(passIndex, canvas), depth);
         return;
     }

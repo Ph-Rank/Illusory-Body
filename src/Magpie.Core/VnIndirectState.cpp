@@ -149,21 +149,23 @@ bool VnIndirectState::_Initialize(ID3D11DeviceContext* context, ID3D11Texture2D*
 		return false;
 	}
 
+	// Geometry is constant for the life of a graph, including the
+	// capture test and the subsequent regional draw on the same frame.
+	const uint32_t limits[]{UINT(input.width), UINT(input.height), UINT(target.width),
+		UINT(target.height), fitPasses, 60, animePasses, 0};
 	if (context == _context.Get() && source == _source.Get() && fitPasses == _fitPasses &&
 		plansDialogue == _plansDialogue && animePasses == _animePasses) {
 		// The reference and buffers belong to the capture, not to the resized
 		// destination. New output textures still need one complete first draw.
-		_fit = target;
+		context->UpdateSubresource(_geometry.Get(), 0, nullptr, limits, 0, 0);
 		Invalidate();
 		return true;
 	}
 	VnIndirectState candidate;
 	candidate._context = context;
 	candidate._source = source;
-	candidate._size = input;
 	candidate._animePasses = animePasses;
 	candidate._fitPasses = fitPasses;
-	candidate._fit = target;
 	candidate._plansDialogue = plansDialogue;
 	const auto planCode = plansDialogue ? std::span<const BYTE>(VnPlanArtworkTextCS) : std::span<const BYTE>(VnPlanArtworkCS);
 	const UINT passes = candidate.PassCount();
@@ -199,8 +201,9 @@ bool VnIndirectState::_Initialize(ID3D11DeviceContext* context, ID3D11Texture2D*
 	D3D11_BUFFER_DESC geometry{};
 	geometry.Usage = D3D11_USAGE_DEFAULT;
 	geometry.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-	geometry.ByteWidth = 8 * sizeof(uint32_t);
-	if (!Check(device->CreateBuffer(&geometry, nullptr, &candidate._geometry), "Create VN GPU plan constants")) {
+	geometry.ByteWidth = sizeof(limits);
+	const D3D11_SUBRESOURCE_DATA initial{limits};
+	if (!Check(device->CreateBuffer(&geometry, &initial, &candidate._geometry), "Create VN GPU plan constants")) {
 		return false;
 	}
 
@@ -214,24 +217,16 @@ bool VnIndirectState::_Initialize(ID3D11DeviceContext* context, ID3D11Texture2D*
 	return true;
 }
 
-void VnIndirectState::_BindGeometry(bool forceFull) noexcept {
+void VnIndirectState::_BindGeometry() noexcept {
 	// Drawer binds its own origin SRV after the planner unbinds write access.
 	ID3D11ShaderResourceView* nullInput = nullptr;
 	_context->CSSetShaderResources(PlansAnime4K() ? VnAnimeOriginSlot : VnCuNNyOriginSlot, 1, &nullInput);
-	const uint32_t limits[]{UINT(_size.width), UINT(_size.height), UINT(_fit.width),
-		UINT(_fit.height), _fitPasses, forceFull, 60, _animePasses};
-	_context->UpdateSubresource(_geometry.Get(), 0, nullptr, limits, 0, 0);
 	_context->CSSetConstantBuffers(0, 1, _geometry.GetAddressOf());
 }
 
 void VnIndirectState::_Compare(ID3D11ShaderResourceView* previous, ID3D11ShaderResourceView* incoming) noexcept {
 	ID3D11ShaderResourceView* nullTextures[2]{};
 	ID3D11UnorderedAccessView* nullTargets[2]{};
-	// Four tile quadrants followed by the frame-wide animation decision.
-	const uint32_t clear[]{UINT32_MAX, UINT32_MAX, 0, 0, UINT32_MAX, UINT32_MAX, 0, 0,
-		UINT32_MAX, UINT32_MAX, 0, 0, UINT32_MAX, UINT32_MAX, 0, 0, 0};
-	_context->UpdateSubresource(_bounds.resource.Get(), 0, nullptr, clear, 0, 0);
-	if (!incoming) return;
 	ID3D11ShaderResourceView* textures[]{previous, incoming};
 	_context->CSSetShaderResources(0, 2, textures);
 	_context->CSSetUnorderedAccessViews(0, 1, _bounds.write.GetAddressOf(), nullptr);
@@ -251,7 +246,7 @@ public:
 	std::optional<bool> Duplicate(ID3D11Texture2D* incoming) noexcept override {
 		auto& s = _state;
 		if (!s._boundsReadback || incoming != s.SpareCapture()) return {};
-		s._BindGeometry(false);
+		s._BindGeometry();
 		s._Compare(s._sourceView.Get(), s._referenceView.Get());
 		s._context->CopyResource(s._boundsReadback.Get(), s._bounds.resource.Get());
 		D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -294,12 +289,14 @@ FrameSourceState VnIndirectState::UpdateCapture(FrameSourceBase& source, std::op
 bool VnIndirectState::Plan(bool forceFull) noexcept {
 	if (!_context) return false;
 	forceFull |= _history == History::Empty;
-	_BindGeometry(forceFull);
+	_BindGeometry();
 	if (forceFull) {
 		// This clears the prepared bounds. A second plan before Commit
 		// must compare again against the still valid reference.
 		if (_history == History::Compared) _history = History::Reference;
-		_Compare(nullptr, nullptr);
+		// Word 16 selects a complete draw. No pixel comparison is needed.
+		constexpr UINT dense[4]{1, 1, 1, 1};
+		_context->ClearUnorderedAccessViewUint(_bounds.write.Get(), dense);
 	} else if (_history != History::Compared) {
 		auto* previous = _history == History::Current ? _sourceView.Get() : _referenceView.Get();
 		_Compare(previous, _sourceView.Get());
