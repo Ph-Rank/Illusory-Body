@@ -197,7 +197,7 @@ void SavePng(DeviceResources& resources, ID3D11Texture2D* output, const fs::path
 // A separate invocation with ordinary shaders produces independent reference frames.
 void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& frames, const fs::path& folder,
     ID3D11Texture2D* source, const std::vector<EffectDrawer>& graph, const VnAutoDialogue& ink,
-    VnIndirectState* changes, const DXGI_ADAPTER_DESC3& adapter, bool noFp16) {
+    VnIndirectState* changes, const DXGI_ADAPTER_DESC3& adapter, bool noFp16, unsigned repeats) {
     auto* device = resources.GetD3DDevice();
     auto* context = resources.GetD3DDC();
     D3D11_TEXTURE2D_DESC original{};
@@ -206,7 +206,7 @@ void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& fra
     const auto begin = Query(device, D3D11_QUERY_TIMESTAMP);
     const auto end = Query(device, D3D11_QUERY_TIMESTAMP);
     winrt::com_ptr<ID3D11Buffer> arguments, compareArguments;
-    if (changes) {
+    if (changes && !repeats) {
         auto stagingFor = [&](ID3D11Buffer* plan) {
             D3D11_BUFFER_DESC staging{};
             plan->GetDesc(&staging);
@@ -223,17 +223,16 @@ void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& fra
     Require(fs::create_directory(folder), "Sequence output directory must be new");
     std::cout << fmt::format(R"({{"adapter_vendor":{},"adapter_device":{},"no_fp16":{},"frames":[)",
                              adapter.VendorId, adapter.DeviceId, noFp16);
-    for (size_t i = 0; i < frames.size(); ++i) {
+    const auto loadFrame = [&](size_t i) {
         auto frame = TextureHelper::LoadTexture(frames[i].c_str(), device);
         Require(bool(frame), "Cannot load authored sequence frame");
         D3D11_TEXTURE2D_DESC input{};
         frame->GetDesc(&input);
         Require(input.Width == original.Width && input.Height == original.Height && input.Format == original.Format,
             "All sequence frames must have the same extent and format");
-        context->ClearState();
-        context->CopyResource(source, frame.get());
-        context->Begin(clock.get());
-        context->End(begin.get());
+        return frame;
+    };
+    const auto draw = [&] {
         if (changes) {
             Require(changes->Plan() && changes->DrawArtwork(graph), "Verified effect graph did not dispatch");
         } else {
@@ -242,6 +241,34 @@ void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& fra
         }
         auto* output = ink.Draw(changes);
         if (changes) changes->Commit();
+        return output;
+    };
+
+    // Correctness captures deliberately read every frame back. For timings
+    // keep the whole animation on the device, without PNG I/O or plan readback.
+    std::vector<winrt::com_ptr<ID3D11Texture2D>> resident;
+    if (repeats) {
+        const auto bytes = uint64_t(original.Width) * original.Height * 4 * frames.size();
+        Require(bytes <= (256ull << 20), "Timed sequence exceeds the 256 MiB input budget");
+        resident.reserve(frames.size());
+        for (size_t i = 0; i < frames.size(); ++i) resident.push_back(loadFrame(i));
+        for (size_t i = 0; i < std::max<size_t>(frames.size(), 16u); ++i) {
+            context->ClearState();
+            context->CopyResource(source, resident[i % frames.size()].get());
+            draw();
+        }
+        // Re-establish the same last -> first transition for every lap.
+        context->ClearState();
+        context->CopyResource(source, resident.back().get());
+        draw();
+    }
+    for (size_t i = 0; i < frames.size() * (repeats ? repeats : 1u); ++i) {
+        auto frame = repeats ? resident[i % frames.size()] : loadFrame(i);
+        context->ClearState();
+        context->CopyResource(source, frame.get());
+        context->Begin(clock.get());
+        context->End(begin.get());
+        auto* output = draw();
         context->End(end.get());
         context->End(clock.get());
         if (arguments) context->CopyResource(arguments.get(), changes->Arguments());
@@ -270,7 +297,7 @@ void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& fra
             }
         }
         std::cout << '}';
-        SavePng(resources, output, folder / frames[i].filename());
+        if (!repeats) SavePng(resources, output, folder / frames[i].filename());
     }
     std::cout << "]}\n";
 }
@@ -306,7 +333,8 @@ int wmain(int argc, wchar_t** argv) {
                      "<input.png> <new output.png> <width or 0> <height or 0> <samples> <native|fp32> "
                      "[dialogue left top right bottom] [--auto-dialogue|--compare-dialogue] [--fitted-from width height]\n"
                      "--player applies automatic fitting and dialogue protection to anime4k-denoise, cunny, ravu-lite or pixel-art.\n"
-                     "For a directory of PNG frames and a new output directory, append --sequence-full or --sequence-regions.\n";
+                     "For a directory of PNG frames and a new output directory, append --sequence-full or --sequence-regions.\n"
+                     "Use zero samples for per-frame comparisons or a positive lap count for resident GPU timings.\n";
         return 2;
     }
     try {
@@ -360,8 +388,8 @@ int wmain(int argc, wchar_t** argv) {
             if (preset == L"anime4k-denoise") anime = &VnAnimeModels[0];
             if (preset == L"anime4k-vl") anime = &VnAnimeModels[1];
             if (preset == L"anime4k-ul") anime = &VnAnimeModels[2];
-            Require((preset == L"cunny" || anime) && !samples && !fitted && argc == 9,
-                    "Use a CuNNy or Anime4K sequence preset and zero repeat samples");
+            Require((preset == L"cunny" || anime) && !fitted && argc == 9,
+                    "Expected a CuNNy or Anime4K sequence preset");
         }
         const std::string_view restoration = Restoration(preset);
         const bool bilinear = preset == L"bilinear" || (!restoration.empty() && !preset.ends_with(L"-cunny"));
@@ -458,7 +486,7 @@ int wmain(int argc, wchar_t** argv) {
                     "Cannot plan verified artwork and ink changes");
             }
             RenderSequence(resources, frames, outputFile, input.get(), graph, dialogue, partialSequence ? &changes : nullptr,
-                           adapter, flags == EffectCompilerFlags::NoFP16);
+                           adapter, flags == EffectCompilerFlags::NoFP16, samples);
             return 0;
         }
         if (player) {

@@ -22,6 +22,7 @@
 #include "Win32Helper.h"
 #include "VnBitmapStage.h"
 #include "VnAutoDialogue.h"
+#include "VnAnimeModel.h"
 #include "VnQuality.h"
 #include "VnSamplingRestore.h"
 #include "VnCaptureClock.h"
@@ -854,7 +855,11 @@ ID3D11Texture2D* Renderer::_BuildEffects() noexcept {
 	const uint32_t effectCount = (uint32_t)effects.size();
 	const bool bitmap = options.bitmapDialogueRegion && effectCount == 2 && effects[1].name == "Bicubic";
 	EffectCompilerFlags vnDispatch = EffectCompilerFlags::None;
-	if (!bitmap && effectCount == 2 && effects[1].name == "Bicubic") {
+	_verifiedVnSourceDigests = {};
+	if (options.IsVnIndirectEnabled() && effectCount == 1 && FindVnAnimeModel(effects[0].name) &&
+		!options.bitmapDialogueRegion && !options.hybridDialogueRegion && !_backendResources.IsWarp()) {
+		vnDispatch = EffectCompilerFlags::VnIndirectDispatch;
+	} else if (!bitmap && effectCount == 2 && effects[1].name == "Bicubic") {
 		const bool dialogue = effects[0].name == "VisualNovel\\CuNNy-4x16-NVL-Dialogue";
 		const bool stock = effects[0].name == "CuNNy2\\CuNNy-4x16-NVL";
 		if (options.IsVnIndirectEnabled() && (dialogue || stock)) {
@@ -1600,10 +1605,19 @@ std::optional<HANDLE> Renderer::_InitBackend() noexcept {
 
 void Renderer::_InitializeVnRegionState() noexcept {
 	auto previous = std::move(_vnIndirect);
-	if (_verifiedVnSourceDigests[0].empty() || _verifiedVnSourceDigests[1].empty() ||
-		_effectDrawers.size() != 2) {
+	if (_verifiedVnSourceDigests[0].empty()) return;
+	if (_effectDescs.size() == 1 && FindVnAnimeModel(_effectDescs.front().name) &&
+		!_effectDrawers.empty() && _effectDrawers.size() <= 2) {
+		auto state = previous ? std::move(previous) : std::make_unique<VnIndirectState>();
+		if (state->InitializeAnime4K(_backendResources.GetD3DDC(), _effectDrawers.front(), _verifiedVnSourceDigests[0])) {
+			_vnIndirect = std::move(state);
+			Logger::Get().Info("Enabled GPU region updates for Anime4K with full fitting and dialogue protection");
+		} else {
+			Logger::Get().Info("Anime4K region planning unavailable for this input; drawing full frames");
+		}
 		return;
 	}
+	if (_verifiedVnSourceDigests[1].empty() || _effectDrawers.size() != 2) return;
 
 	const auto size = [](ID3D11Texture2D* texture) -> VnDirtySize {
 		D3D11_TEXTURE2D_DESC desc{};
@@ -1711,10 +1725,7 @@ void Renderer::_BackendRender(ID3D11Texture2D* effectsOutput, bool forced) noexc
 			_playSource->Draw(disabledProfiler);
 		}
 		if (_vnIndirect && !forced && !_effectsProfiler.IsProfiling() && _vnIndirect->Plan()) {
-			auto* arguments = _vnIndirect->Arguments();
-			auto* origins = _vnIndirect->Origins();
-			drewIndirect = _effectDrawers[0].DrawIndirect(arguments, origins, 0) &&
-				_effectDrawers[1].DrawIndirect(arguments, origins, 6);
+			drewIndirect = _vnIndirect->DrawArtwork(_effectDrawers);
 		}
 		if (plan.kind == VnDirtyPlanKind::Partial) {
 			for (size_t i = 0; i < plan.patchCount; ++i) {

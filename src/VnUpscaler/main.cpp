@@ -1235,7 +1235,8 @@ ScalingOptions MakeOptions(const Vn::Profile& profile, std::optional<bool> windo
 	options.IsStreamingInput(profile.streaming);
 	options.IsAlignedInput(profile.alignedInput);
 	options.IsVnDirtyRegionsEnabled(profile.dirtyRegions && !options.bitmapDialogueRegion);
-	const bool standardPlayer = options.isolatedCapture && controls.automaticPlay && !detachedOutput && profile.effect == Vn::Effect::CuNNy;
+	const bool standardPlayer = options.isolatedCapture && controls.automaticPlay && !detachedOutput &&
+		(profile.effect == Vn::Effect::CuNNy || profile.effect == Vn::Effect::Anime4KDenoise);
 	options.IsVnIndirectEnabled(standardPlayer || (profile.indirectRegions && Vn::SupportsExactPartial(profile.effect)));
 	options.IsVnMeasureEnabled(measure);
 	options.IsWindowedMode(profile.windowed && !profile.alignedInput);
