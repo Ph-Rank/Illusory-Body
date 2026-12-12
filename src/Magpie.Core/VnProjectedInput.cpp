@@ -2714,7 +2714,15 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			!parkedTouch && ReadGameCapture(captured) && captured;
 		const bool settledPress = down && sameNativePoint && (touchInRange || pointerSession.IsNative()) && !parkedTouch && GameAt(at);
 		const auto before = cancellation;
-		if (pointerSession.IsNative() && !originalRelease && !SamePoint(at, current)) {
+		// Moving to a pixel with SetPhysicalCursorPos before sending a
+		// move+edge packet can leave the game with its previous WM_MOUSEMOVE.
+		// Keep real movement in the same native stream as its button edge.
+		// Entry, handoff, wheel and recovery still require a guarded placement.
+		const bool moveWithPacket = wasNative && pointerSession.IsNative() && report.localMouse &&
+			opened && !originalRelease && !SamePoint(at, current) && PtInRect(&view, at) &&
+			(report.message == WM_MOUSEMOVE || (button && down && !nativeButton) || ownedRelease) &&
+			relay->LocalGameCursorMasked();
+		if (pointerSession.IsNative() && !originalRelease && !SamePoint(at, current) && !moveWithPacket) {
 			// Position directly over a verified game pixel when the local
 			// cursor is already masked. Closing the old hit and then opening
 			// the new one in separate commits also hides movement from the game.
@@ -2844,10 +2852,11 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 				if (report.localMouse &&
 					(relayedPress || relayedRelease || (pointerSession.IsNative() && report.message == WM_MOUSEMOVE)))
 					request.unroutedHardwareSequence = report.unroutedHardwareSequence;
+				if (moveWithPacket) request.moveFrom = current;
 				if (relay->QueueDelivery(request)) {
 					if (relayedPress && report.localMouse && pointerSession.IsNative()) localPressHits.Remember(at, GetTickCount64() + PressHitLifetime);
 					relayDelivery = request;
-				} else if (relayedPress || relayedRelease) {
+				} else if (relayedPress || relayedRelease || moveWithPacket) {
 					// One desktop helper owns each relayed button transition.
 					// Cancel can recover a pressed state if delivery fails.
 					Cancel();

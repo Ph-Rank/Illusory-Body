@@ -37,6 +37,9 @@ public:
 		DWORD hardwareSequence = 0;
 		bool originalRelease = false;
 		std::optional<DWORD> unroutedHardwareSequence;
+		// Present only for a native move from a masked, already owned position.
+		// The button still requires the exact final position in the hook.
+		std::optional<POINT> moveFrom;
 	};
 
 	struct PointerReturn {
