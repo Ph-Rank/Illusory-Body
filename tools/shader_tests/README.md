@@ -160,3 +160,15 @@ threads and handles. It checks 5,000 consecutive exchanges, an empty detached
 reply, a worker exiting without a reply, a late reply after timeout, concurrent
 shutdown, and pending messages that have already been peeked. Resize and
 screenshot behavior in a live application require a separate test.
+
+## Dispatcher and capture lifetime
+
+The [core checks](../build/README.md#core-regression-checks) also run
+\`DispatcherTests.cpp\` and \`CaptureRetirementTests.cpp\`. The dispatcher
+test uses real Windows worker threads, an STA queue and a pending batch of
+callbacks. It exercises termination before startup, failed apartment setup,
+timer and relay wake order, preserving the owner quit message and rejecting
+work after shutdown. Each repeated shutdown must finish within five seconds.
+The capture test uses stand-in sessions that can block or fail during close.
+It requires bounded admission and successful reuse after retirement. Validate
+Windows Graphics Capture separately on a Windows desktop.
