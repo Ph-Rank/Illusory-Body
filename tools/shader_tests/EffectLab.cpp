@@ -428,12 +428,12 @@ int wmain(int argc, wchar_t** argv) {
             Require(dialogue.Output() && graph.size() == 2, "Sequence requires both effects and automatic ink");
             VnIndirectState changes;
             if (partialSequence) {
-                D3D11_TEXTURE2D_DESC target{};
-                output->GetDesc(&target);
+                D3D11_TEXTURE2D_DESC finalTexture{};
+                output->GetDesc(&finalTexture);
                 const VnDirtyGraph geometry{
                     .cunnySourceSha256 = digests[0], .bicubicSourceSha256 = digests[1], .magpieFxVersion = 4,
                     .source = {int(size.Width), int(size.Height)}, .cunnyOutput = {2 * int(size.Width), 2 * int(size.Height)},
-                    .finalOutput = {int(target.Width), int(target.Height)}, .indirectDispatchABI = VnDirtyGraph::IndirectDispatchABI
+                    .finalOutput = {int(finalTexture.Width), int(finalTexture.Height)}, .indirectDispatchABI = VnDirtyGraph::IndirectDispatchABI
                 };
                 Require(dialogue.SupportsRegions() && changes.Initialize(resources.GetD3DDC(), input.get(), geometry, true) && changes.PlansDialogue(),
                     "Cannot plan verified artwork and ink changes");
