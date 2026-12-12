@@ -2498,17 +2498,17 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			relayFinishDue = 0;
 			return false;
 		}
-		const auto next = relayedInput.Peek();
-		if (!next) return true;
-		if (next->report.message == WM_MOUSELEAVE) {
-			ConsumeRelay(*next);
+		const auto front = relayedInput.Peek();
+		if (!front) return true;
+		if (front->report.message == WM_MOUSELEAVE) {
+			ConsumeRelay(*front);
 			if (relayedInput.empty() && pending.empty() && !tracking && !nativeButton && !pointerSession.Pressed() && pointerSession.Hovering())
 				relayFinishDue = GetTickCount64() + 1;
 			if (!relayedInput.empty() || relayFinishDue) Schedule(1);
 			return true;
 		}
 		if (!pending.empty() || tracking || restoring || (nativeButton && !pointerSession.Pressed())) return false;
-		ProcessRelayReport(*next, canDrainTap);
+		ProcessRelayReport(*front, canDrainTap);
 		return true;
 	}
 
@@ -2715,18 +2715,18 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		throw InteractionCanceled{};
 	}
 
-	void ConsumeRelay(const PendingReport& next, std::optional<uint32_t> release = {}) {
-		if (!relayedInput.Consume(next, release)) AbandonRelayReport();
+	void ConsumeRelay(const PendingReport& front, std::optional<uint32_t> release = {}) {
+		if (!relayedInput.Consume(front, release)) AbandonRelayReport();
 	}
 
-	void ProcessRelayReport(const PendingReport& next, bool canDrainTap) {
+	void ProcessRelayReport(const PendingReport& front, bool canDrainTap) {
 		gameCursorHover.reset();
 		const auto& player = ScalingWindow::Get();
 		const auto projection = player.InputProjection();
 		const auto& view = projection.picture;
 		// Keep movement ahead of a same-pixel button. The coordinates
 		// describe intent, not a native position acknowledged by Windows.
-		const auto& report = next.report;
+		const auto& report = front.report;
 		// Do not reinterpret queued coordinates using a later window layout.
 		if (!relay->MatchesProjection(report, projection)) {
 			Cancel();
@@ -2734,7 +2734,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		}
 		const auto coordinate = projection.ToGame(report.position, pointerSession.Pressed());
 		if (!coordinate || (!pointerSession.Pressed() && player.PlayerToolbarCanRevealAt(report.position, view))) {
-			ConsumeRelay(next);
+			ConsumeRelay(front);
 			if (!relayedInput.empty()) Schedule(1);
 			return;
 		}
@@ -2744,18 +2744,18 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		const bool previousLocal = pointerSession.IsLocal();
 		const bool wasNative = pointerSession.IsNative();
 		if (!SelectRelayOwner(report, wasNative, previousLocal)) return;
-		if (!relayedInput.Current(next)) AbandonRelayReport();
+		if (!relayedInput.Current(front)) AbandonRelayReport();
 		const DWORD held = nativeButton && pointerSession.Pressed() ?
 			DWORD(MAKELONG(ButtonMessage(nativeButton->down), nativeButton->data)) : 0;
 		const auto intent = InputCore::RelayIntent::Classify(report, held);
 		if (intent.kind == RelayAction::Invalid) { Cancel(); return; }
-		const RelayPoint point{next, projection, at, current, wasNative, intent};
+		const RelayPoint point{front, projection, at, current, wasNative, intent};
 		// A complete local tap can outlive a short consumer stall. An
 		// unpaired edge, drag, touch or ownership transition cannot.
 		const auto timing = relayedInput.FrontTiming(intent.StartsPress() && canDrainTap && previousLocal && pointerSession.IsNative());
 		if (intent.kind == RelayAction::Press && timing.Expired(GetTickCount64())) {
 			// A stale press can outlive the user's release. Do not turn it into a drag.
-			ConsumeRelay(next, timing.pairedRelease);
+			ConsumeRelay(front, timing.pairedRelease);
 			relayPressReady = 0;
 			if (!relayedInput.empty() || relayFinishDue) Schedule(1);
 			return;
