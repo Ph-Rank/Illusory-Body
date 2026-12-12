@@ -2892,6 +2892,10 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 					request.unroutedHardwareSequence = report.unroutedHardwareSequence;
 				request.bufferedTap = relayedPress && timing.tap;
 				if (moveWithPacket) request.moveFrom = current;
+				// A tap can be ready as soon as a stalled consumer catches
+				// up. Publish the pressed view before waking the broker. A
+				// pending press cannot advertise a direct hardware release.
+				if (relayedPress) PublishRelay();
 				if (relay->QueueDelivery(request)) {
 					if (relayedPress && report.localMouse && pointerSession.IsNative()) localPressHits.Remember(at, GetTickCount64() + PressHitLifetime);
 					relayDelivery = request;
@@ -2907,7 +2911,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 				InjectMouse({MouseAtCursor(action, data)});
 			}
 		}
-		if (pointerSession.Pressed()) PublishRelay();
+		if (!relayedPress && pointerSession.Pressed()) PublishRelay();
 		Schedule(relayedInput.empty() ? 8 : 1);
 		return true;
 	}
