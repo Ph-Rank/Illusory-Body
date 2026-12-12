@@ -11,6 +11,7 @@
 #include "StrHelper.h"
 #include "TextureHelper.h"
 #include "VnAutoDialogue.h"
+#include "VnSamplingRestore.h"
 #include "VnIndirectState.h"
 #include "VnAnimeModel.h"
 #include "VnQuality.h"
@@ -195,6 +196,88 @@ void SavePng(DeviceResources& resources, ID3D11Texture2D* output, const fs::path
 
 // Each sequence is rendered by one persistent graph, just like a running game.
 // A separate invocation with ordinary shaders produces independent reference frames.
+// Capture tests use exact, synthetic 2x bilinear inputs. Poison the previous
+// surface after every handoff to catch stale INPUT bindings in any pass.
+void CheckCapture(DeviceResources& resources, const fs::path& file, const fs::path& outputFolder,
+    ID3D11Texture2D* original, std::vector<EffectDrawer>& graph) {
+    auto* device = resources.GetD3DDevice();
+    auto* context = resources.GetD3DDC();
+    auto read = [&](ID3D11Texture2D* texture) {
+        D3D11_TEXTURE2D_DESC desc{};
+        texture->GetDesc(&desc);
+        Require(desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM, "Expected RGBA capture reference");
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        desc.MiscFlags = desc.BindFlags = 0;
+        winrt::com_ptr<ID3D11Texture2D> copy;
+        winrt::check_hresult(device->CreateTexture2D(&desc, nullptr, copy.put()));
+        context->CopyResource(copy.get(), texture);
+        D3D11_MAPPED_SUBRESOURCE data{};
+        winrt::check_hresult(context->Map(copy.get(), 0, D3D11_MAP_READ, 0, &data));
+        auto done = wil::scope_exit([&] { context->Unmap(copy.get(), 0); });
+        const size_t pitch = desc.Width * 4;
+        std::vector<uint8_t> pixels(pitch * desc.Height);
+        for (UINT y = 0; y < desc.Height; ++y)
+            memcpy(pixels.data() + pitch * y, static_cast<const uint8_t*>(data.pData) + size_t(y) * data.RowPitch, pitch);
+        return pixels;
+    };
+    auto draw = [&] {
+        EffectsProfiler unused;
+        for (auto& pass : graph) pass.Draw(unused);
+        return read(graph.back().GetOutputTexture());
+    };
+    D3D11_TEXTURE2D_DESC size{};
+    original->GetDesc(&size);
+    auto authored = TextureHelper::LoadTexture(file.c_str(), device);
+    Require(bool(authored) && fs::create_directory(outputFolder), "Missing test capture or occupied output path");
+    context->CopyResource(original, authored.get());
+    const auto reference = draw();
+    auto bytes = read(original);
+    for (size_t i = 0; i < bytes.size(); i += 4) std::swap(bytes[i], bytes[i + 2]);
+    size.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    const D3D11_SUBRESOURCE_DATA upload{.pSysMem = bytes.data(), .SysMemPitch = size.Width * 4};
+    winrt::com_ptr<ID3D11Texture2D> capture;
+    winrt::check_hresult(device->CreateTexture2D(&size, &upload, capture.put()));
+    VnSamplingRestore bgra, rgba;
+    Require(bgra.Initialize(context, capture.get()) == S_OK && rgba.Initialize(context, original) == S_OK,
+        "Could not create grid detector");
+    Require(bgra.Output() == capture.get() && rgba.Output() == original, "Eager copy before grid activation");
+    auto& model = graph.front();
+    Require(!model.RebindSource(nullptr) && !model.RebindSource(model.GetOutputTexture()) &&
+        model.GetTexture(0) == original && model.RebindSource(bgra.Output()), "Source guard or BGRA binding failed");
+    std::vector<uint8_t> poison(bytes.size(), 0);
+    context->UpdateSubresource(original, 0, nullptr, poison.data(), size.Width * 4, 0);
+    bgra.Draw();
+    Require(draw() == reference, "Direct BGRA changed effect pixels");
+    context->CopyResource(original, authored.get());
+
+    const auto wait = [&](VnSamplingRestore& stage) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!stage.Poll()) {
+            Require(std::chrono::steady_clock::now() < deadline, "Expected bilinear source grid not detected");
+            context->Flush();
+            Sleep(1);
+        }
+        const SIZE grid = stage.RecoveredSize();
+        Require(UINT(grid.cx) * 2 == size.Width && UINT(grid.cy) * 2 == size.Height && !stage.Poll(),
+            "Wrong grid or repeated source change");
+        stage.Draw();
+        return read(stage.Output());
+    };
+    const auto recovered = wait(bgra);
+    Require(recovered == wait(rgba) && recovered != read(original), "Different or ineffective reconstruction");
+    for (size_t i = 3; i < bytes.size(); i += 4)
+        Require(recovered[i] == bytes[i], "Grid reconstruction changed alpha");
+    Require(model.RebindSource(bgra.Output()), "Could not switch to recovered surface");
+    context->UpdateSubresource(capture.get(), 0, nullptr, poison.data(), size.Width * 4, 0);
+    const auto first = draw();
+    Require(model.RebindSource(rgba.Output()), "Could not replace the recovered input");
+    context->UpdateSubresource(bgra.Output(), 0, nullptr, poison.data(), size.Width * 4, 0);
+    Require(draw() == first && first != reference, "Stale effect resource on source transition");
+    Require(model.RebindSource(original) && draw() == reference, "Cannot return to captured pixels");
+    std::cout << "{\"direct\":true,\"recovered\":true,\"alpha\":true,\"restored\":true}\n";
+}
+
 void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& frames, const fs::path& folder,
     ID3D11Texture2D* source, const std::vector<EffectDrawer>& graph, const VnAutoDialogue& ink,
     VnIndirectState* changes, const DXGI_ADAPTER_DESC3& adapter, bool noFp16, unsigned repeats) {
@@ -318,7 +401,8 @@ int wmain(int argc, wchar_t** argv) {
     }
     const std::wstring_view tail = argc > 1 ? std::wstring_view(argv[argc - 1]) : std::wstring_view{};
     const bool partialSequence = tail == L"--sequence-regions";
-    const bool sequence = partialSequence || tail == L"--sequence-full";
+    const bool captureCheck = tail == L"--check-capture";
+    const bool sequence = partialSequence || tail == L"--sequence-full" || captureCheck;
     if (sequence) --argc;
     const bool fitted = argc > 3 && std::wstring_view(argv[argc - 3]) == L"--fitted-from";
     if (fitted) argc -= 3;
@@ -333,6 +417,7 @@ int wmain(int argc, wchar_t** argv) {
                      "<input.png> <new output.png> <width or 0> <height or 0> <samples> <native|fp32> "
                      "[dialogue left top right bottom] [--auto-dialogue|--compare-dialogue] [--fitted-from width height]\n"
                      "--player applies automatic fitting and dialogue protection to anime4k-denoise, cunny, ravu-lite or pixel-art.\n"
+                     "Use --check-capture to verify an exact 2x bilinear grid and RGBA/BGRA handoff.\n"
                      "For a directory of PNG frames and a new output directory, append --sequence-full or --sequence-regions.\n"
                      "Use zero samples for per-frame comparisons or a positive lap count for resident GPU timings.\n";
         return 2;
@@ -463,6 +548,11 @@ int wmain(int argc, wchar_t** argv) {
             if (fitted && graph.size() == 1) working = output;
         }
 
+        if (captureCheck) {
+            Require(!samples && frames.size() == 1, "Expected one bilinear 2x PNG in a directory and zero repeats");
+            CheckCapture(resources, frames.front(), outputFile, input.get(), graph);
+            return 0;
+        }
         VnAutoDialogue dialogue;
         if (protect) {
             winrt::check_hresult(dialogue.Initialize(resources.GetD3DDC(), input.get(), output, working, partialSequence));

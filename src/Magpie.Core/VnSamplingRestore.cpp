@@ -9,6 +9,7 @@
 #include <numbers>
 #include <ranges>
 #include <span>
+#include <utility>
 
 namespace Magpie {
 namespace {
@@ -180,14 +181,7 @@ HRESULT VnSamplingRestore::Initialize(ID3D11DeviceContext* context, ID3D11Textur
 	context->GetDevice(&_device);
 	_source = source;
 
-	HRESULT hr = _device->CreateShaderResourceView(source, nullptr, &_input);
-	if (FAILED(hr)) return hr;
-	const UINT dimensions[]{_width, _height, 0, 0};
-	const D3D11_SUBRESOURCE_DATA data{.pSysMem = dimensions};
-	const D3D11_BUFFER_DESC buffer{.ByteWidth = sizeof(dimensions), .Usage = D3D11_USAGE_DEFAULT,
-		.BindFlags = D3D11_BIND_CONSTANT_BUFFER};
-	if (FAILED(hr = _device->CreateBuffer(&buffer, &data, &_dimensions))) return hr;
-
+	HRESULT hr;
 	desc.ArraySize = desc.MipLevels = 1;
 	desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
 	desc.Usage = D3D11_USAGE_STAGING;
@@ -197,14 +191,6 @@ HRESULT VnSamplingRestore::Initialize(ID3D11DeviceContext* context, ID3D11Textur
 	desc.Width = ProbeLines;
 	desc.Height = _height;
 	if (FAILED(hr = _device->CreateTexture2D(&desc, nullptr, &_columns))) return hr;
-	desc.Width = _width;
-	desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-	desc.Usage = D3D11_USAGE_DEFAULT;
-	desc.CPUAccessFlags = 0;
-	desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
-	if (FAILED(hr = _device->CreateTexture2D(&desc, nullptr, &_output)) ||
-		FAILED(hr = _device->CreateUnorderedAccessView(_output.Get(), nullptr, &_destination)) ||
-		FAILED(hr = _device->CreateComputeShader(VnGridRestoreCompositeCS, sizeof(VnGridRestoreCompositeCS), nullptr, &_composite))) return hr;
 	return S_OK;
 }
 
@@ -227,40 +213,40 @@ HRESULT VnSamplingRestore::_SetGrid(const Grid& grid) noexcept {
 		if (FAILED(hr = _device->CreateShaderResourceView(surface.texture.Get(), nullptr, &surface.read))) return hr;
 		return _device->CreateUnorderedAccessView(surface.texture.Get(), nullptr, &surface.write);
 	};
+	// Build the whole stage before changing the texture seen by the graph.
+	// A failed allocation leaves the original input and all bindings intact.
+	Recovery stage;
+	stage.size = grid.size;
+	const UINT dimensions[]{_width, _height, 0, 0};
+	const D3D11_SUBRESOURCE_DATA data{.pSysMem = dimensions};
+	const D3D11_BUFFER_DESC buffer{.ByteWidth = sizeof(dimensions), .Usage = D3D11_USAGE_IMMUTABLE,
+		.BindFlags = D3D11_BIND_CONSTANT_BUFFER};
 	constexpr DXGI_FORMAT workFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 	HRESULT hr;
-	if (FAILED(hr = makeBuffer(grid.horizontal, &_filtersX)) || FAILED(hr = makeBuffer(grid.vertical, &_filtersY)) ||
-		FAILED(hr = makeSurface(workFormat, _restoredX)) || FAILED(hr = makeSurface(workFormat, _predictedX)) ||
-		FAILED(hr = makeSurface(workFormat, _restored)) || FAILED(hr = makeSurface(DXGI_FORMAT_R32_FLOAT, _residual)) ||
-		FAILED(hr = _device->CreateComputeShader(VnGridRestoreHorizontalCS, sizeof(VnGridRestoreHorizontalCS), nullptr, &_horizontal)) ||
-		FAILED(hr = _device->CreateComputeShader(VnGridRestoreVerticalCS, sizeof(VnGridRestoreVerticalCS), nullptr, &_vertical))) return hr;
-	const UINT enabled[]{_width, _height, 1, 0};
-	_context->UpdateSubresource(_dimensions.Get(), 0, nullptr, enabled, 0, 0);
-	_recovered = grid.size;
+	if (FAILED(hr = _device->CreateShaderResourceView(_source.Get(), nullptr, &stage.input)) ||
+		FAILED(hr = _device->CreateBuffer(&buffer, &data, &stage.dimensions)) ||
+		FAILED(hr = makeBuffer(grid.horizontal, &stage.filtersX)) || FAILED(hr = makeBuffer(grid.vertical, &stage.filtersY)) ||
+		FAILED(hr = makeSurface(workFormat, stage.restoredX)) || FAILED(hr = makeSurface(workFormat, stage.predictedX)) ||
+		FAILED(hr = makeSurface(workFormat, stage.restored)) || FAILED(hr = makeSurface(DXGI_FORMAT_R32_FLOAT, stage.residual)) ||
+		FAILED(hr = makeSurface(DXGI_FORMAT_R8G8B8A8_UNORM, stage.output)) ||
+		FAILED(hr = _device->CreateComputeShader(VnGridRestoreHorizontalCS, sizeof(VnGridRestoreHorizontalCS), nullptr, &stage.horizontal)) ||
+		FAILED(hr = _device->CreateComputeShader(VnGridRestoreVerticalCS, sizeof(VnGridRestoreVerticalCS), nullptr, &stage.vertical)) ||
+		FAILED(hr = _device->CreateComputeShader(VnGridRestoreCompositeCS, sizeof(VnGridRestoreCompositeCS), nullptr, &stage.composite))) return hr;
+	_recovery.emplace(std::move(stage));
 	_rows.Reset();
 	_columns.Reset();
 	return S_OK;
 }
 
 void VnSamplingRestore::_PollGrid() noexcept {
-	if (_disabled || _recovered.cx) return;
+	if (_disabled || _recovery) return;
 	try {
 		using namespace std::chrono;
 		if (_probe.valid()) {
 			if (_probe.wait_for(0ms) != std::future_status::ready) return;
 			const Grid grid = _probe.get();
 			if (grid.size.cx) {
-				if (FAILED(_SetGrid(grid))) {
-					_filtersX.Reset();
-					_filtersY.Reset();
-					_restoredX = {};
-					_predictedX = {};
-					_restored = {};
-					_residual = {};
-					_horizontal.Reset();
-					_vertical.Reset();
-					_disabled = true;
-				}
+				if (FAILED(_SetGrid(grid))) _disabled = true;
 				return;
 			}
 			_nextProbe = steady_clock::now() + 2s;
@@ -328,16 +314,14 @@ void VnSamplingRestore::_PollGrid() noexcept {
 }
 
 bool VnSamplingRestore::Poll() noexcept {
-	const bool wasActive = _recovered.cx != 0;
+	if (_recovery) return false;
 	_PollGrid();
-	return !wasActive && _recovered.cx != 0;
+	return _recovery.has_value();
 }
 
 void VnSamplingRestore::Draw() noexcept {
-	if (!_recovered.cx && !_bgra) {
-		_context->CopyResource(_output.Get(), _source.Get());
-		return;
-	}
+	if (!_recovery) return;
+	const Recovery& stage = *_recovery;
 	auto dispatch = [&](ID3D11ComputeShader* shader, const std::array<ID3D11ShaderResourceView*, 4>& sources,
 		const std::array<ID3D11UnorderedAccessView*, 2>& outputs) {
 		_context->CSSetShader(shader, nullptr, 0);
@@ -349,15 +333,13 @@ void VnSamplingRestore::Draw() noexcept {
 		_context->CSSetUnorderedAccessViews(0, UINT(std::size(clearOutputs)), clearOutputs, nullptr);
 		_context->CSSetShaderResources(0, UINT(std::size(clear)), clear);
 	};
-	_context->CSSetConstantBuffers(0, 1, _dimensions.GetAddressOf());
-	if (!_recovered.cx) {
-		dispatch(_composite.Get(), {_input.Get(), nullptr, nullptr, nullptr}, {_destination.Get(), nullptr});
-		return;
-	}
-	dispatch(_horizontal.Get(), {_input.Get(), nullptr, nullptr, _filtersX.Get()}, {_restoredX.write.Get(), _predictedX.write.Get()});
-	dispatch(_vertical.Get(), {_restoredX.read.Get(), _predictedX.read.Get(), _input.Get(), _filtersY.Get()},
-		{_restored.write.Get(), _residual.write.Get()});
-	dispatch(_composite.Get(), {_input.Get(), _restored.read.Get(), _residual.read.Get(), nullptr}, {_destination.Get(), nullptr});
+	_context->CSSetConstantBuffers(0, 1, stage.dimensions.GetAddressOf());
+	dispatch(stage.horizontal.Get(), {stage.input.Get(), nullptr, nullptr, stage.filtersX.Get()},
+		{stage.restoredX.write.Get(), stage.predictedX.write.Get()});
+	dispatch(stage.vertical.Get(), {stage.restoredX.read.Get(), stage.predictedX.read.Get(), stage.input.Get(), stage.filtersY.Get()},
+		{stage.restored.write.Get(), stage.residual.write.Get()});
+	dispatch(stage.composite.Get(), {stage.input.Get(), stage.restored.read.Get(), stage.residual.read.Get(), nullptr},
+		{stage.output.write.Get(), nullptr});
 }
 
 }

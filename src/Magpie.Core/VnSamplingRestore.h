@@ -6,6 +6,7 @@
 #include <array>
 #include <chrono>
 #include <future>
+#include <optional>
 #include <vector>
 
 namespace Magpie {
@@ -15,8 +16,9 @@ class VnSamplingRestore {
 public:
 	HRESULT Initialize(ID3D11DeviceContext* context, ID3D11Texture2D* source) noexcept;
 	bool Matches(ID3D11Texture2D* source) const noexcept { return _source.Get() == source; }
-	ID3D11Texture2D* Output() const noexcept { return _output.Get(); }
-	SIZE RecoveredSize() const noexcept { return _recovered; }
+	// The capture itself is the working surface until a grid is proven.
+	ID3D11Texture2D* Output() const noexcept { return _recovery ? _recovery->output.texture.Get() : _source.Get(); }
+	SIZE RecoveredSize() const noexcept { return _recovery ? _recovery->size : SIZE{}; }
 	bool Poll() noexcept;
 	void Draw() noexcept;
 
@@ -43,14 +45,15 @@ private:
 
 	Microsoft::WRL::ComPtr<ID3D11DeviceContext> _context;
 	Microsoft::WRL::ComPtr<ID3D11Device> _device;
-	Microsoft::WRL::ComPtr<ID3D11Texture2D> _source, _output, _rows, _columns;
-	Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> _input;
-	Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> _destination;
-	Microsoft::WRL::ComPtr<ID3D11ComputeShader> _horizontal, _vertical, _composite;
-	Microsoft::WRL::ComPtr<ID3D11Buffer> _dimensions;
-	Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> _filtersX, _filtersY;
-	Surface _restoredX, _predictedX, _restored, _residual;
-	SIZE _recovered{};
+	Microsoft::WRL::ComPtr<ID3D11Texture2D> _source, _rows, _columns;
+	struct Recovery {
+		SIZE size{};
+		Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> input, filtersX, filtersY;
+		Microsoft::WRL::ComPtr<ID3D11ComputeShader> horizontal, vertical, composite;
+		Microsoft::WRL::ComPtr<ID3D11Buffer> dimensions;
+		Surface restoredX, predictedX, restored, residual, output;
+	};
+	std::optional<Recovery> _recovery;
 	std::future<Grid> _probe;
 	std::chrono::steady_clock::time_point _nextProbe{};
 	UINT _width = 0, _height = 0;

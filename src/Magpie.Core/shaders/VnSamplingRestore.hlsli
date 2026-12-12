@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 cbuffer CaptureDimensions : register(b0) {
 	uint2 Size;
-	uint RecoveryEnabled;
-	uint Reserved;
+	uint2 Reserved;
 };
 
 #define TAP_COUNT 24
@@ -62,10 +61,6 @@ groupshared float Residual[14][14];
 
 [numthreads(8, 8, 1)]
 void main(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
-	if (!RecoveryEnabled) {
-		if (all(id.xy < Size)) Output0[id.xy] = Source0.Load(int3(id.xy, 0));
-		return;
-	}
 	int2 tile = int2(group.xy * 8) - 3;
 	for (uint i = lane; i < 14 * 14; i += 64) {
 		int2 sampleAt = clamp(tile + int2(i % 14, i / 14), 0, int2(Size) - 1);

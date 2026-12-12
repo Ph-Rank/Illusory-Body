@@ -46,6 +46,10 @@ public:
 
 	void DrawForExport(const EffectDesc& desc, uint32_t passIdx) const noexcept;
 
+	// Switch the source of an existing graph without reallocating any
+	// intermediate surface. Only equivalent shader inputs are accepted.
+	bool RebindSource(ID3D11Texture2D* source) noexcept;
+
 	bool ResizeTextures(
 		const EffectDesc& desc,
 		const EffectOption& option,

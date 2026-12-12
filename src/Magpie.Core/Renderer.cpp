@@ -821,6 +821,17 @@ ID3D11Texture2D* Renderer::_PreparePlaySource() noexcept {
 
 bool Renderer::_RefreshSamplingRestore() noexcept {
 	if (!_samplingRestore || _waitingForCapturedFrame || _comparisonDrawer || !_samplingRestore->Poll()) return false;
+	// The initial graph reads the capture directly. A confirmed grid
+	// changes the working image exactly once, even on an idle WGC wake.
+	if (_effectDrawers.empty() || !_samplingRestore->Matches(_effectDrawers.front().GetTexture(0)) ||
+		!_effectDrawers.front().RebindSource(_samplingRestore->Output())) {
+		_samplingRestore.reset();
+		Logger::Get().Warn("Could not bind the recovered input; keeping the captured surface");
+		return false;
+	}
+	_vnPartial.reset();
+	if (_vnHybridStage) _vnHybridStage->Invalidate();
+	_InitializeVnRegionState();
 	const SIZE recovered = _samplingRestore->RecoveredSize();
 	Logger::Get().Info(fmt::format("Capture matches a bilinear {}x{} source grid; recovering fine detail",
 		recovered.cx, recovered.cy));
@@ -1614,8 +1625,7 @@ void Renderer::_InitializeVnRegionState() noexcept {
 		auto state = previous ? std::move(previous) : std::make_unique<VnIndirectState>();
 		const auto& options = ScalingWindow::Get().Options();
 		const auto* input = _effectDrawers.front().GetTexture(0);
-		const bool samePixels = input == _frameSource->GetOutput() ||
-			(_samplingRestore && input == _samplingRestore->Output() && !_samplingRestore->RecoveredSize().cx);
+		const bool samePixels = input == _frameSource->GetOutput();
 		const bool planDialogue = samePixels && !_playSource && options.autoProtectDialogue &&
 			!options.hybridDialogueRegion && !options.bitmapDialogueRegion;
 		if (state->InitializeAnime4K(_backendResources.GetD3DDC(), _effectDrawers,
@@ -1676,6 +1686,8 @@ void Renderer::_BackendRender(ID3D11Texture2D* effectsOutput, bool forced) noexc
 	}
 	using Clock = std::chrono::steady_clock;
 	const bool comparingBilinear = bool(_comparisonDrawer);
+	// Change the source before either planner can reuse the prior frame.
+	if (_RefreshSamplingRestore()) forced = true;
 	const bool planOnCpu = !comparingBilinear && bool(_vnPartial);
 	const auto beginCompare = _vnTimings && planOnCpu ? Clock::now() : Clock::time_point{};
 	auto plan = planOnCpu ? _vnPartial->Plan(!forced && !_effectsProfiler.IsProfiling()) : VnDirtyPlan{};
@@ -1730,10 +1742,7 @@ void Renderer::_BackendRender(ID3D11Texture2D* effectsOutput, bool forced) noexc
 		effectsOutput = _comparisonDrawer->GetOutputTexture();
 	} else {
 		_effectsProfiler.OnBeginEffects(d3dDC);
-		if (_samplingRestore) {
-			_RefreshSamplingRestore();
-			_samplingRestore->Draw();
-		}
+		if (_samplingRestore) _samplingRestore->Draw();
 		if (_playSource) {
 			EffectsProfiler disabledProfiler;
 			_playSource->Draw(disabledProfiler);

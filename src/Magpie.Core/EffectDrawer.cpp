@@ -323,6 +323,37 @@ void EffectDrawer::DrawForExport(const EffectDesc& desc, uint32_t passIdx) const
 	}
 }
 
+bool EffectDrawer::RebindSource(ID3D11Texture2D* source) noexcept {
+	if (!source || !_descriptorStore || _textures.empty()) return false;
+	auto* previous = _textures[0].get();
+	if (source == previous) return true;
+	for (const auto& texture : _textures) if (texture.get() == source) return false;
+
+	// The capture and the recovered surface both sample as normalized RGBA.
+	// Preserve dimensions, color space, and the interpretation of alpha.
+	const auto compatible = [](const D3D11_TEXTURE2D_DESC& desc) {
+		return (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM) &&
+			desc.MipLevels == 1 && desc.ArraySize == 1 && desc.SampleDesc.Count == 1 &&
+			(desc.BindFlags & D3D11_BIND_SHADER_RESOURCE);
+	};
+	D3D11_TEXTURE2D_DESC before{}, after{};
+	previous->GetDesc(&before);
+	source->GetDesc(&after);
+	if (!compatible(before) || !compatible(after) || before.Width != after.Width || before.Height != after.Height)
+		return false;
+	auto* oldView = _descriptorStore->GetShaderResourceView(previous);
+	auto* newView = _descriptorStore->GetShaderResourceView(source);
+	if (!oldView || !newView) return false;
+
+	// An effect can sample INPUT from multiple passes. Replace them all
+	// together, after the only fallible operation has succeeded.
+	for (auto& pass : _srvs) {
+		for (auto& view : pass) if (view == oldView) view = newView;
+	}
+	_textures[0].copy_from(source);
+	return true;
+}
+
 bool EffectDrawer::ResizeTextures(
 	const EffectDesc& desc,
 	const EffectOption& option,

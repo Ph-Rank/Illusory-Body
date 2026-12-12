@@ -179,11 +179,44 @@ def resident(args, case, model, work, target, kinds, expected_device):
     return trials
 
 
+def check_capture(args):
+    # Values divisible by 16 make both quarter-pixel filters exact in UNORM.
+    # Keep alpha independent so an accidental premultiplication is visible.
+    data = np.random.default_rng(721).integers(0, 16, (144, 256, 3), dtype=np.uint16) * 16
+    for axis in (0, 1):
+        edge = np.arange(data.shape[axis])
+        left = np.take(data, np.maximum(edge - 1, 0), axis=axis)
+        right = np.take(data, np.minimum(edge + 1, edge[-1]), axis=axis)
+        data = np.stack(((3 * data + left) // 4, (3 * data + right) // 4), axis=axis + 1)
+        data = data.reshape((288, -1, 3))
+    y, x = np.indices(data.shape[:2])
+    pixels = np.dstack((data, (11 * x + 7 * y) % 232 + 20)).astype(np.uint8)
+    folder = args.output / "capture"
+    folder.mkdir()
+    Image.fromarray(pixels).save(folder / "input.png")
+    report = {}
+    for model in dict.fromkeys(args.model or NETWORKS):
+        destination = args.output / model
+        cmd = [str(args.lab), "--adapter", args.adapter, str(args.output), model, str(folder),
+               str(destination), "823", "463", "0", args.precision, "--check-capture"]
+        result = subprocess.run(cmd, capture_output=True, timeout=120)
+        destination.with_suffix(".log").write_bytes(result.stdout + b"\n" + result.stderr)
+        if result.returncode:
+            raise RuntimeError(f"{model} failed: {result.stderr.decode(errors='replace')[-400:]}")
+        report[model] = json.loads(result.stdout)
+        if report[model] != dict(direct=True, recovered=True, alpha=True, restored=True):
+            raise RuntimeError(f"Incomplete source coverage for {model}")
+        print(model, "capture PASS", flush=True)
+    (args.output / "result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lab", required=True, type=lambda p: Path(p).resolve(strict=True))
     parser.add_argument("--effects", required=True, type=lambda p: Path(p).resolve(strict=True))
     parser.add_argument("--output", required=True, type=lambda p: Path(p).resolve())
+    parser.add_argument("--check-capture", action="store_true", help="Verify BGRA, alpha and confirmed grid transitions instead of animated cases")
     parser.add_argument("--model", choices=NETWORKS, action="append")
     parser.add_argument("--case", choices=SIZES, action="append")
     parser.add_argument("--precision", choices=("native", "fp32"), default="native")
@@ -192,11 +225,15 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.laps <= 200:
         parser.error("Expected 0..200 laps")
+    if args.check_capture and (args.case or args.laps):
+        parser.error("Capture verification cannot select animated cases or timing laps")
     if args.output == args.effects or args.effects in args.output.parents:
         parser.error("Keep results outside the shader tree")
     args.output.mkdir(parents=True)
     (args.output / ".vn-effect-lab").touch()
     shutil.copytree(args.effects, args.output / "effects")
+    if args.check_capture:
+        return check_capture(args)
     report = {}
     for case in dict.fromkeys(args.case or ["fractional"]):
         size, target = SIZES[case]
