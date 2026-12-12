@@ -251,12 +251,73 @@ public:
         return _output.get() == texture && resource.get() == texture;
     }
 
+    ID3D11Texture2D* incoming = nullptr;
     bool enabled = true;
     FrameSourceState result = FrameSourceState::NewFrame;
 private:
     bool _Initialize() noexcept override { return true; }
-    FrameSourceState _Update() noexcept override { return result; }
+    FrameSourceState _Update() noexcept override {
+        if (incoming) _deviceResources->GetD3DDC()->CopyResource(_output.get(), incoming);
+        return result;
+    }
 };
+
+// Exercise the full transition matrix, including a rejected in-place
+// write before a rotating retry. Always deliver the same authored stream.
+void CheckDetectionPolicy(DeviceResources& resources, ID3D11Texture2D* a, ID3D11Texture2D* b) {
+    using State = FrameSourceState;
+    using Mode = DuplicateFrameDetectionMode;
+    auto* device = resources.GetD3DDevice();
+    BackendDescriptorStore store;
+    store.Initialize(device);
+    D3D11_TEXTURE2D_DESC td{};
+    a->GetDesc(&td);
+    winrt::com_ptr<ID3D11Texture2D> one, two;
+    winrt::check_hresult(device->CreateTexture2D(&td, nullptr, one.put()));
+    winrt::check_hresult(device->CreateTexture2D(&td, nullptr, two.put()));
+    for (auto policy : { FrameDetection{Mode::Always}, FrameDetection{Mode::Dynamic},
+                         FrameDetection{Mode::Dynamic, true}, FrameDetection{Mode::Never} }) {
+        CropSource source(one.get());
+        Require(source.Initialize(resources, store, policy), "Cannot initialize test detector");
+        const auto step = [&](ID3D11Texture2D* pixels, bool rotate, State expected, State result = State::NewFrame) {
+            auto* current = source.GetOutput();
+            auto* spare = current == one.get() ? two.get() : one.get();
+            source.incoming = pixels;
+            source.result = result;
+            const auto observed = rotate ? source.UpdateInto(spare) : source.Update();
+            Require(observed == expected && source.Reads(rotate && observed == State::NewFrame ? spare : current),
+                    "Incorrect frame state, saved history or published texture");
+        };
+        const auto repeat = policy.mode == Mode::Never ? State::NewFrame : State::Waiting;
+        step(a, false, State::NewFrame);
+        step(b, true, State::NewFrame);
+        for (auto fault : {State::Waiting, State::BlackOpening, State::Error}) {
+            step(a, false, fault, fault);
+            step(a, true, fault, fault);
+            step(b, true, repeat);
+            step(a, true, State::NewFrame);
+            step(a, false, repeat);
+            step(b, false, State::NewFrame);
+            step(b, true, repeat);
+        }
+        // Sixteen changes, one skipped check. Then ten changes and two
+        // skipped checks. With statistics enabled all three must be counted.
+        auto* last = b;
+        for (unsigned pass = 1; pass <= 2; ++pass) {
+            for (unsigned i = 0; i < (pass == 1 ? 16u : 10u); ++i) {
+                last = last == a ? b : a;
+                step(last, (i & 2) != 0, State::NewFrame);
+            }
+            for (unsigned i = 0; i < pass; ++i) {
+                step(last, i == 0, policy.mode == Mode::Always ? State::Waiting : State::NewFrame);
+            }
+        }
+        step(last, true, repeat);
+        const uint32_t expected = policy.statistics ? 3u : 0u;
+        Require(source.GetStatisticsForDynamicDetection() == std::pair{expected, expected},
+                "Dynamic duplicate prediction counters changed");
+    }
+}
 
 void CheckCropHistory(DeviceResources& resources, ID3D11Texture2D* capture) {
     using State = FrameSourceState;
@@ -291,6 +352,7 @@ void CheckCropHistory(DeviceResources& resources, ID3D11Texture2D* capture) {
         "A changed crop was ignored");
     Require(source.UpdateInto(capture) == State::NewFrame && source.Reads(capture),
         "Failed to rotate back to the original crop");
+    CheckDetectionPolicy(resources, capture, spare.get());
 }
 
 void CheckCapture(DeviceResources& resources, const fs::path& file, const fs::path& outputFolder,
@@ -410,8 +472,10 @@ void RenderSequence(DeviceResources& resources, const std::vector<fs::path>& fra
     }
     const auto acquire = [&](ID3D11Texture2D* pixels) {
         auto* spare = changes ? changes->SpareCapture() : nullptr;
-        context->CopyResource(spare ? spare : source, pixels);
-        if (capture) {
+        if (!capture) {
+            context->CopyResource(spare ? spare : source, pixels);
+        } else {
+            capture->incoming = pixels;
             const auto result = spare ? capture->UpdateInto(spare) : capture->Update();
             if (result == FrameSourceState::Waiting) return false;
             Require(result == FrameSourceState::NewFrame, "Capture benchmark failed to acquire the surface");

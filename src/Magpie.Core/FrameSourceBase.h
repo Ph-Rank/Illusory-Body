@@ -106,16 +106,20 @@ protected:
 
 private:
 	FrameDetection _detection{};
-	bool _InitCheckingForDuplicateFrame();
-
-	bool _IsDuplicateFrame();
+	FrameSourceState _Acquire(ID3D11ShaderResourceView* retained) noexcept;
+	bool _InitCheckingForDuplicateFrame() noexcept;
+	bool _SaveLastFrame() noexcept;
+	bool _IsDuplicateFrame(ID3D11ShaderResourceView* previous) noexcept;
 
 	winrt::com_ptr<ID3D11ComputeShader> _dupFrameProbeCS;
 
 	// (预测错误帧数, 总计跳过帧数)
 	std::atomic<std::pair<uint32_t, uint32_t>> _statistics;
 
-	// 用于检查重复帧
+	// The latest accepted image lives in _output until in-place capture
+	// might overwrite it. Keep one backup only for those acquisitions.
+	bool _detectionUnavailable = false;
+	bool _savedLastFrame = false;
 	winrt::com_ptr<ID3D11Texture2D> _prevFrame;
 	winrt::com_ptr<ID3D11ShaderResourceView> _prevFrameSrv;
 	uint16_t _nextSkipCount;

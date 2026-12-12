@@ -21,11 +21,9 @@ FrameSourceBase::FrameSourceBase() noexcept :
 	_nextSkipCount(INITIAL_SKIP_COUNT), _framesLeft(INITIAL_CHECK_COUNT) {}
 
 FrameSourceBase::~FrameSourceBase() noexcept {
-	const HWND hwndSrc = ScalingWindow::Get().SrcTracker().Handle();
-
 	// 还原窗口圆角
 	if (_roundCornerDisabled) {
-		_roundCornerDisabled = false;
+		const HWND hwndSrc = ScalingWindow::Get().SrcTracker().Handle();
 
 		INT attr = DWMWCP_DEFAULT;
 		HRESULT hr = DwmSetWindowAttribute(
@@ -70,7 +68,7 @@ FrameSourceState FrameSourceBase::UpdateInto(ID3D11Texture2D* spare) noexcept {
 	auto* currentView = _outputSrv;
 	_output.copy_from(spare);
 	_outputSrv = view;
-	const auto result = Update();
+	const auto result = _Acquire(currentView);
 	if (result != FrameSourceState::NewFrame) {
 		_output = std::move(current);
 		_outputSrv = currentView;
@@ -79,95 +77,60 @@ FrameSourceState FrameSourceBase::UpdateInto(ID3D11Texture2D* spare) noexcept {
 }
 
 FrameSourceState FrameSourceBase::Update() noexcept {
-	const FrameSourceState state = _Update();
+	return _Acquire(nullptr);
+}
 
-	if (state != FrameSourceState::NewFrame || _detection.mode == DuplicateFrameDetectionMode::Never) {
-		return state;
+FrameSourceState FrameSourceBase::_Acquire(ID3D11ShaderResourceView* retained) noexcept {
+	// In-place capture may write before returning Waiting, BlackOpening or
+	// Error. Save at most once, until a new frame is accepted. A rotating
+	// capture already has the old pixels and never needs that copy.
+	const bool check = _isCheckingForDuplicateFrame || _detection.statistics;
+	if (!retained && _dupFrameCS && check && !_savedLastFrame && !_SaveLastFrame()) {
+		Logger::Get().Error("Duplicate frame history unavailable");
+		_dupFrameCS = nullptr;
+		_detectionUnavailable = true;
 	}
 
-	ID3D11DeviceContext4* d3dDC = _deviceResources->GetD3DDC();
-
-	if (!_prevFrame) {
-		if (_InitCheckingForDuplicateFrame()) {
-			d3dDC->CopyResource(_prevFrame.get(), _output.get());
-		} else {
+	const FrameSourceState state = _Update();
+	if (state != FrameSourceState::NewFrame || _detection.mode == DuplicateFrameDetectionMode::Never ||
+		_detectionUnavailable) {
+		return state;
+	}
+	if (!_dupFrameCS) {
+		if (!_InitCheckingForDuplicateFrame()) {
 			Logger::Get().Error("_InitCheckingForDuplicateFrame 失败");
-			_prevFrame = nullptr;
-			_prevFrameSrv = nullptr;
+			_detectionUnavailable = true;
 		}
-
 		return FrameSourceState::NewFrame;
 	}
 
-	if (_detection.mode == DuplicateFrameDetectionMode::Always) {
-		// 总是检查重复帧
-		if (_IsDuplicateFrame()) {
-			return FrameSourceState::Waiting;
-		} else {
-			d3dDC->CopyResource(_prevFrame.get(), _output.get());
-			return FrameSourceState::NewFrame;
-		}
+	const bool duplicate = check && _IsDuplicateFrame(_savedLastFrame ? _prevFrameSrv.get() : retained);
+	if (_isCheckingForDuplicateFrame && duplicate) {
+		_framesLeft = INITIAL_CHECK_COUNT;
+		_nextSkipCount = INITIAL_SKIP_COUNT;
+		return FrameSourceState::Waiting;
 	}
 
-	///////////////////////////////////////////////
-	//
-	// 动态检查重复帧，见 #787
-	//
-	///////////////////////////////////////////////
-
-	const bool isStatisticsEnabled = _detection.statistics;
-
-	if (_isCheckingForDuplicateFrame) {
-		if (--_framesLeft == 0) {
-			_isCheckingForDuplicateFrame = false;
-			_framesLeft = _nextSkipCount;
-			if (_nextSkipCount < MAX_SKIP_COUNT) {
-				// 增加下一次连续跳过检查的帧数
-				++_nextSkipCount;
-			}
-		}
-
-		if (_IsDuplicateFrame()) {
-			_isCheckingForDuplicateFrame = true;
-			_framesLeft = INITIAL_CHECK_COUNT;
-			_nextSkipCount = INITIAL_SKIP_COUNT;
-			return FrameSourceState::Waiting;
-		} else {
-			if (_isCheckingForDuplicateFrame || isStatisticsEnabled) {
-				d3dDC->CopyResource(_prevFrame.get(), _output.get());
-			}
-			return FrameSourceState::NewFrame;
-		}
-	} else {
-		if (--_framesLeft == 0) {
-			_isCheckingForDuplicateFrame = true;
-			// 第 2 次连续检查 10 帧，之后逐渐减少，从第 16 次开始只连续检查 2 帧
-			_framesLeft = uint32_t((-4 * (int)_nextSkipCount + 78) / 7);
-			
-			if (!isStatisticsEnabled) {
-				// 下一帧将检查重复帧，需要复制此帧
-				d3dDC->CopyResource(_prevFrame.get(), _output.get());
-			}
-		}
-
-		if (isStatisticsEnabled) {
-			const bool isDuplicate = _IsDuplicateFrame();
-			if (!isDuplicate) {
-				d3dDC->CopyResource(_prevFrame.get(), _output.get());
-			}
-
-			std::pair<uint32_t, uint32_t> statistics = _statistics.load(std::memory_order_relaxed);
-			if (isDuplicate) {
-				// 预测错误
-				++statistics.first;
-			}
-			// 总帧数
+	_savedLastFrame = false;
+	if (_detection.mode == DuplicateFrameDetectionMode::Dynamic) {
+		if (!_isCheckingForDuplicateFrame && _detection.statistics) {
+			auto statistics = _statistics.load(std::memory_order_relaxed);
+			statistics.first += duplicate;
 			++statistics.second;
 			_statistics.store(statistics, std::memory_order_relaxed);
 		}
-
-		return FrameSourceState::NewFrame;
+		if (--_framesLeft == 0) {
+			_isCheckingForDuplicateFrame = !_isCheckingForDuplicateFrame;
+			if (_isCheckingForDuplicateFrame) {
+				// Resume with 10 checks, gradually declining to two.
+				_framesLeft = uint16_t((78 - 4 * _nextSkipCount) / 7);
+			} else {
+				_framesLeft = _nextSkipCount;
+				if (_nextSkipCount < MAX_SKIP_COUNT) ++_nextSkipCount;
+			}
+		}
 	}
+	return FrameSourceState::NewFrame;
 }
 
 std::pair<uint32_t, uint32_t> FrameSourceBase::GetStatisticsForDynamicDetection() const noexcept {
@@ -265,27 +228,34 @@ bool FrameSourceBase::_GetMapToOriginDPI(HWND hWnd, double& a, double& bx, doubl
 	return true;
 }
 
-bool FrameSourceBase::_InitCheckingForDuplicateFrame() {
-	ID3D11Device5* d3dDevice = _deviceResources->GetD3DDevice();
+bool FrameSourceBase::_SaveLastFrame() noexcept {
+	if (!_prevFrame) {
+		auto* device = _deviceResources->GetD3DDevice();
+		D3D11_TEXTURE2D_DESC td;
+		_output->GetDesc(&td);
+		_prevFrame = DirectXHelper::CreateTexture2D(
+			device, td.Format, td.Width, td.Height, D3D11_BIND_SHADER_RESOURCE);
+		if (!_prevFrame) return false;
+		const HRESULT hr = device->CreateShaderResourceView(_prevFrame.get(), nullptr, _prevFrameSrv.put());
+		if (FAILED(hr)) {
+			Logger::Get().ComError("CreateShaderResourceView 失败", hr);
+			_prevFrame = nullptr;
+			return false;
+		}
+	}
+	_deviceResources->GetD3DDC()->CopyResource(_prevFrame.get(), _output.get());
+	_savedLastFrame = true;
+	return true;
+}
 
+bool FrameSourceBase::_InitCheckingForDuplicateFrame() noexcept {
+	auto* d3dDevice = _deviceResources->GetD3DDevice();
 	D3D11_TEXTURE2D_DESC td;
 	_output->GetDesc(&td);
 
-	_prevFrame = DirectXHelper::CreateTexture2D(
-		d3dDevice, td.Format, td.Width, td.Height, D3D11_BIND_SHADER_RESOURCE);
-	if (!_prevFrame) {
-		return false;
-	}
-
-	HRESULT hr = d3dDevice->CreateShaderResourceView(_prevFrame.get(), nullptr, _prevFrameSrv.put());
-	if (FAILED(hr)) {
-		Logger::Get().ComError("CreateShaderResourceView 失败", hr);
-		return false;
-	}
-
 	if (!_InitFrameFlag()) return false;
 
-	hr = d3dDevice->CreateComputeShader(
+	HRESULT hr = d3dDevice->CreateComputeShader(
 		DuplicateFrameCS, sizeof(DuplicateFrameCS), nullptr, _dupFrameCS.put());
 	if (FAILED(hr)) {
 		Logger::Get().ComError("CreateComputeShader 失败", hr);
@@ -340,11 +310,12 @@ bool FrameSourceBase::_InitFrameFlag() noexcept {
 	return true;
 }
 
-bool FrameSourceBase::_IsDuplicateFrame() {
+bool FrameSourceBase::_IsDuplicateFrame(ID3D11ShaderResourceView* previous) noexcept {
+	assert(previous && previous != _outputSrv);
 	// 检查是否和前一帧相同
 	ID3D11DeviceContext4* d3dDC = _deviceResources->GetD3DDC();
 
-	ID3D11ShaderResourceView* srvs[]{ _outputSrv, _prevFrameSrv.get() };
+	ID3D11ShaderResourceView* srvs[]{ _outputSrv, previous };
 	d3dDC->CSSetShaderResources(0, 2, srvs);
 
 	ID3D11SamplerState* sam = _deviceResources->GetSampler(
