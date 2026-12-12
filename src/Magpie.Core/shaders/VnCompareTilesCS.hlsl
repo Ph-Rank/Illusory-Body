@@ -26,12 +26,12 @@ void Compare(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint ind
             }
         }
     }
+    // First observer owns the tile. No readback or second group
+    // barrier is needed and equal tiles never write the global buffer.
     if (different) {
-        InterlockedOr(TileChanged, 1u);
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    if (index == 0 && TileChanged != 0u) {
+        uint observed;
+        InterlockedOr(TileChanged, 1u, observed);
+        if (observed) return;
         const uint2 farCorner = min(tileStart + 16u, SourceSize);
         const uint2 grid = (SourceSize + 15u) / 16u;
         // floor(4 * group / grid) without division. Rounding an odd
