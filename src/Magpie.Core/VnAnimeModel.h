@@ -15,7 +15,7 @@ struct VnAnimeModel {
 };
 
 inline constexpr VnAnimeModel VnAnimeModels[]{
-	{"Anime4K\\Anime4K_Upscale_Denoise_L", "9f1e62a8d1fac368a530fe329ca80a6e65a61b29ee9f2205c4ee15eed1a54325", 4},
+	{"Anime4K\\Anime4K_Upscale_Denoise_L", "e750ed7d7fb606c9492aa2efa43a469d8d351969542a5027fe860d074b73ea09", 4},
 	{"Anime4K\\Anime4K_Upscale_Denoise_VL", "3df1e8d46b340600df509471313b94f46513b783b020eef0a36abe6b0f355d25", 8},
 	{"Anime4K\\Anime4K_Upscale_Denoise_UL", "256cadf9f9dae003f3563b95ba6f877af328b36e2c19f8a5e3524b7cd3c4b75a", 8}
 };
