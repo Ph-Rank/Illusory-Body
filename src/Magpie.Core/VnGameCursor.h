@@ -35,6 +35,8 @@ struct GameCursorReading {
 // timer, pointer packet or button permission is created by this watch.
 class CursorWatch {
 public:
+	static constexpr ULONGLONG Interval = 15;
+
 	void Observe(CursorAnchor anchor, HWND hit, ULONGLONG now) noexcept {
 		_anchor = anchor;
 		_hit = hit;
@@ -65,7 +67,6 @@ private:
 		_due = now + Interval;
 		return true;
 	}
-	static constexpr ULONGLONG Interval = 15;
 	CursorAnchor _anchor{};
 	HWND _hit{};
 	ULONGLONG _due = 0;
@@ -81,7 +82,22 @@ public:
 	HCURSOR Image() const noexcept { return _owned.get(); }
 	HCURSOR Or(HCURSOR fallback) const noexcept { return Known() ? Image() : fallback; }
 	HCURSOR OrArrow() const noexcept { return Known() ? Image() : LoadCursorW(nullptr, IDC_ARROW); }
-	void Forget() noexcept { _original.reset(); }
+	void Forget() noexcept { _original.reset(); EndResume(); }
+
+	// Right after retiring a contact, CURSOR_SUPPRESSED can clear before
+	// the game image becomes readable. Keep only an already known image
+	// through the first few passive reads. Never synthesize an arrow,
+	// extend the deadline on motion, or defer the first visible image.
+	void ResumeMouse(ULONGLONG now) noexcept {
+		_resumeUntil = Known() && Image() ? now + 3 * CursorWatch::Interval : 0;
+	}
+	void EndResume() noexcept { _resumeUntil = 0; }
+	bool Resuming() const noexcept { return _resumeUntil != 0; }
+	bool DeferEmpty(HCURSOR shape, ULONGLONG now) noexcept {
+		if (!shape && now < _resumeUntil) return true;
+		EndResume();
+		return false;
+	}
 
 	bool Update(HCURSOR source) noexcept {
 		if (Matches(source)) return false;
@@ -96,6 +112,7 @@ private:
 	struct Destroy {
 		void operator()(HCURSOR copy) const noexcept { DestroyCursor(copy); }
 	};
+	ULONGLONG _resumeUntil = 0;
 	std::optional<HCURSOR> _original;
 	std::unique_ptr<std::remove_pointer_t<HCURSOR>, Destroy> _owned;
 };

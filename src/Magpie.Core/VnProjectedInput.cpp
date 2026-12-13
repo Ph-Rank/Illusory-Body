@@ -1091,9 +1091,15 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		const InputCore::GameCursorReading reading{touchInRange, sampled,
 			pointerSession.IsNative() && relay->LocalGameCursorMasked(), transparentCursor.get()};
 		const auto game = reading.Resolve(cursor);
-		if (!game || gameCursor.Matches(*game) || (expected && (!CanReadGameCursor() || !RelayAllowed()))) return false;
+		if (!game || (!gameCursor.Resuming() && gameCursor.Matches(*game)) ||
+			(expected && (!CanReadGameCursor() || !RelayAllowed()))) return false;
 		const auto hit = WindowFromPoint(lastNative);
 		if ((expected && hit != expected) || !ScalingWindow::Get().SrcTracker().OwnsInputWindow(hit)) return false;
+		if (gameCursor.Resuming()) {
+			if (!reading.nativeMasked) gameCursor.EndResume();
+			else if (gameCursor.DeferEmpty(*game, GetTickCount64())) return false;
+			if (gameCursor.Matches(*game)) return false;
+		}
 		if (!touchInRange && *game != LoadCursorW(nullptr, IDC_ARROW)) nativeCursorFeedback = true;
 		return gameCursor.Update(*game);
 	}
@@ -2839,6 +2845,8 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			return false;
 		}
 		if (report.localMouse) {
+			if (useNative && !wasNative && (touchCursorHidden || touchInRange))
+				gameCursor.ResumeMouse(GetTickCount64());
 			touchCursorHidden = false;
 			softwareHover.reset();
 			const auto at = useNative && wasNative && relay->LocalGameCursorMasked() ?
@@ -2860,6 +2868,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 				hasDisplayPointer = displayedPointer.Move(at);
 			}
 		} else if (previousLocal) {
+			gameCursor.EndResume();
 			localPressHits.Clear();
 			HideTouchCursor();
 		}

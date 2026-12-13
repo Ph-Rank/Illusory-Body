@@ -401,6 +401,28 @@ void TestGameCursor() {
 	c.hCursor = nullptr;
 	Check(local.Resolve(c) == nullptr && !touch.Resolve(c) && sample.Resolve(c) == nullptr,
 		"explicit null differs from a missing contact image");
+
+	Check(!icon.DeferEmpty(nullptr, 90), "a local mouse alone can always hide");
+	icon.ResumeMouse(100);
+	Check(icon.Resuming() && icon.DeferEmpty(nullptr, 100) && icon.DeferEmpty(nullptr, 144) &&
+		icon.Matches(cross), "a temporary null keeps only the confirmed game image");
+	Check(!icon.DeferEmpty(nullptr, 145) && !icon.Resuming() && icon.Update(nullptr),
+		"repeated reads cannot postpone a persistent hide");
+	icon.ResumeMouse(200);
+	Check(!icon.Resuming() && !icon.DeferEmpty(nullptr, 201) && icon.Hidden(),
+		"never manufacture a pointer for a hidden game");
+	Check(icon.Update(cross), "game may switch its pointer back on");
+	icon.ResumeMouse(300);
+	Check(!icon.DeferEmpty(cross, 301) && !icon.DeferEmpty(nullptr, 302),
+		"even the same image validates subsequent hides immediately");
+	icon.ResumeMouse(400);
+	Check(!icon.DeferEmpty(arrow, 401) && icon.Update(arrow) && !icon.Resuming(),
+		"the latest image wins without waiting");
+	icon.ResumeMouse(500);
+	icon.Forget();
+	icon.ResumeMouse(501);
+	Check(!icon.Resuming() && !icon.Known() && !icon.DeferEmpty(nullptr, 502),
+		"a stale copy cannot follow a canceled session");
 }
 
 void TestCursorMask() {
