@@ -15,7 +15,8 @@ struct PlaybackRun {
 static_assert(sizeof(PlaybackRun) == 16 && alignof(PlaybackRun) == 8);
 extern "C" {
 	PlaybackRun ib_run_init() noexcept;
-	PlaybackRun ib_run_command(PlaybackRun, uint64_t observed, uint32_t code, uint32_t capabilities) noexcept;
+	PlaybackRun ib_run_transition(uint64_t generation, uint32_t phase, uint64_t observed,
+		uint32_t code, uint32_t capabilities) noexcept;
 }
 } // namespace Detail
 
@@ -50,7 +51,8 @@ public:
 
 private:
 	Action Step(uint64_t ticket, Event event, uint32_t capabilities = 0) noexcept {
-		_run = Detail::ib_run_command(_run, ticket, uint32_t(event), capabilities);
+		_run = Detail::ib_run_transition(_run.generation, uint32_t(_run.phase),
+			ticket, uint32_t(event), capabilities);
 		return _run.action;
 	}
 	Detail::PlaybackRun _run;

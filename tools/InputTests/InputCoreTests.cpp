@@ -175,6 +175,14 @@ void TestFeedback() {
 
 void TestPlayback() {
 	using Action = Vn::PlaybackSession::Action;
+	using Phase = Vn::Detail::PlaybackPhase;
+	constexpr uint64_t highTicket = (1ull << 55) + 37;
+	auto invalid = Vn::Detail::ib_run_transition(highTicket, UINT32_MAX, highTicket, 1, 0);
+	Check(invalid.generation == highTicket && invalid.phase == Phase::Idle && invalid.action == Action::Fail,
+		"unknown controller phase cannot launch a worker");
+	auto malformed = Vn::Detail::ib_run_transition(highTicket, uint32_t(Phase::Starting), highTicket, 2, UINT32_MAX);
+	Check(malformed.generation == highTicket && malformed.phase == Phase::Starting && malformed.action == Action::Ignore,
+		"unrecognized flags cannot present a frame");
 	Vn::PlaybackSession run;
 	Check(!run.Active() && !run.Presented(0), "idle run cannot present");
 	Check(run.Begin(true), "start automatic high-performance attempt");

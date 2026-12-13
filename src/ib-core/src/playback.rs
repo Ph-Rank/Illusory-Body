@@ -115,17 +115,42 @@ impl Run {
         }
     }
 
-    pub fn command(&mut self, observed: u64, code: u32, capabilities: u32) -> Self {
-        let event = match code {
-            1 => Event::Begin {
-                prefer_fast: capabilities & 1 != 0,
+    // Raw values must be validated before constructing any enum. The last
+    // action was an output only and is deliberately absent from the request.
+    pub fn dispatch(
+        generation: u64,
+        phase: u32,
+        observed: u64,
+        code: u32,
+        capabilities: u32,
+    ) -> Self {
+        use Phase::*;
+        let mut state = Self {
+            generation,
+            ..Self::default()
+        };
+        state.phase = match phase {
+            0 => Idle,
+            1 => Starting,
+            2 => TryingFastAdapter,
+            3 => TryingGdi,
+            4 => Playing,
+            _ => return state.finish(Action::Fail),
+        };
+        state.command(observed, code, capabilities)
+    }
+
+    fn command(&mut self, observed: u64, code: u32, capabilities: u32) -> Self {
+        let event = match (code, capabilities) {
+            (1, 0..=1) => Event::Begin {
+                prefer_fast: capabilities != 0,
             },
-            2 => Event::Presented,
-            3 => Event::Failed {
+            (2, 0) => Event::Presented,
+            (3, 0..=3) => Event::Failed {
                 can_change_adapter: capabilities & 1 != 0,
                 can_change_capture: capabilities & 2 != 0,
             },
-            4 => Event::Stop,
+            (4, 0) => Event::Stop,
             _ => return self.ignore(),
         };
         *self = self.transition(observed, event);
@@ -151,6 +176,40 @@ mod tests {
         assert_eq!(r.command(b.generation, 3, 3).action, Action::Fail);
         assert_eq!(r.phase, Phase::Idle);
         assert_eq!(r.command(b.generation, 2, 0).action, Action::Ignore);
+    }
+
+    #[test]
+    fn wire_values_are_checked_before_interpreting_a_controller_command() {
+        use Phase::*;
+        let ticket = u64::from(u32::MAX) + 42;
+        for phase in [Idle, Starting, TryingFastAdapter, TryingGdi, Playing] {
+            for observed in [ticket, ticket - 1] {
+                for code in [0, 1, 2, 3, 4, 5, u32::MAX] {
+                    for flags in [0, 1, 2, 3, 4, u32::MAX] {
+                        let mut r = Run {
+                            generation: ticket,
+                            phase,
+                            action: Action::Queue,
+                        };
+                        let next = Run::dispatch(ticket, phase as u32, observed, code, flags);
+                        assert_eq!(next, r.command(observed, code, flags));
+                        if !matches!((code, flags), (1, 0..=1) | (2 | 4, 0) | (3, 0..=3)) {
+                            assert_eq!(
+                                (next.generation, next.phase, next.action),
+                                (ticket, phase, Action::Ignore)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for phase in [5, u32::MAX] {
+            let invalid = Run::dispatch(ticket, phase, ticket, 1, 0);
+            assert_eq!(
+                (invalid.generation, invalid.phase, invalid.action),
+                (ticket, Idle, Action::Fail)
+            );
+        }
     }
 
     #[test]
@@ -189,8 +248,8 @@ mod tests {
             let id = r.command(0, 1, 1).generation;
             assert_ne!(id, 0);
             assert_eq!(r.command(id, 4, 0).action, Action::Retire);
-            for code in [2, 3, 4, 999] {
-                assert_eq!(r.command(id, code, 3).action, Action::Ignore);
+            for (code, flags) in [(2, 0), (3, 3), (4, 0), (999, 0)] {
+                assert_eq!(r.command(id, code, flags).action, Action::Ignore);
                 assert_eq!(r.phase, Phase::Idle);
             }
         }

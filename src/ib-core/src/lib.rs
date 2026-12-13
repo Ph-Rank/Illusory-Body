@@ -121,13 +121,14 @@ pub extern "C" fn ib_run_init() -> playback::Run {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn ib_run_command(
-    mut state: playback::Run,
+pub extern "C" fn ib_run_transition(
+    generation: u64,
+    phase: u32,
     observed: u64,
     code: u32,
     capabilities: u32,
 ) -> playback::Run {
-    state.command(observed, code, capabilities)
+    playback::Run::dispatch(generation, phase, observed, code, capabilities)
 }
 
 #[unsafe(no_mangle)]
