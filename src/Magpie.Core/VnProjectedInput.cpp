@@ -3062,19 +3062,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		return true;
 	}
 
-	void Tick() {
-		if (canceling || detached) return;
-		if (advancing) { Schedule(6); return; }
-		advancing=true;
-		const auto finished=wil::scope_exit([this]{advancing=false;});
-		StopTimer();
-		if (AdvanceLocalCursorRecovery()) return;
-		if (!Current()) { Cancel(); return; }
-		if (relay) {
-			PublishRelay();
-			CollectRelay();
-			if (AdvanceRelay()) return;
-		}
+	bool ReadyForGesture() {
 		if (wheelTargetToCover) {
 			const auto target = *wheelTargetToCover;
 			const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(target.coverAt-std::chrono::steady_clock::now());
@@ -3082,15 +3070,15 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			if (remaining.count() > 0 && GetCursorInfo(&cursor) && SamePoint(cursor.ptScreenPos,target.point) &&
 				(cursor.flags & CURSOR_SUPPRESSED)) {
 				Schedule(UINT(std::clamp<int64_t>(remaining.count(),2,4)));
-				return;
+				return false;
 			}
 			wheelTargetToCover.reset();
-			if (!CoverWheelTarget(target.point)) { Cancel(); return; }
-			if (DeferWheelUntil(wheelDispatchDue)) return;
+			if (!CoverWheelTarget(target.point)) { Cancel(); return false; }
+			if (DeferWheelUntil(wheelDispatchDue)) return false;
 		}
 		// Another wake can precede the timer after the last detent. Keep the
 		// native point through the game's window-message read interval.
-		if (pending.empty() && returning && !restoring && !exiting && DeferWheelUntil(wheelDispatchDue)) return;
+		if (pending.empty() && returning && !restoring && !exiting && DeferWheelUntil(wheelDispatchDue)) return false;
 		if (!pending.empty() && pending.front().hover && (tracking || pending.size() > 1)) {
 			// A button or wheel has its own target. Finishing the old hover
 			// first would let its deferred move replace that target in games
@@ -3101,9 +3089,9 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		}
 		if (!pending.empty() && pending.front().sdlMouseSample) {
 			auto sample = pending.Begin();
-			if (!AdvanceSdlMouseSample(sample.Get()) || !sample.Current()) return;
+			if (!AdvanceSdlMouseSample(sample.Get()) || !sample.Current()) return false;
 		}
-		if (awaitingSystemPointer && pending.empty() && !returning) { CheckDisplayPointer(); return; }
+		if (awaitingSystemPointer && pending.empty() && !returning) { CheckDisplayPointer(); return false; }
 		if (secondLeaveSample) {
 			POINT at{};
 			secondLeaveSample = false;
@@ -3112,18 +3100,18 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 				TRACKMOUSEEVENT leave{sizeof(leave),TME_LEAVE,source,0};
 				TrackMouseEvent(&leave);
 				Schedule(16);
-				return;
+				return false;
 			}
 		}
 		ObserveDisplayMovement();
 		ObservePointerBetweenPackets();
 		if (unmarkedMove) {
-			if (std::chrono::steady_clock::now() < unmarkedMove->until) { Schedule(6); return; }
+			if (std::chrono::steady_clock::now() < unmarkedMove->until) { Schedule(6); return false; }
 			unmarkedMove.reset();
 		}
 		if (const auto now = GetTickCount64(); now < buttonReleaseDue) {
 			Schedule(UINT(buttonReleaseDue-now));
-			return;
+			return false;
 		}
 		if (sdlUpAt) {
 			bool held = false;
@@ -3131,7 +3119,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			if (elapsed < 160 && ReadGameCapture(held) && (held || (!sawClickCapture && elapsed < 65))) {
 				// Keep the native click point reachable while SDL dequeues the up.
 				Schedule(10);
-				return;
+				return false;
 			}
 			sdlUpAt = 0;
 		}
@@ -3140,7 +3128,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			// considers that button down. Sending the first native down now would
 			// leave the game with only an up. The genuine release wakes us again.
 			positionSamples = 0;
-			return;
+			return false;
 		}
 		if (sdlMouse && pending.empty() && returning && !exiting && !restoring && hover &&
 			SamePoint(hover->release,lastVisual)) {
@@ -3148,7 +3136,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			if (ReadGameCapture(held) && !held) {
 				// A new physical move arrived during the click. Deliver the latest
 				// mapped hover before returning the desktop cursor to its display pixel.
-				if (!hover || !pending.empty() || !pending.Push(*hover)) return;
+				if (!hover || !pending.empty() || !pending.Push(*hover)) return false;
 				hover.reset();
 				KillTimer(window,HoverTimerId);
 			}
@@ -3156,70 +3144,86 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		if (pending.empty() || exiting || restoring) {
 			Finish();
 			if (!returning && !pending.empty()) Schedule(1);
-			return;
+			return false;
 		}
 		exiting = exitAcknowledged = false;
-		auto& player = ScalingWindow::Get();
-		auto action = pending.Begin();
-		hoverTransfer = action->hover;
-		if (!player.InputProjection().Matches({action->picture, action->source, action->viewport})) { Cancel(); return; }
-		// Deliver the last drag coordinate while the button is still held;
-		// sliders and streamed hosts may commit their selection on that move.
-		const size_t last = action->points.size();
-		const POINT at = action->points.AtOrLast(next);
-		bool sdlWheelPrimed = false;
-		if (action->wheel != Mouse::None) {
-			if (sdlMouse && positionSamples && touchInRange && !moonlightReceiver) {
-				POINT physical{};
-				sdlWheelPrimed = GetPhysicalCursorPos(&physical) && SamePoint(physical,at) && GameAt(at);
-				if (!sdlWheelPrimed) {
-					positionSamples = 0;
-					if (!OpenAt(at,true) || WindowFromPoint(at)!=guard.get() || !Current()) { Cancel(); return; }
-				}
-			}
-			auto due = wheelDispatchDue;
-			if (!sdlWheelPrimed && touchAvailable) {
-				// Absolute mice can repeat their screen point on the release which
-				// follows a wheel report. Give the guard a short window to collect
-				// a burst while bounding the delay of the oldest action.
-				const auto quietUntil = action->hardwareWheel ? lastHardwareWheelArrival+FirstPhysicalWheelQuiet :
-					lastWheelArrival+InjectedWheelQuiet;
-				const auto limit = action->hardwareWheel ? FirstPhysicalWheelWaitLimit : InjectedWheelWaitLimit;
-				due = std::max(due, std::min(quietUntil,action->queuedWheelAt+limit));
-			}
-			if (action->wheelAwaitedDevice || (action->hardwareWheel && !SamePoint(action->release,lastVisual))) {
-				// Keep the recorded target of each detent while the same device
-				// continues moving the pointer to a newer visible location.
-				const auto quietUntil = action->hardwareWheel ? lastHardwareWheelArrival+PhysicalWheelQuiet :
-					lastWheelArrival+InjectedWheelQuiet;
-				const auto limit = action->hardwareWheel ? PhysicalWheelWaitLimit : InjectedWheelWaitLimit;
-				due = std::max(due, std::min(quietUntil,action->queuedWheelAt+limit));
-			}
-			if (DeferWheelUntil(due)) {
-				if (!sdlWheelPrimed) {
-					// A new report can defer a transfer that was already starting.
-					// Time waiting for the device is outside the native-position
-					// and cursor-suppression timeouts for the next attempt.
-					touchPosition.reset();
-					action->wheelSuppressionStarted = {};
-					action->wheelCursorRenewed = false;
-				}
-				return;
+		return true;
+	}
+
+	// A point stays local to this tick. A reentrant cancel can invalidate
+	// the turn but cannot mutate its coordinates or free a referenced path.
+	struct GesturePoint {
+		Gestures::Turn& action;
+		POINT at;
+		size_t last;
+	};
+
+	// Snapshot only after the pointer image has been selected. That step
+	// may enter or leave touch range.
+	struct GestureRoute {
+		bool guardedTouch;
+		bool legacySdl;
+		bool wheel;
+
+		bool GuardedWheel() const noexcept { return guardedTouch && wheel; }
+	};
+
+	bool WheelReady(Gestures::Turn& action, POINT at, bool& sdlWheelPrimed) {
+		if (sdlMouse && positionSamples && touchInRange && !moonlightReceiver) {
+			POINT physical{};
+			sdlWheelPrimed = GetPhysicalCursorPos(&physical) && SamePoint(physical,at) && GameAt(at);
+			if (!sdlWheelPrimed) {
+				positionSamples = 0;
+				if (!OpenAt(at,true) || WindowFromPoint(at)!=guard.get() || !Current()) { Cancel(); return false; }
 			}
 		}
+		auto due = wheelDispatchDue;
+		if (!sdlWheelPrimed && touchAvailable) {
+			// Absolute mice can repeat their screen point on the release which
+			// follows a wheel report. Give the guard a short window to collect
+			// a burst while bounding the delay of the oldest action.
+			const auto quietUntil = action->hardwareWheel ? lastHardwareWheelArrival+FirstPhysicalWheelQuiet :
+				lastWheelArrival+InjectedWheelQuiet;
+			const auto limit = action->hardwareWheel ? FirstPhysicalWheelWaitLimit : InjectedWheelWaitLimit;
+			due = std::max(due, std::min(quietUntil,action->queuedWheelAt+limit));
+		}
+		if (action->wheelAwaitedDevice || (action->hardwareWheel && !SamePoint(action->release,lastVisual))) {
+			// Keep the recorded target of each detent while the same device
+			// continues moving the pointer to a newer visible location.
+			const auto quietUntil = action->hardwareWheel ? lastHardwareWheelArrival+PhysicalWheelQuiet :
+				lastWheelArrival+InjectedWheelQuiet;
+			const auto limit = action->hardwareWheel ? PhysicalWheelWaitLimit : InjectedWheelWaitLimit;
+			due = std::max(due, std::min(quietUntil,action->queuedWheelAt+limit));
+		}
+		if (DeferWheelUntil(due)) {
+			if (!sdlWheelPrimed) {
+				// A new report can defer a transfer that was already starting.
+				// Time waiting for the device is outside the native-position
+				// and cursor-suppression timeouts for the next attempt.
+				touchPosition.reset();
+				action->wheelSuppressionStarted = {};
+				action->wheelCursorRenewed = false;
+			}
+			return false;
+		}
+		return true;
+	}
+
+	bool PriorPositionSettled(const GesturePoint& point) {
+		auto& [action, at, last] = point;
 		if (sdlDownAt && nativeButton && next == last) {
 			bool held = false;
 			if (ReadGameCapture(held)) sawClickCapture = held;
 			if (!sawClickCapture && GetTickCount64() - sdlDownAt < 65) {
 				Schedule(10);
-				return;
+				return false;
 			}
 		}
 		POINT currentPoint{};
 		if (action->hover && !sdlMouse && positionSamples) {
 			if (!GetCursorPos(&currentPoint) || !SamePoint(currentPoint,at)) {
-				if (touchInRange && !ConfirmTouchPosition(at,action->release)) return;
-				if (GetTickCount64()-positionStarted < PositionTimeout) { Schedule(6); return; }
+				if (touchInRange && !ConfirmTouchPosition(at,action->release)) return false;
+				if (GetTickCount64()-positionStarted < PositionTimeout) { Schedule(6); return false; }
 				deliveredHover.reset();
 			} else {
 				deliveredHover = at;
@@ -3229,33 +3233,33 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			positionSamples = 0;
 			usedMouseFallback = false;
 			Finish();
-			return;
+			return false;
 		}
 		if (positionSamples && !nativeButton && !next && !touchInRange &&
 			(!GetCursorPos(&currentPoint) || !SamePoint(currentPoint,at))) {
-			if (GetTickCount64()-positionStarted >= PositionTimeout) { Cancel(); return; }
+			if (GetTickCount64()-positionStarted >= PositionTimeout) { Cancel(); return false; }
 			if (!action->hover && !action->nativePositionRetried && GetPhysicalCursorPos(&currentPoint) &&
 				SamePoint(currentPoint,lastVisual) && IsNewPicturePoint(currentPoint)) {
 				// Revisit the queued click after a newer mouse move on our picture.
 				// lastVisual retains the real move and still owns the return point.
-				if (!OpenAt(at) || !GameAt(at) || !Current()) { Cancel(); return; }
+				if (!OpenAt(at) || !GameAt(at) || !Current()) { Cancel(); return false; }
 				action->nativePositionRetried = true;
 				PositionGamePointer(at);
 			}
 			Schedule(10);
-			return;
+			return false;
 		}
-		if (!MonitorFromPoint(at,MONITOR_DEFAULTTONULL)) { Cancel(); return; }
-		// Keep Moonlight on the ordinary mouse path for both hover and buttons.
-		// Touch positioning can update SDL's cached location before it sees
-		// the mouse move, leaving the remote cursor at the previous point.
-		const bool nativeReceiverAction = moonlightReceiver;
+		if (!MonitorFromPoint(at,MONITOR_DEFAULTTONULL)) { Cancel(); return false; }
+		return true;
+	}
+
+	bool PointerImageReady(Gestures::Turn& action, POINT at, bool nativeReceiverAction) {
 		const bool drawPointer = action->drawPointerForTap || action->points.size() > 1;
 		if (nativeReceiverAction && touchInRange) {
 			if (returning) {
 				Finish();
 				if (!returning) Schedule(1);
-				return;
+				return false;
 			}
 			const auto before = cancellation;
 			EndTouchHover();
@@ -3265,7 +3269,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			PrepareDisplayPointer(lastVisual,drawPointer);
 		if (touchAvailable && !nativeReceiverAction && !returning && !next) {
 			POINT physical{};
-			if (!GetCursorPos(&physical)) { Cancel(); return; }
+			if (!GetCursorPos(&physical)) { Cancel(); return false; }
 			if (action->hover && touchInRange && !parkedTouch && SamePoint(physical,action->release)) {
 				if (auto latest=NewDisplayInput(physical,action->release)) {
 					// The initial tablet packet can finish after the player has
@@ -3282,10 +3286,10 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			// the picture on the next wake even if that point has stayed still.
 			if (!PtInRect(&action->picture,physical)) {
 				if (action->hover || !BeginDepartedAction(physical,at)) Cancel();
-				return;
+				return false;
 			}
 			if (!SamePoint(physical,lastVisual) || (action->hover && !SamePoint(physical,action->release))) {
-				if (WindowFromPoint(physical)!=window) { Cancel(); return; }
+				if (WindowFromPoint(physical)!=window) { Cancel(); return false; }
 				lastVisual=physical;
 				// The mouse has already moved on our picture. Retiring the tablet at
 				// the first observed pixel would issue a late absolute move over an
@@ -3302,18 +3306,18 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 					action.Consume();
 					if (auto native=StreamingGeometry::MapPoint(lastVisual,bounds,sourceBounds))
 						QueueHover(lastVisual,*native,bounds,sourceBounds,viewport);
-					return;
+					return false;
 				}
 			}
 			BeginPointerImage(action->hover ? action->release : lastVisual,drawPointer);
 			if (!touchInRange || parkedTouch) {
-				if (GetCursorPos(&physical) && !SamePoint(physical,lastVisual)) { Schedule(1); return; }
+				if (GetCursorPos(&physical) && !SamePoint(physical,lastVisual)) { Schedule(1); return false; }
 				Cancel();
-				return;
+				return false;
 			}
 			if (!GetCursorPos(&physical) || !SamePoint(physical,lastVisual)) {
 				Schedule(1);
-				return;
+				return false;
 			}
 			// Only move away from the presentation after it owns the transparent
 			// cursor or Windows acknowledges tablet suppression.
@@ -3322,114 +3326,116 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 				state.hCursor!=transparentCursor.get() && GetTickCount64()-suppressionStarted < 100) {
 				if (WindowFromPoint(physical)==window && transparentCursor) SetCursor(transparentCursor.get());
 				Schedule(6);
-				return;
+				return false;
 			}
 		}
+		return true;
+	}
+
+	bool GameTargetReady(Gestures::Turn& action, POINT at, GestureRoute route, bool sdlWheelPrimed) {
+		POINT currentPoint{};
 		// Position over our own input surface. WM_POINTER handlers in the game
 		// cannot stop that movement or see a synthetic touch before its mouse press.
-		const bool isDrag = !action->hover && last > 1;
-		const bool legacySdl = sdlMouse && !sdl2OrLater;
-		const bool guardedTouch = touchInRange;
-		const bool wheel = action->wheel != Mouse::None;
-		const bool guardedWheel = guardedTouch && wheel;
-		if (guardedWheel && !sdlWheelPrimed && (!OpenAt(at,true) || WindowFromPoint(at)!=guard.get() || !Current())) { Cancel(); return; }
-		if (guardedTouch && !ConfirmTouchPosition(at,action->release,
-			guardedWheel ? PointerPosition::GuardedWheel : PointerPosition::BehindGuard)) return;
-		if (guardedWheel) {
-			if (!sdlWheelPrimed && !ConfirmWheelSuppression(action.Get(),at)) return;
+		if (route.GuardedWheel() && !sdlWheelPrimed && (!OpenAt(at,true) || WindowFromPoint(at)!=guard.get() || !Current())) { Cancel(); return false; }
+		if (route.guardedTouch && !ConfirmTouchPosition(at,action->release,
+			route.GuardedWheel() ? PointerPosition::GuardedWheel : PointerPosition::BehindGuard)) return false;
+		if (route.GuardedWheel()) {
+			if (!sdlWheelPrimed && !ConfirmWheelSuppression(action.Get(),at)) return false;
 		} else if (!OpenAt(at) || !GameAt(at) || !Current()) {
 			Cancel();
-			return;
+			return false;
 		}
-		if (guardedTouch && (!GetPhysicalCursorPos(&currentPoint) || !SamePoint(currentPoint,at))) {
+		if (route.guardedTouch && (!GetPhysicalCursorPos(&currentPoint) || !SamePoint(currentPoint,at))) {
 			Schedule(10);
-			return;
+			return false;
 		}
-		if (guardedTouch) touchPosition.reset();
-		if (guardedWheel && legacySdl && !sdlWheelPrimed) {
+		if (route.guardedTouch) touchPosition.reset();
+		if (route.GuardedWheel() && route.legacySdl && !sdlWheelPrimed) {
 			// WinDIB drains WM_MOUSEWHEEL before polling the cursor. Let the
 			// game's cached coordinates reach the mapped point first.
 			const auto now = std::chrono::steady_clock::now();
 			if (action->wheelPositionDeadline == std::chrono::steady_clock::time_point{})
 				action->wheelPositionDeadline = now + std::chrono::milliseconds(300);
-			if (now >= action->wheelPositionDeadline) { Cancel(); return; }
-			if (BeginSdlMouseSample(action.Get(),at)) return;
-			if (!OpenAt(at) || !GameAt(at) || !Current()) { Cancel(); return; }
+			if (now >= action->wheelPositionDeadline) { Cancel(); return false; }
+			if (BeginSdlMouseSample(action.Get(),at)) return false;
+			if (!OpenAt(at) || !GameAt(at) || !Current()) { Cancel(); return false; }
 			action.Check();
 			lastNative = at;
 			returning = true;
 			++positionSamples;
 			PositionGamePointer(at);
 			Schedule(24);
-			return;
+			return false;
 		}
-		const bool refreshSdlPosition = sdlMouse && (legacySdl || !action->hover);
-		if (guardedTouch && refreshSdlPosition && !wheel && !next && !positionSamples && !action->sdlSampleAttempted) {
+		const bool refreshSdlPosition = sdlMouse && (route.legacySdl || !action->hover);
+		if (route.guardedTouch && refreshSdlPosition && !route.wheel && !next && !positionSamples && !action->sdlSampleAttempted) {
 			action->sdlSampleAttempted = true;
-			if (BeginSdlMouseSample(action.Get(),at)) return;
+			if (BeginSdlMouseSample(action.Get(),at)) return false;
 			if (!OpenAt(at) || !GameAt(at) || !Current() ||
-				!GetPhysicalCursorPos(&currentPoint) || !SamePoint(currentPoint,at)) { Cancel(); return; }
+				!GetPhysicalCursorPos(&currentPoint) || !SamePoint(currentPoint,at)) { Cancel(); return false; }
 		}
 		if (!next && !action->hover && action->wheel == Mouse::None) {
 			// A new physical press can arrive while the previous one is being
 			// positioned. Windows would already see its button as pressed even
 			// before the guard receives the notification.
-			if (tracking || MouseButtonHeld()) { Schedule(6); return; }
+			if (tracking || MouseButtonHeld()) { Schedule(6); return false; }
 			// A native HUD can cover the same pixel as a browser-rendered command.
 			// Recheck after opening the picture and immediately before the native press.
 			const auto control = action->initialControl;
 			const HWND hit = WindowFromPoint(at);
-			if (control != player.SrcTracker().InputControlAt(at) || (control && hit != control && !IsChild(control, hit))) {
-				Cancel(); return;
+			if (control != ScalingWindow::Get().SrcTracker().InputControlAt(at) || (control && hit != control && !IsChild(control, hit))) {
+				Cancel(); return false;
 			}
 		}
-		if (guardedTouch && action->hover) {
-			if (legacySdl && !positionSamples) {
-				// WinDIB polls the desktop after draining window messages.
-				// Hold its native position through a second input sample.
-				++positionSamples;
-				InjectMouse({MouseAtCursor(Mouse::Move|Mouse::MoveNoCoalesce)});
-				action.Check();
-				TouchHover(at,TouchFlags::Update|TouchFlags::InRange);
-				Schedule(18);
-				return;
-			}
-			if (!positionSamples && !sdlMouse) {
-				// Let the input queue observe the exposed game pixel before
-				// sending a new sample. The former tablet hover belonged to
-				// the guard, even though both windows use the same pixel.
-				++positionSamples;
-				Schedule(6);
-				return;
-			}
-			// After exposing the game's pixel, tell it about the already-mapped
-			// position without moving the suppressed system cursor.
-			deliveredHover = at;
-			hoverViewport = action->viewport;
-			action.Consume();
-			positionSamples = 0;
+		return true;
+	}
+
+	void DeliverGuardedHover(Gestures::Turn& action, POINT at, bool legacySdl) {
+		if (legacySdl && !positionSamples) {
+			// WinDIB polls the desktop after draining window messages.
+			// Hold its native position through a second input sample.
+			++positionSamples;
 			InjectMouse({MouseAtCursor(Mouse::Move|Mouse::MoveNoCoalesce)});
-			if (legacySdl) TouchHover(at,TouchFlags::Update|TouchFlags::InRange);
+			action.Check();
+			TouchHover(at,TouchFlags::Update|TouchFlags::InRange);
 			Schedule(18);
 			return;
 		}
-		// Embedded drawing windows can have their own touch promotion and
-		// capture policy. Keep their normal mouse-only handoff.
-		const bool nativePress = !wheel && !action->hover && action->drawPointerForTap && relay && relay->Ready() &&
-			!moonlightReceiver && (!sdlMouse || sdl2OrLater);
-		const bool primeHover = guardedTouch && !sdlMouse && !wheel && !action->viewport && !action->initialControl;
-		if (guardedTouch && !wheel && !next && positionSamples < (sdlMouse || primeHover ? 2u : 1u)) {
+		if (!positionSamples && !sdlMouse) {
+			// Let the input queue observe the exposed game pixel before
+			// sending a new sample. The former tablet hover belonged to
+			// the guard, even though both windows use the same pixel.
+			++positionSamples;
+			Schedule(6);
+			return;
+		}
+		// After exposing the game's pixel, tell it about the already-mapped
+		// position without moving the suppressed system cursor.
+		deliveredHover = at;
+		hoverViewport = action->viewport;
+		action.Consume();
+		positionSamples = 0;
+		InjectMouse({MouseAtCursor(Mouse::Move|Mouse::MoveNoCoalesce)});
+		if (legacySdl) TouchHover(at,TouchFlags::Update|TouchFlags::InRange);
+		Schedule(18);
+	}
+
+	bool SampleGesturePosition(const GesturePoint& point, GestureRoute route, bool nativePress) {
+		POINT currentPoint{};
+		auto& [action, at, last] = point;
+		const bool primeHover = route.guardedTouch && !sdlMouse && !route.wheel && !action->viewport && !action->initialControl;
+		if (route.guardedTouch && !route.wheel && !next && positionSamples < (sdlMouse || primeHover ? 2u : 1u)) {
 			// The game can receive a promoted move once its pixel is exposed.
 			// Leave the tablet in range to keep the desktop cursor suppressed.
 			if (primeHover && !positionSamples) TouchHover(at,TouchFlags::Update|TouchFlags::InRange);
 			else InjectMouse({MouseAtCursor(Mouse::Move|Mouse::MoveNoCoalesce)});
 			action.Check();
-			if (legacySdl) TouchHover(at,TouchFlags::Update|TouchFlags::InRange);
+			if (route.legacySdl) TouchHover(at,TouchFlags::Update|TouchFlags::InRange);
 			++positionSamples;
-			Schedule(legacySdl ? 18 : primeHover && positionSamples == 1 ? 4 : 10);
-			return;
+			Schedule(route.legacySdl ? 18 : primeHover && positionSamples == 1 ? 4 : 10);
+			return false;
 		}
-		if (guardedTouch && !nativePress && !sdlMouse && !action->initialControl && !wheel && !next && last == 1 &&
+		if (route.guardedTouch && !nativePress && !sdlMouse && !action->initialControl && !route.wheel && !next && last == 1 &&
 			action->pressedAt && action->contactTime <= 64) {
 			InjectMouse({MouseAtCursor(action->button.down,action->button.data),MouseAtCursor(action->button.up,action->button.data)});
 			// Some engines read the desktop cursor when their up event reaches the next frame.
@@ -3442,9 +3448,9 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			action.Consume();
 			positionSamples = 0;
 			Schedule(16);
-			return;
+			return false;
 		}
-		if (!touchInRange && !nativePress && !sdlMouse && !action->initialControl && !action->hover && !wheel &&
+		if (!touchInRange && !nativePress && !sdlMouse && !action->initialControl && !action->hover && !route.wheel &&
 			!next && last == 1 && action->pressedAt &&
 			positionSamples && (action->contactTime <= 64 || pending.size() > 1)) {
 			// Windows can dequeue a button pair before a move in the same input
@@ -3462,10 +3468,10 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			positionSamples = 0;
 			usedMouseFallback = false;
 			Schedule(16);
-			return;
+			return false;
 		}
 		const bool confirmPosition = sdlMouse || action->initialControl || (!action->hover && action->contactTime > 64);
-		if (!guardedTouch && positionSamples < (confirmPosition ? 2u : 1u)) {
+		if (!route.guardedTouch && positionSamples < (confirmPosition ? 2u : 1u)) {
 			// The first move enters the native client. SDL receivers may still have
 			// the previous position cached on entry. Send the same pixel again on
 			// a separate input tick before the button or wheel uses that position.
@@ -3490,25 +3496,171 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 				action.Consume(); positionSamples = 0; usedMouseFallback = false;
 			}
 			Schedule(delay);
+			return false;
+		}
+		return true;
+	}
+
+	void SendWheelDetent(Gestures::Turn& action, POINT at, bool guardedWheel, Mouse phase, UINT hold) {
+		POINT currentPoint{};
+		if (moonlightReceiver && (!GetPhysicalCursorPos(&currentPoint) || !SamePoint(currentPoint,at))) {
+			if (GetTickCount64()-positionStarted >= PositionTimeout) Cancel();
+			else Schedule(6);
 			return;
 		}
-		const Mouse phase = wheel ? action->wheel : !next ? action->button.down : next == last ? action->button.up : Mouse::None;
+		// Expose the native target only for the mouse broker call. All waits
+		// for position and cursor suppression happen while the guard owns it.
+		if (guardedWheel) {
+			if (!OpenAt(at) || !GameAt(at) || !Current()) { Cancel(); return; }
+			if (!GetPhysicalCursorPos(&currentPoint) || !SamePoint(currentPoint,at)) {
+				if (!OpenAt(at,true)) Cancel();
+				else Schedule(1);
+				return;
+			}
+			if (sdl2OrLater && positionSamples < 2) {
+				// SDL caches hover independently from the wheel message. Give
+				// the engine two native samples at the same pixel on separate ticks.
+				action.Check();
+				const auto sample = positionSamples++ ? SecondMouseSample : FirstMouseSample;
+				InjectMouse({Packet(at,Mouse::None,0,sample)});
+				Schedule(14);
+				return;
+			}
+		}
+		// The Windows broker can pump messages during delivery. Remove the
+		// delivered part first. Windows can combine device reports before this
+		// window sees them, so replay an accumulated delta one detent at a time.
+		const int total=action->wheelDelta;
+		const int amount=std::clamp(total,-WHEEL_DELTA,WHEEL_DELTA);
+		const uint32_t delta=uint32_t(amount);
+		const bool hardwareWheel = action->hardwareWheel;
+		hoverViewport=action->viewport;
+		if (total==amount) action.Consume();
+		else {
+			action->wheelDelta=total-amount;
+			action->wheelSuppressionStarted={};
+			action->wheelPositionDeadline={};
+			action->wheelCursorRenewed=false;
+		}
+		const bool moreWheel=!pending.empty() && pending.front().wheel!=Mouse::None;
+		const bool sameNativeTarget = moreWheel && pending.front().viewport == hoverViewport &&
+			SamePoint(pending.front().points.front(),at);
+		lastNative=at;
+		deliveredHover=at;
+		returning=true;
+		next=0;
+		positionSamples=0;
+		usedMouseFallback=false;
+		if (guardedWheel) {
+			const auto before = cancellation;
+			if (hasDisplayPointer && transparentCursor) SetCursor(transparentCursor.get());
+			CheckCancellation(before);
+			InjectMouse({MouseAtCursor(phase,delta)});
+
+			if (sdl2OrLater) {
+				// Some SDL engines consume the wheel only while their mouse is
+				// focused. Keep the native point through the next event poll.
+				POINT current{};
+				if (Current() && GetPhysicalCursorPos(&current) && SamePoint(current,at) && GameAt(at)) {
+					if (transparentCursor) SetCursor(transparentCursor.get());
+					CheckCancellation(before);
+					TouchHover(at,TouchFlags::Update|TouchFlags::InRange);
+				}
+			} else {
+				// Receipt by the input broker can precede Windows' target lookup.
+				// Keep that lookup possible briefly while the OS cursor is hidden.
+				CURSORINFO state{sizeof(state)};
+				if (GetCursorInfo(&state) && SamePoint(state.ptScreenPos,at) && (state.flags & CURSOR_SUPPRESSED) && GameAt(at)) {
+					const auto delay = hardwareWheel ? PhysicalWheelTargetHold : std::chrono::milliseconds(moreWheel ? 6 : 10);
+					wheelTargetToCover = WheelTarget{at,std::chrono::steady_clock::now()+delay};
+				} else {
+					if (!CoverWheelTarget(at)) { Cancel(); return; }
+				}
+			}
+		} else if (moonlightReceiver) {
+			// The receiver already consumed the mapped moves. A wheel-only
+			// packet keeps SDL's mouse position from seeing another move.
+			InjectMouse({MouseAtCursor(phase,delta)});
+		} else {
+			GameAction(at,phase,delta);
+		}
+		// Give the target time to dequeue consecutive wheel messages before
+		// Windows combines them again. Each delivery still rechecks its target.
+		UINT readDelay = 32;
+		if (!moreWheel && guardedWheel) readDelay = 42;
+		else if (sameNativeTarget && !sdl2OrLater) readDelay = hardwareWheel ? 22 : 18;
+		wheelDispatchDue = std::chrono::steady_clock::now()+std::chrono::milliseconds(readDelay);
+		Schedule(wheelTargetToCover ? 4 : guardedWheel || moreWheel ? readDelay : hold);
+	}
+
+	void SendButtonOrDrag(const GesturePoint& point, GestureRoute route, bool nativePress, Mouse phase, UINT hold) {
+		auto& [action, at, last] = point;
+		action.Check();
+		const bool queueTransition = nativePress && (!next || (next == last && relay->OwnsButtonPress()));
+		bool queued = false;
+		if (queueTransition) {
+			const auto message = ButtonMessage(phase);
+			const VnPointerRelay::DeliveryRequest request{ .position = at, .hit = WindowFromPoint(at),
+				.physicalSequence = relay->PhysicalSequence(), .layout = relay->Layout(),
+				.deadline = GetTickCount64() + VnPointerRelay::MaxPressAge, .message = message,
+				.buttonData = LOWORD(action->button.data), .hardwareSequence = relay->HardwareSequence() };
+			queued = message && relay->QueueDelivery(request);
+			if (queued) {
+				relayDelivery = request;
+				if (!next) nativeButton = action->button;
+			}
+		}
+		if (!queued) {
+			if (route.guardedTouch && phase == Mouse::None) {
+				InjectMouse({MouseAtCursor(Mouse::Move|Mouse::MoveNoCoalesce)});
+			} else {
+				GameAction(at, phase, action->button.data, &action->button, !route.guardedTouch || route.legacySdl);
+			}
+		}
+		action.Check();
+		if (route.guardedTouch && next == last) buttonReleaseDue = GetTickCount64()+28;
+		if (sdlMouse && (!route.guardedTouch || route.legacySdl) && !next) { sdlDownAt = GetTickCount64(); sawClickCapture = false; }
+		if (sdlMouse && (!route.guardedTouch || route.legacySdl) && next == last) { sdlUpAt = GetTickCount64(); sdlDownAt = 0; }
+		lastNative = at;
+		deliveredHover = at;
+		hoverViewport = action->viewport;
+		returning = true;
+		if (next == last) { action.Consume(); next = 0; positionSamples = 0; usedMouseFallback = false; }
+		else ++next;
+		Schedule(hold);
+	}
+
+	void DeliverGesture(const GesturePoint& point, GestureRoute route, bool nativeReceiverAction) {
+		auto& [action, at, last] = point;
+		POINT currentPoint{};
+		if (route.guardedTouch && action->hover) {
+			DeliverGuardedHover(action, at, route.legacySdl);
+			return;
+		}
+		// Embedded drawing windows can have their own touch promotion and
+		// capture policy. Keep their normal mouse-only handoff.
+		const bool nativePress = !route.wheel && !action->hover && action->drawPointerForTap && relay && relay->Ready() &&
+			!moonlightReceiver && (!sdlMouse || sdl2OrLater);
+		if (!SampleGesturePosition(point, route, nativePress)) return;
+
+		const bool isDrag = !action->hover && last > 1;
+		const Mouse phase = route.wheel ? action->wheel : !next ? action->button.down : next == last ? action->button.up : Mouse::None;
 		// Give a polling game a full frame to observe the final drag position with
 		// the button still down. Otherwise it can release at the right pixel while
 		// committing the previous position it saw during the hold.
-		const bool finalDragMove = guardedTouch && isDrag && phase == Mouse::None && next+1 == last;
+		const bool finalDragMove = route.guardedTouch && isDrag && phase == Mouse::None && next+1 == last;
 		UINT hold = 12;
-		if (finalDragMove || (guardedTouch && isDrag && sdl2OrLater && !next)) hold = 34;
-		else if (!wheel && !next && !isDrag) hold = std::clamp<UINT>(action->contactTime,12,48);
+		if (finalDragMove || (route.guardedTouch && isDrag && sdl2OrLater && !next)) hold = 34;
+		else if (!route.wheel && !next && !isDrag) hold = std::clamp<UINT>(action->contactTime,12,48);
 		// A button-only packet acts at the current desktop cursor. Complete
 		// positioning first even when the next native drag sample is far away.
-		if (!guardedTouch && touchInRange && phase!=Mouse::None && !ConfirmTouchPosition(at,action->release)) return;
+		if (!route.guardedTouch && touchInRange && phase!=Mouse::None && !ConfirmTouchPosition(at,action->release)) return;
 		if (usedMouseFallback && phase!=Mouse::None && (!GetPhysicalCursorPos(&currentPoint) || !SamePoint(currentPoint,at))) {
 			if (GetTickCount64()-positionStarted >= PositionTimeout) Cancel();
 			else Schedule(10);
 			return;
 		}
-		if (nativeReceiverAction && !wheel && !action->initialControl && !next && last == 1 && action->pressedAt &&
+		if (nativeReceiverAction && !route.wheel && !action->initialControl && !next && last == 1 && action->pressedAt &&
 			action->contactTime <= 64) {
 			// A video receiver can drain all queued motion before it forwards either
 			// button. Keep both halves of a short tap in one native input batch,
@@ -3527,134 +3679,45 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			Schedule(16);
 			return;
 		}
-		if (wheel) {
-			if (moonlightReceiver && (!GetPhysicalCursorPos(&currentPoint) || !SamePoint(currentPoint,at))) {
-				if (GetTickCount64()-positionStarted >= PositionTimeout) Cancel();
-				else Schedule(6);
-				return;
-			}
-			// Expose the native target only for the mouse broker call. All waits
-			// for position and cursor suppression happen while the guard owns it.
-			if (guardedWheel) {
-				if (!OpenAt(at) || !GameAt(at) || !Current()) { Cancel(); return; }
-				if (!GetPhysicalCursorPos(&currentPoint) || !SamePoint(currentPoint,at)) {
-					if (!OpenAt(at,true)) Cancel();
-					else Schedule(1);
-					return;
-				}
-				if (sdl2OrLater && positionSamples < 2) {
-					// SDL caches hover independently from the wheel message. Give
-					// the engine two native samples at the same pixel on separate ticks.
-					action.Check();
-					const auto sample = positionSamples++ ? SecondMouseSample : FirstMouseSample;
-					InjectMouse({Packet(at,Mouse::None,0,sample)});
-					Schedule(14);
-					return;
-				}
-			}
-			// The Windows broker can pump messages during delivery. Remove the
-			// delivered part first. Windows can combine device reports before this
-			// window sees them, so replay an accumulated delta one detent at a time.
-			const int total=action->wheelDelta;
-			const int amount=std::clamp(total,-WHEEL_DELTA,WHEEL_DELTA);
-			const uint32_t delta=uint32_t(amount);
-			const bool hardwareWheel = action->hardwareWheel;
-			hoverViewport=action->viewport;
-			if (total==amount) action.Consume();
-			else {
-				action->wheelDelta=total-amount;
-				action->wheelSuppressionStarted={};
-				action->wheelPositionDeadline={};
-				action->wheelCursorRenewed=false;
-			}
-			const bool moreWheel=!pending.empty() && pending.front().wheel!=Mouse::None;
-			const bool sameNativeTarget = moreWheel && pending.front().viewport == hoverViewport &&
-				SamePoint(pending.front().points.front(),at);
-			lastNative=at;
-			deliveredHover=at;
-			returning=true;
-			next=0;
-			positionSamples=0;
-			usedMouseFallback=false;
-			if (guardedWheel) {
-				const auto before = cancellation;
-				if (hasDisplayPointer && transparentCursor) SetCursor(transparentCursor.get());
-				CheckCancellation(before);
-				InjectMouse({MouseAtCursor(phase,delta)});
+		if (route.wheel) SendWheelDetent(action, at, route.GuardedWheel(), phase, hold);
+		else SendButtonOrDrag(point, route, nativePress, phase, hold);
+	}
 
-				if (sdl2OrLater) {
-					// Some SDL engines consume the wheel only while their mouse is
-					// focused. Keep the native point through the next event poll.
-					POINT current{};
-					if (Current() && GetPhysicalCursorPos(&current) && SamePoint(current,at) && GameAt(at)) {
-						if (transparentCursor) SetCursor(transparentCursor.get());
-						CheckCancellation(before);
-						TouchHover(at,TouchFlags::Update|TouchFlags::InRange);
-					}
-				} else {
-					// Receipt by the input broker can precede Windows' target lookup.
-					// Keep that lookup possible briefly while the OS cursor is hidden.
-					CURSORINFO state{sizeof(state)};
-					if (GetCursorInfo(&state) && SamePoint(state.ptScreenPos,at) && (state.flags & CURSOR_SUPPRESSED) && GameAt(at)) {
-						const auto delay = hardwareWheel ? PhysicalWheelTargetHold : std::chrono::milliseconds(moreWheel ? 6 : 10);
-						wheelTargetToCover = WheelTarget{at,std::chrono::steady_clock::now()+delay};
-					} else {
-						if (!CoverWheelTarget(at)) { Cancel(); return; }
-					}
-				}
-			} else if (moonlightReceiver) {
-				// The receiver already consumed the mapped moves. A wheel-only
-				// packet keeps SDL's mouse position from seeing another move.
-				InjectMouse({MouseAtCursor(phase,delta)});
-			} else {
-				GameAction(at,phase,delta);
-			}
-			// Give the target time to dequeue consecutive wheel messages before
-			// Windows combines them again. Each delivery still rechecks its target.
-			UINT readDelay = 32;
-			if (!moreWheel && guardedWheel) readDelay = 42;
-			else if (sameNativeTarget && !sdl2OrLater) readDelay = hardwareWheel ? 22 : 18;
-			wheelDispatchDue = std::chrono::steady_clock::now()+std::chrono::milliseconds(readDelay);
-			Schedule(wheelTargetToCover ? 4 : guardedWheel || moreWheel ? readDelay : hold);
-			return;
+	void Tick() {
+		if (canceling || detached) return;
+		if (advancing) { Schedule(6); return; }
+		advancing=true;
+		const auto finished=wil::scope_exit([this]{advancing=false;});
+		StopTimer();
+		if (AdvanceLocalCursorRecovery()) return;
+		if (!Current()) { Cancel(); return; }
+		if (relay) {
+			PublishRelay();
+			CollectRelay();
+			if (AdvanceRelay()) return;
 		}
-		action.Check();
-		if (nativePress && !next) {
-			const auto message = ButtonMessage(phase);
-			const VnPointerRelay::DeliveryRequest request{ .position = at, .hit = WindowFromPoint(at),
-				.physicalSequence = relay->PhysicalSequence(), .layout = relay->Layout(),
-				.deadline = GetTickCount64() + VnPointerRelay::MaxPressAge, .message = message,
-				.buttonData = LOWORD(action->button.data), .hardwareSequence = relay->HardwareSequence() };
-			if (message && relay->QueueDelivery(request)) {
-				relayDelivery = request;
-				nativeButton = action->button;
-			} else {
-				GameAction(at, phase, action->button.data, &action->button, !guardedTouch || legacySdl);
-			}
-		} else if (nativePress && next == last && relay->OwnsButtonPress()) {
-			const auto message = ButtonMessage(phase);
-			const VnPointerRelay::DeliveryRequest request{ .position = at, .hit = WindowFromPoint(at),
-				.physicalSequence = relay->PhysicalSequence(), .layout = relay->Layout(),
-				.deadline = GetTickCount64() + VnPointerRelay::MaxPressAge, .message = message,
-				.buttonData = LOWORD(action->button.data), .hardwareSequence = relay->HardwareSequence() };
-			if (message && relay->QueueDelivery(request)) relayDelivery = request;
-			else GameAction(at, phase, action->button.data, &action->button, !guardedTouch || legacySdl);
-		} else if (guardedTouch && phase == Mouse::None) {
-			InjectMouse({MouseAtCursor(Mouse::Move|Mouse::MoveNoCoalesce)});
-		} else {
-			GameAction(at,phase,action->button.data,&action->button,!guardedTouch || legacySdl);
-		}
-		action.Check();
-		if (guardedTouch && next == last) buttonReleaseDue = GetTickCount64()+28;
-		if (sdlMouse && (!guardedTouch || legacySdl) && !next) { sdlDownAt = GetTickCount64(); sawClickCapture = false; }
-		if (sdlMouse && (!guardedTouch || legacySdl) && next == last) { sdlUpAt = GetTickCount64(); sdlDownAt = 0; }
-		lastNative = at;
-		deliveredHover = at;
-		hoverViewport = action->viewport;
-		returning = true;
-		if (next == last) { action.Consume(); next = 0; positionSamples = 0; usedMouseFallback = false; }
-		else ++next;
-		Schedule(hold);
+		if (!ReadyForGesture()) return;
+		auto& player = ScalingWindow::Get();
+		auto action = pending.Begin();
+		hoverTransfer = action->hover;
+		if (!player.InputProjection().Matches({action->picture, action->source, action->viewport})) { Cancel(); return; }
+		// Deliver the last drag coordinate while the button is still held;
+		// sliders and streamed hosts may commit their selection on that move.
+		const size_t last = action->points.size();
+		const POINT at = action->points.AtOrLast(next);
+		bool sdlWheelPrimed = false;
+		if (action->wheel != Mouse::None && !WheelReady(action, at, sdlWheelPrimed)) return;
+		const GesturePoint point{ action, at, last };
+		if (!PriorPositionSettled(point)) return;
+
+		// Keep Moonlight on the ordinary mouse path for both hover and buttons.
+		// Touch positioning can update SDL's cached location before it sees
+		// the mouse move, leaving the remote cursor at the previous point.
+		const bool nativeReceiverAction = moonlightReceiver;
+		if (!PointerImageReady(action, at, nativeReceiverAction)) return;
+		const GestureRoute route{ touchInRange, sdlMouse && !sdl2OrLater, action->wheel != Mouse::None };
+		if (!GameTargetReady(action, at, route, sdlWheelPrimed)) return;
+		DeliverGesture(point, route, nativeReceiverAction);
 	}
 };
 
