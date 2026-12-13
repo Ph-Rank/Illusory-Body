@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include <windows.h>
+#include "VnPointerHandoff.h"
 #include <memory>
 #include <optional>
 #include <type_traits>
@@ -27,6 +28,37 @@ struct GameCursorReading {
 			return std::nullopt;
 		return shape;
 	}
+};
+
+// The renderer already wakes for geometry changes on a static page.
+// Recheck only the shape of this particular stationary game pixel. No
+// timer, pointer packet or button permission is created by this watch.
+class CursorWatch {
+public:
+	void Observe(CursorAnchor anchor, HWND hit, ULONGLONG now) noexcept {
+		_anchor = anchor;
+		_hit = hit;
+		_due = now + Interval;
+	}
+	void Reset() noexcept { _hit = nullptr; }
+	explicit operator bool() const noexcept { return _hit != nullptr; }
+
+	HWND Poll(const CursorStamp& stamp, POINT at, ULONGLONG now) noexcept {
+		if (!_hit) return nullptr;
+		if (_anchor.stamp != stamp || _anchor.point.x != at.x || _anchor.point.y != at.y) {
+			Reset();
+			return nullptr;
+		}
+		if (now < _due) return nullptr;
+		_due = now + Interval;
+		return _hit;
+	}
+
+private:
+	static constexpr ULONGLONG Interval = 15;
+	CursorAnchor _anchor{};
+	HWND _hit{};
+	ULONGLONG _due = 0;
 };
 
 // Player-thread copy. Never destroy a handle that came from another

@@ -156,11 +156,12 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	ULONGLONG relayFinishDue = 0, gameCursorReadAt = 0;
 	struct GameCursorHover {
 		enum class Goal { VerifyMotion, ReadShape };
-		DWORD hardwareSequence;
+		InputCore::CursorStamp stamp;
 		ULONGLONG readyAt;
 		Goal goal = Goal::VerifyMotion;
 	};
 	std::optional<GameCursorHover> gameCursorHover;
+	InputCore::CursorWatch cursorWatch;
 	// Meaningful only for the current native move while awaiting its
 	// stationary sample, or until the next edge revokes that sample.
 	HWND deliveredHoverHit{};
@@ -1084,13 +1085,15 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	bool GameAt(POINT at) const noexcept {
 		return ScalingWindow::Get().SrcTracker().OwnsInputWindow(WindowFromPoint(at));
 	}
-	void ReadGameCursor(bool sampled = false) noexcept {
+	void ReadGameCursor(bool sampled = false, HWND expected = nullptr) noexcept {
 		CURSORINFO cursor{sizeof(cursor)};
-		if (!GetCursorInfo(&cursor) || !SamePoint(cursor.ptScreenPos, lastNative) || !GameAt(lastNative)) return;
+		if (!GetCursorInfo(&cursor) || !SamePoint(cursor.ptScreenPos, lastNative)) return;
 		const InputCore::GameCursorReading reading{touchInRange, sampled,
 			pointerSession.IsNative() && relay->LocalGameCursorMasked(), transparentCursor.get()};
 		const auto game = reading.Resolve(cursor);
-		if (!game) return;
+		if (!game || (expected && (gameCursor.Matches(*game) || !CanReadGameCursor() || !RelayAllowed()))) return;
+		const auto hit = WindowFromPoint(lastNative);
+		if ((expected && hit != expected) || !ScalingWindow::Get().SrcTracker().OwnsInputWindow(hit)) return;
 		if (!touchInRange && *game != LoadCursorW(nullptr, IDC_ARROW)) nativeCursorFeedback = true;
 		if (!gameCursor.Update(*game)) return;
 		if ((hasDisplayPointer && !touchInRange) || (pointerSession.IsLocal() && pointerSession.Hovering() && !restoring)) {
@@ -1763,6 +1766,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		sawClickCapture = false;
 		positionSamples = 0;
 		hoverTransfer = false;
+		cursorWatch.Reset();
 		gameCursor.Forget();
 		usedMouseFallback = false;
 		hasDisplayPointer = false;
@@ -2401,10 +2405,21 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			relayedInput.empty() && !MouseButtonHeld();
 	}
 
+	void RefreshStationaryCursor() noexcept {
+		if (!cursorWatch) return;
+		if (!relay || !pointerSession.IsNative() || !pointerSession.Hovering() || !nativeHoverParked ||
+			canceling || detached || restoring || touchInRange || !relay->LocalGameCursorMasked()) {
+			cursorWatch.Reset();
+			return;
+		}
+		const HWND target = cursorWatch.Poll(CurrentStamp(), lastNative, GetTickCount64());
+		if (target && !relayPointerReturn) ReadGameCursor(false, target);
+	}
+
 	bool AdvanceGameCursorHover() noexcept {
 		if (!gameCursorHover) return false;
 		const auto scheduled = *gameCursorHover;
-		if (!CanReadGameCursor() || scheduled.hardwareSequence != relay->HardwareSequence()) {
+		if (!CanReadGameCursor() || scheduled.stamp != CurrentStamp()) {
 			gameCursorHover.reset();
 			return false;
 		}
@@ -2418,6 +2433,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		if (!GetPhysicalCursorPos(&point) || !SamePoint(point, lastNative)) return false;
 		const HWND target = WindowFromPoint(point);
 		if (!ScalingWindow::Get().SrcTracker().OwnsInputWindow(target)) return false;
+		if (pointerSession.IsNative()) cursorWatch.Observe({point, scheduled.stamp}, target, now);
 		if (scheduled.goal == GameCursorHover::Goal::ReadShape) {
 			// The game may have selected its own cursor before a click
 			// cancelled the pending hover sample. Observe the settled shape
@@ -2426,7 +2442,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			return false;
 		}
 		const VnPointerRelay::PointerReturn request{.target=point, .observed=point,
-			.hardwareSequence=scheduled.hardwareSequence, .layout=relay->Layout(), .deadline=now + 55,
+			.hardwareSequence=scheduled.stamp.hardware, .layout=scheduled.stamp.layout, .deadline=now + 55,
 			.stationary=true, .cursorSampleWindow=target};
 		if (!relay->QueuePointerReturn(request)) return false;
 		relayPointerReturn = request;
@@ -2630,7 +2646,8 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			if (pointerSession.IsNative() && request.unroutedHardwareSequence &&
 				request.hardwareSequence == relay->HardwareSequence() && request.layout == relay->Layout()) {
 				const auto goal = hasDisplayPointer ? GameCursorHover::Goal::ReadShape : GameCursorHover::Goal::VerifyMotion;
-				gameCursorHover = GameCursorHover{request.hardwareSequence, GetTickCount64() + GameCursorQuietTime, goal};
+				gameCursorHover = GameCursorHover{{request.layout, request.physicalSequence, request.hardwareSequence},
+					GetTickCount64() + GameCursorQuietTime, goal};
 			}
 			releaseProgress.Arm(nullptr, 0);
 			if (pointerSession.IsNative() && !request.originalRelease &&
@@ -2650,7 +2667,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 
 	void AcceptHover(const Delivery& request, RelayReceipt result) {
 		if (result == RelayReceipt::Delivered && request.hit && request.unroutedHardwareSequence &&
-			gameCursorHover && request.hardwareSequence == gameCursorHover->hardwareSequence &&
+			gameCursorHover && request.hardwareSequence == gameCursorHover->stamp.hardware &&
 			request.hardwareSequence == relay->HardwareSequence() && request.layout == relay->Layout() &&
 			request.physicalSequence == relay->PhysicalSequence() && SamePoint(request.position, lastNative) &&
 			SamePoint(request.visual, lastVisual) && pointerSession.ConfirmMotion()) {
@@ -2997,7 +3014,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		// Shape-only reads start after the normal local hover has settled.
 		// Button and wheel reports never start a probe.
 		if (report.localMouse && report.message == WM_MOUSEMOVE && !pointerSession.Pressed())
-			gameCursorHover = GameCursorHover{relay->HardwareSequence(), relay->LastHardwareTime() + GameCursorQuietTime};
+			gameCursorHover = GameCursorHover{CurrentStamp(), relay->LastHardwareTime() + GameCursorQuietTime};
 	}
 
 	void SubmitRelayInput(const RelayPoint& point, const RelayHit& hit, InputCore::ReportInbox::Timing timing) {
@@ -3865,6 +3882,7 @@ void VnProjectedInput::UpdateRelay() noexcept {
 	if (const auto active = _session) {
 		if (active->pointerSession.Pressed() && !active->RelayAllowed()) active->Cancel();
 		active->PublishRelay();
+		active->RefreshStationaryCursor();
 	}
 }
 void VnProjectedInput::ServiceReleaseReply() noexcept {

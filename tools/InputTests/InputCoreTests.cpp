@@ -331,6 +331,28 @@ struct CursorAdapter {
 	void Trace(uint32_t) noexcept {}
 };
 
+void TestCursorWatch() {
+	const CursorAnchor origin{{-45, 73}, {2, 4, 9}};
+	const auto hit = reinterpret_cast<HWND>(UINT_PTR(17));
+	CursorWatch watch;
+	Check(!watch, "no passive read without a settled target");
+	watch.Observe(origin, hit, 1000);
+	Check(!watch.Poll(origin.stamp, origin.point, 1001) &&
+		watch.Poll(origin.stamp, origin.point, 1016) == hit && !watch.Poll(origin.stamp, origin.point, 1016),
+		"no repeated shape read in the same frame");
+	Check(watch.Poll(origin.stamp, origin.point, 1560) == hit, "can see a late system cursor");
+	for (const auto other : {CursorStamp{3, 4, 9}, CursorStamp{2, 5, 9}, CursorStamp{2, 4, 10}}) {
+		watch.Observe(origin, hit, 1000);
+		Check(!watch.Poll(other, origin.point, 1001) && !watch.Poll(origin.stamp, origin.point, 1100),
+			"any revision change ends the old observation even between polls");
+	}
+	watch.Observe(origin, hit, 1000);
+	Check(!watch.Poll(origin.stamp, POINT{-46, 73}, 1050) && !watch, "another pixel ends observation");
+	watch.Observe(origin, hit, 1000);
+	watch.Reset();
+	Check(!watch.Poll(origin.stamp, origin.point, 1100), "detaching ends observation");
+}
+
 void TestGameCursor() {
 	const auto arrow = LoadCursorW(nullptr, IDC_ARROW);
 	const auto cross = LoadCursorW(nullptr, IDC_CROSS);
@@ -1261,6 +1283,7 @@ void TestConcurrentChannel() {
 }
 
 void TestInputCore() {
+	TestCursorWatch();
 	TestGameCursor();
 	TestCursorMask();
 	TestAbi();
