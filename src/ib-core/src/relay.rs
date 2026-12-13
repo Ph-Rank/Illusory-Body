@@ -26,11 +26,11 @@ impl Owner {
 // Both budgets start at the up acknowledgement, never at the next movement.
 const DISPATCH_MS: u64 = 4;
 const RELEASE_MS: u64 = 32;
-// One busy handler may overlap motion only if another press has fallen
-// at least two release windows behind. Even then leave two dispatch
-// intervals for a game still entering its previous button-up handler.
-const BACKLOG_MS: u64 = 2 * RELEASE_MS;
-const OVERLAP_MS: u64 = 2 * DISPATCH_MS;
+// One busy handler may overlap movement only once the next press has
+// waited three full release windows. Even then allow the target time
+// to enter the up handler before giving the next gesture a head start.
+const BACKLOG_MS: u64 = 3 * RELEASE_MS;
+const OVERLAP_MS: u64 = 3 * DISPATCH_MS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Capture {

@@ -392,8 +392,8 @@ void TestReleaseProgress() {
 		pointer.BeginPress(false) && pointer.ConfirmPress() &&
 		pointer.BeginRelease(true) && pointer.ConfirmRelease(false, 300), "capture ended before up");
 	Check(pointer.Progress(299, 0) == ReleaseWait::Skip && pointer.Progress(303, 0) == ReleaseWait::Skip &&
-		pointer.Progress(304, 300) == ReleaseWait::Current && pointer.Progress(307, 64) == ReleaseWait::Current &&
-		pointer.Progress(308, 64) == ReleaseWait::Previous && pointer.Progress(331, 63) == ReleaseWait::Current &&
+		pointer.Progress(304, 300) == ReleaseWait::Current && pointer.Progress(311, 96) == ReleaseWait::Current &&
+		pointer.Progress(312, 96) == ReleaseWait::Previous && pointer.Progress(331, 95) == ReleaseWait::Current &&
 		pointer.Progress(332, 0) == ReleaseWait::Skip, "bound native pump checks and avoid accumulating a backlog");
 	pointer.Invalidate();
 	Check(pointer.Progress(304, 0) == ReleaseWait::Skip, "invalidation clears a native pump request");
