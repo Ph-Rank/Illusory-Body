@@ -68,30 +68,147 @@ enum Phase {
     AwaitHook(PendingEdge),
 }
 
-#[derive(Clone, Copy, Debug)]
+// A partial packet is evidence of a relative device, but does not
+// establish the end of a burst. A confirmed sample may remain queued
+// behind a release until the matching hook arrives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Observation {
+    Waiting,
+    Prefix,
+    Relative,
+    Absolute,
+}
+
+#[derive(Debug)]
 struct Motion {
     latest: Sample,
     time: u32,
     deadline: u64,
     delta: Point,
     crossing: Point,
-    confirmed_absolute: Option<bool>,
+    first: Option<Point>,
+    received: Option<Point>,
+    observation: Observation,
 }
 
 impl Motion {
-    fn confirm_relative(&self, counts: Point) -> Point {
-        // Windows may combine multiple raw moves. A game placement can
-        // race the first, a middle, or the last hook event. Correct at
-        // most one crossing, and only on an exact two-axis match. Never
-        // add a placement to a batch which is already correct.
-        let last = self.latest.relative(None);
-        if counts == self.delta
-            || counts == self.delta + self.crossing
-            || counts == self.delta + self.latest.linear_offset(last)
-        {
-            return counts;
+    fn start(sample: Sample, stamp: Stamp) -> Self {
+        let delta = sample.relative(None);
+        Self {
+            latest: sample,
+            time: stamp.time,
+            deadline: stamp.now.saturating_add(MOTION_WAIT_MS),
+            delta,
+            crossing: sample.linear_offset(delta),
+            first: None,
+            received: None,
+            observation: Observation::Waiting,
         }
-        self.delta + (self.latest.relative(Some(counts)) - last)
+    }
+
+    fn append(&mut self, sample: Sample, time: u32) {
+        self.first.get_or_insert(self.delta);
+        let delta = sample.relative(None);
+        if self.crossing == Point::default() {
+            self.crossing = sample.linear_offset(delta);
+        }
+        self.latest = sample;
+        self.time = time;
+        self.delta = self.delta + delta;
+        if self.observation != Observation::Prefix {
+            self.observation = Observation::Waiting;
+        }
+    }
+
+    fn record_relative(&mut self, time: u32, counts: Point) {
+        // WM_INPUT ticks are coarse. Earlier pieces from this burst
+        // may predate the last hook by one tick. These counts can
+        // supply evidence, never a movement on their own.
+        if (-16..=16).contains(&(time.wrapping_sub(self.time) as i32)) {
+            self.received = Some(self.received.unwrap_or_default() + counts);
+        }
+    }
+
+    // A hook burst may arrive as a single device packet, multiple
+    // pieces, or one leading piece followed by a combined remainder.
+    // Never carry counts across a press or out of this motion.
+    fn confirm_relative(&self, counts: Point, may_wait: bool) -> Option<Point> {
+        let last = self.latest.relative(None);
+        if self.first.is_none() && self.latest.isolated_reversal(last, counts) {
+            return Some(counts);
+        }
+        if counts == self.delta {
+            return Some(counts);
+        }
+        let end = self.latest.linear_offset(last);
+        let crossed = self.crossing != Point::default() || end != Point::default();
+        if crossed {
+            let matches = |v| {
+                v == self.delta
+                    || v == self.delta + self.crossing
+                    || v == self.delta + end
+                    || self
+                        .latest
+                        .opening_delta()
+                        .is_some_and(|d| self.delta + (d - last) == v)
+            };
+            if self.first.is_some() && self.received.is_some_and(matches) {
+                return self.received;
+            }
+            if matches(counts) {
+                return Some(counts);
+            }
+            // Only hold a recognisable prefix. The queue keeps its
+            // original deadline. A button never waits for another piece.
+            if may_wait
+                && (self.observation == Observation::Prefix
+                    || self.first.is_some() && self.first == self.received)
+            {
+                return None;
+            }
+        }
+        Some(self.delta + (self.latest.relative(Some(counts)) - last))
+    }
+
+    // None means the packet cannot yet identify this motion. Callers
+    // must still process a release carried by that same packet.
+    fn observe(
+        &mut self,
+        time: u32,
+        value: Point,
+        absolute: bool,
+        has_up: bool,
+        tracking: bool,
+    ) -> Option<Observation> {
+        let confirmed = matches!(
+            self.observation,
+            Observation::Relative | Observation::Absolute
+        );
+        if !absolute && !has_up && !confirmed {
+            self.record_relative(time, value);
+        }
+        if (time.wrapping_sub(self.time) as i32) < 0
+            || (absolute && (value - self.latest.proposed).size() > 2)
+        {
+            return None;
+        }
+        if confirmed {
+            return Some(self.observation);
+        }
+        if absolute {
+            self.observation = Observation::Absolute;
+        } else {
+            let Some(delta) = self.confirm_relative(value, tracking && !has_up) else {
+                self.observation = Observation::Prefix;
+                return Some(self.observation);
+            };
+            self.delta = delta;
+            self.observation = Observation::Relative;
+        }
+        self.crossing = Point::default();
+        self.first = None;
+        self.received = None;
+        Some(self.observation)
     }
 }
 
@@ -160,7 +277,9 @@ impl Stream {
     pub fn deadline(&self) -> u64 {
         match self.phase {
             Phase::AwaitDevice(edge) | Phase::AwaitHook(edge) => edge.deadline,
-            Phase::Tracking | Phase::AfterMotion(_) => self.motion.map_or(0, |m| m.deadline),
+            Phase::Tracking | Phase::AfterMotion(_) => {
+                self.motion.as_ref().map_or(0, |m| m.deadline)
+            }
         }
     }
 
@@ -173,22 +292,11 @@ impl Stream {
         if matches!(self.phase, Phase::AfterMotion(_)) {
             self.flush_motion(&mut out);
         }
-        let delta = sample.relative(None);
-        let motion = self.motion.get_or_insert(Motion {
-            latest: sample,
-            time: stamp.time,
-            deadline: stamp.now.saturating_add(MOTION_WAIT_MS),
-            delta: Point::default(),
-            crossing: Point::default(),
-            confirmed_absolute: None,
-        });
-        if motion.crossing == Point::default() {
-            motion.crossing = sample.linear_offset(delta);
+        if let Some(motion) = &mut self.motion {
+            motion.append(sample, stamp.time);
+        } else {
+            self.motion = Some(Motion::start(sample, stamp));
         }
-        motion.latest = sample;
-        motion.time = stamp.time;
-        motion.delta = motion.delta + delta;
-        motion.confirmed_absolute = None;
         // Additional reports cannot keep an earlier event alive indefinitely.
         out.deadline = self.deadline();
         out
@@ -198,9 +306,11 @@ impl Stream {
         let Some(m) = self.motion.take() else { return };
         // A small motion near the native game pixel continues from the
         // displayed pixel, even following an absolute tablet packet.
-        let absolute = m
-            .confirmed_absolute
-            .unwrap_or_else(|| self.last_absolute && m.latest.relative(None).size() > 32);
+        let absolute = match m.observation {
+            Observation::Waiting => self.last_absolute && m.latest.relative(None).size() > 32,
+            Observation::Prefix | Observation::Relative => false,
+            Observation::Absolute => true,
+        };
         out.movement = if absolute {
             Movement::Absolute
         } else {
@@ -232,12 +342,21 @@ impl Stream {
         {
             self.phase = Phase::Tracking;
             out.route = Route::ReleaseFirst;
-        } else if matches!(self.phase, Phase::Tracking) && held_up && self.motion.is_some() {
+        } else if matches!(self.phase, Phase::Tracking)
+            && held_up
+            && self
+                .motion
+                .as_ref()
+                .is_some_and(|m| m.observation != Observation::Prefix)
+        {
             self.phase = Phase::AwaitDevice(PendingEdge::new(edge, stamp));
             out.route = Route::Consumed;
         } else if matches!(self.phase, Phase::Tracking)
             && order == ButtonOrder::Press
-            && self.motion.is_some_and(|m| m.confirmed_absolute.is_none())
+            && self
+                .motion
+                .as_ref()
+                .is_some_and(|m| m.observation == Observation::Waiting)
         {
             self.phase = Phase::AfterMotion(edge);
             out.route = Route::Consumed;
@@ -256,23 +375,19 @@ impl Stream {
         let paired = matches!(self.phase, Phase::AwaitDevice(hook) if hook.matches(up, stamp.time));
         if moved
             && let Some(m) = &mut self.motion
-            && (stamp.time.wrapping_sub(m.time) as i32) >= 0
-            && (!absolute || (value - m.latest.proposed).size() <= 2)
+            && let Some(observed) = m.observe(
+                stamp.time,
+                value,
+                absolute,
+                up.message != 0,
+                matches!(self.phase, Phase::Tracking),
+            )
         {
-            // Multiple device packets can arrive while a later motion is
-            // held behind a raw-first release. Correct that sample only once.
-            if m.confirmed_absolute.is_none() {
-                if !absolute {
-                    m.delta = m.confirm_relative(value);
-                }
-                m.crossing = Point::default();
-                m.confirmed_absolute = Some(absolute);
-                self.last_absolute = absolute;
-            }
-            if !matches!(self.phase, Phase::AwaitHook(_)) {
+            out.route = Route::Consumed;
+            self.last_absolute = observed == Observation::Absolute;
+            if observed != Observation::Prefix && !matches!(self.phase, Phase::AwaitHook(_)) {
                 self.flush_motion(&mut out);
             }
-            out.route = Route::Consumed;
         }
         if paired {
             if moved {

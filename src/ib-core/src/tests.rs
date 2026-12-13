@@ -508,3 +508,137 @@ fn enhanced_precision_preserves_gain_and_requires_both_axes_for_a_reversal() {
         assert_eq!(sample.relative(Some(Point { x: -7, y: -2 })), measured);
     }
 }
+
+fn linear_step(delta: Point, other: Point) -> Sample {
+    let proposed = L.physical + delta;
+    Sample {
+        proposed,
+        before: L.physical,
+        placements: [Point::default(), Point::default(), proposed - other],
+        valid: 1 << 3,
+        ..Sample::default()
+    }
+}
+
+#[test]
+fn earlier_part_of_one_device_burst_can_complete_the_two_axis_proof() {
+    let mut s = Stream::default();
+    let delta = Point { x: -8, y: -2 };
+    let middle = Point { x: -12, y: -3 };
+    let first = Stamp {
+        time: u32::MAX - 9,
+        ..at(0)
+    };
+    let last = Stamp { time: 6, ..at(3) };
+    s.on_motion(first, linear_step(delta, delta));
+    s.on_motion(first, linear_step(middle, delta));
+    s.on_motion(last, linear_step(delta, delta));
+    let early = Stamp {
+        time: first.time,
+        ..at(4)
+    };
+    assert_empty(s.on_raw(early, delta + delta, false, Edge::default()));
+    let final_part = Stamp {
+        time: last.time,
+        ..at(5)
+    };
+    let complete = s.on_raw(final_part, delta, false, Edge::default());
+    assert_eq!(complete.position, delta + delta + delta);
+    assert_eq!(s.deadline(), 0);
+    assert_empty(s.advance(at(8)));
+}
+
+#[test]
+fn pending_prefix_survives_a_real_reversal_but_not_a_new_gesture() {
+    let a = Point { x: 4, y: -2 };
+    let b = Point { x: -15, y: 3 };
+    let c = Point { x: 4, y: -1 };
+    let d = Point { x: -8, y: -3 };
+    let observed = Point { x: 9, y: 0 };
+    let pending = || {
+        let mut s = Stream::default();
+        for (i, sample) in [
+            linear_step(a, a),
+            linear_step(b, b),
+            linear_step(observed, c),
+            linear_step(d, d),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            s.on_motion(at(i as u32), sample);
+        }
+        let prefix = s.on_raw(at(4), a, false, Edge::default());
+        assert_empty(prefix);
+        assert_eq!(prefix.route, Route::Consumed);
+        assert_eq!(prefix.deadline, at(8).now);
+        s
+    };
+    for remainder in [&[b + c + d][..], &[b, c + d][..], &[b, c, d][..]] {
+        let mut s = pending();
+        let mut writes = 0;
+        for &piece in remainder {
+            let result = s.on_raw(at(6), piece, false, Edge::default());
+            if result.movement != Movement::None {
+                writes += 1;
+                assert_eq!(result.position, a + b + c + d);
+            }
+        }
+        assert_eq!(writes, 1);
+        assert_eq!(s.deadline(), 0);
+    }
+    let mut s = pending();
+    assert_eq!(s.advance(at(8)).position, a + b + observed + d);
+    assert_empty(s.on_raw(at(9), b + c + d, false, Edge::default()));
+    for (button, order) in [(DOWN, ButtonOrder::Press), (L, ButtonOrder::HeldUp)] {
+        let mut s = pending();
+        let next = s.on_button(at(5), button, order);
+        assert_eq!(next.route, Route::Continue);
+        assert_eq!(next.position, a + b + observed + d);
+        assert_eq!(next.deadline, 0);
+        assert_empty(s.on_raw(at(6), b + c + d, false, Edge::default()));
+    }
+    let mut s = pending();
+    let changed = Stamp {
+        epoch: Epoch {
+            layout: 77,
+            ..EPOCH
+        },
+        ..at(5)
+    };
+    assert_empty(s.on_raw(changed, b + c + d, false, Edge::default()));
+    assert_eq!(s.deadline(), 0);
+}
+
+#[test]
+fn no_hardware_proof_for_an_imaginary_zero_length_final_move() {
+    let mut s = Stream::default();
+    let first = Point { x: -10, y: -2 };
+    let last = Point { x: 4, y: 1 };
+    s.on_motion(at(0), linear_step(first, first));
+    s.on_motion(at(3), linear_step(last, Point::default()));
+    s.on_button(at(3), DOWN, ButtonOrder::Press);
+    let report = s.on_raw(at(4), first, false, Edge::default());
+    assert_eq!(report.position, first + last);
+    assert_eq!(report.prior_edge, DOWN);
+}
+
+#[test]
+fn an_isolated_crossing_can_cancel_one_axis_while_reversing_the_other() {
+    let raw = Point { x: -8, y: -2 };
+    for (observed, expected) in [
+        (Point { x: 2, y: 0 }, raw),
+        (Point { x: 0, y: 2 }, raw),
+        (Point { x: 2, y: -1 }, Point { x: 2, y: -1 }),
+        (Point { x: -2, y: 0 }, Point { x: -2, y: 0 }),
+    ] {
+        let mut sample = linear_step(observed, raw);
+        sample.valid = 1 << 4;
+        let mut s = Stream::default();
+        s.on_motion(at(2), sample);
+        assert_eq!(
+            s.on_raw(at(3), raw, false, Edge::default()).position,
+            expected
+        );
+    }
+}

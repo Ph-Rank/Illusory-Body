@@ -74,7 +74,9 @@ impl Sample {
     /// Offset between the projected displacement and a second validated
     /// origin. Only the adapter's linear-device slot can prove a whole batch.
     pub fn linear_offset(&self, displacement: Point) -> Point {
-        if self.valid & (1 << 3) != 0 {
+        // A split batch can report its prefix before the last move. A
+        // putative last step of zero cannot prove a second origin.
+        if self.valid & (1 << 3) != 0 && self.proposed != self.placements[2] {
             (self.proposed - self.placements[2]) - displacement
         } else {
             Point::default()
@@ -84,6 +86,17 @@ impl Sample {
     pub fn opening_delta(&self) -> Option<Point> {
         const LINEAR_OPENING: u32 = (1 << 3) | (1 << 5);
         (self.valid & LINEAR_OPENING == LINEAR_OPENING).then(|| self.proposed - self.opening)
+    }
+
+    /// A single move can cross a placement which cancels one axis
+    /// exactly. The other axis must reverse and the device must match
+    /// both coordinates from the fresh alternate origin. A batch does
+    /// not establish this correspondence for its last report.
+    pub fn isolated_reversal(&self, delta: Point, counts: Point) -> bool {
+        self.valid & (1 << 4) != 0
+            && self.proposed - self.placements[2] == counts
+            && ((delta.x == 0 && delta.y != 0 && delta.y.signum() == -counts.y.signum())
+                || (delta.y == 0 && delta.x != 0 && delta.x.signum() == -counts.x.signum()))
     }
 
     pub fn relative(&self, counts: Option<Point>) -> Point {
