@@ -19,6 +19,7 @@
 #include <vector>
 #include "../../src/Magpie.Core/FrameExchange.h"
 #include "../../src/Magpie.Core/GraphicsFence.h"
+#include "BlitCoverage.h"
 #include "PlanCoverage.h"
 
 namespace {
@@ -197,6 +198,7 @@ void Run(IDXGIAdapter1* adapter, const wchar_t* name, Plans plans) {
 			Exercise(writer, reader, exchange, 111, 63, true);
 		} else std::puts("  peer fence import unavailable");
 	} else std::puts("  shared fence creation unavailable");
+	BlitCoverage::CheckPixels(reader.device.Get(), reader.context.Get());
 	if (plans != Plans::None) {
 		PlanCoverage::Exercise(writer.device.Get(), writer.context.Get(), plans == Plans::All);
 	}
@@ -214,6 +216,7 @@ int main(int argc, char** argv) {
 			else if (arg == "--all-plans" && plans == Plans::None) plans = Plans::All;
 			else throw std::invalid_argument("usage: GpuFrameTests.exe [--warp] [--plans|--all-plans]");
 		}
+		BlitCoverage::CheckGeometry();
 		if (warp) {
 			Run(nullptr, L"WARP", plans);
 		} else {

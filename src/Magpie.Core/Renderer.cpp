@@ -177,6 +177,7 @@ ScalingError Renderer::Initialize(HWND hwndAttach, OverlayOptions& overlayOption
 	}
 
 	LogAdapter(_frontendResources.GetGraphicsAdapter(), "presentation");
+	_letterbox.Initialize(_frontendResources.GetD3DDevice());
 	DXGI_ADAPTER_DESC1 display{};
 	if (!_frontendResources.IsWarp() &&
 		SUCCEEDED(_frontendResources.GetGraphicsAdapter()->GetDesc1(&display))) {
@@ -503,38 +504,20 @@ bool Renderer::_FrontendRender(bool waitForGpu) noexcept {
 	// 所有渲染都使用三角形带拓扑
 	d3dDC->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
 
-	const RECT& rendererRect = ScalingWindow::Get().RendererRect();
-	if (_destRect != rendererRect) {
-		// 存在黑边时应以黑色填充背景。使用交换链呈现时需要这个操作，因为我们指定了 
-		// DXGI_SWAP_EFFECT_FLIP_DISCARD，同时也是为了和 RTSS 兼容。使用 DirectComposition
-		// 呈现时也需要这个操作，因为必须渲染所有像素。
-		// 
-		// 当渲染到 IDCompositionSurface 上时这个调用并不符合标准，文档说不应该在更新矩形外绘
-		// 制。不过 Chromium 也是这么做的，而且声称这个操作只会影响更新矩形中的像素。见
-		// https://github.com/chromium/chromium/blob/3653c48c3dc9ca9004f241a79238a1b3e0d0c633/gpu/command_buffer/service/shared_image/dcomp_surface_image_backing.cc#L63
-		static constexpr FLOAT BLACK[4] = { 0.0f,0.0f,0.0f,1.0f };
-		d3dDC->ClearRenderTargetView(frameRtv.get(), BLACK);
+	D3D11_TEXTURE2D_DESC desc{};
+	frameTex->GetDesc(&desc);
+	const auto blit = Graphics::DisplayBlit::Plan(ScalingWindow::Get().RendererRect(), _destRect,
+		drawOffset, desc.Width, desc.Height);
+	hr = blit ? _letterbox.Clear(d3dDC, frameTex.get(), frameRtv.get(), *blit) : E_BOUNDS;
+	if (FAILED(hr)) {
+		_presenter->CancelFrame();
+		_StopOnRenderFailure("Prepare display update", hr);
+		return false;
 	}
 
 	uint64_t position = 0;
 	hr = _displayFrames.Read(d3dDC, _frontendSharedTextureMutex.get(), position, [&]() noexcept {
-		D3D11_TEXTURE2D_DESC desc;
-		frameTex->GetDesc(&desc);
-		if ((LONG)desc.Width == _destRect.right - _destRect.left
-			&& (LONG)desc.Height == _destRect.bottom - _destRect.top) {
-			d3dDC->CopyResource(frameTex.get(), _frontendSharedTexture.get());
-		} else {
-			d3dDC->CopySubresourceRegion(
-				frameTex.get(),
-				0,
-				drawOffset.x + _destRect.left - rendererRect.left,
-				drawOffset.y + _destRect.top - rendererRect.top,
-				0,
-				_frontendSharedTexture.get(),
-				0,
-				nullptr
-			);
-		}
+		blit->Copy(d3dDC, frameTex.get(), _frontendSharedTexture.get());
 	});
 	if (hr != S_OK) {
 		_presenter->CancelFrame();

@@ -9,6 +9,7 @@
 #include "PresenterBase.h"
 #include "ScalingRuntime.h"
 #include "StepTimer.h"
+#include "DisplayBlit.h"
 #include "FrameExchange.h"
 #include "RenderThreadLink.h"
 #include "VnSharedViewport.h"
@@ -149,6 +150,7 @@ private:
 
 	// 只能由前台线程访问
 	DeviceResources _frontendResources;
+	Graphics::Letterbox _letterbox;
 	std::unique_ptr<PresenterBase> _presenter;
 	
 	CursorDrawer _cursorDrawer;
