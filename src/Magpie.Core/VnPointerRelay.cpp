@@ -2,6 +2,7 @@
 #include "pch.h"
 #include "VnPointerRelay.h"
 #include "VnInputCore.h"
+#include "VnReleaseProgress.h"
 #include "VnInputQueue.h"
 #include "VnRelayViews.h"
 #include "VnMouseButtons.h"
@@ -546,7 +547,9 @@ struct Broker {
 		DWORD lastHardware = 0;
 		bool retireTouch = false;
 		std::optional<HardwareMotion> latestHardwareMotion;
+		std::optional<uint64_t> releasedAt;
 	};
+	InputCore::ReleaseProgress takeoverProgress;
 	std::optional<DeferredMove> deferredMove;
 	struct PendingReturn {
 		POINT before{}, target{};
@@ -1083,17 +1086,28 @@ struct Broker {
 
 	bool ReleaseBeforeTakeover(const DeferredMove& move) noexcept {
 		const auto* button = TrackedButton(state.buttonToRelease.load(std::memory_order_acquire));
-		if (!button) return true;
-		if (GetAsyncKeyState(button->virtualKey) < 0) {
-			GUITHREADINFO game{sizeof(game)};
-			if (!GetGUIThreadInfo(0, &game) ||
-				!OwnsGameWindow(game.hwndCapture ? game.hwndCapture : WindowFromPoint(move.before)) ||
-				GetForegroundWindow() != state.game || !AtPoint(move.before)) return false;
+		GUITHREADINFO game{sizeof(game)};
+		if (!GetGUIThreadInfo(0, &game) || GetForegroundWindow() != state.game || !AtPoint(move.before))
+			return false;
+		const HWND target = game.hwndCapture ? game.hwndCapture : WindowFromPoint(move.before);
+		if (!OwnsGameWindow(target)) return false;
+		if (button) {
 			ReleaseOwnedButton(move.sequence);
+			if (state.buttonToRelease.load(std::memory_order_acquire)) return false;
+		}
+
+		// The cleanup up is asynchronous. Reuse the native dispatch budget
+		// before moving the cursor, without blocking the hook or extending
+		// the handoff lease. Further motion retains the first observation.
+		const auto now = InputCore::MonotonicMillis();
+		if (!move.releasedAt) {
+			if (!deferredMove || deferredMove->sequence != move.sequence) return false;
+			deferredMove->releasedAt = now;
+			takeoverProgress.Arm(target, GetWindowThreadProcessId(target, nullptr));
 			return false;
 		}
-		ReleaseOwnedButton(move.sequence);
-		return !state.buttonToRelease.load(std::memory_order_acquire);
+		const auto wait = InputCore::Detail::ib_takeover_progress(now - *move.releasedAt, game.hwndCapture != nullptr);
+		return !takeoverProgress.Pending(wait);
 	}
 
 	void ClearDeferredMove() noexcept {
@@ -1171,7 +1185,8 @@ struct Broker {
 	}
 
 	DWORD WaitForInput() const noexcept {
-		if (pendingReturn || PendingDelivery() || cleanupRelease) return 2;
+		if (pendingReturn || PendingDelivery() || cleanupRelease ||
+			(deferredMove && deferredMove->releaseDrag && deferredMove->observed)) return 2;
 		const auto now = GetTickCount64();
 		DWORD wait = 70;
 		if (deferredMove)

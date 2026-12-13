@@ -21,6 +21,7 @@ struct RelayView {
 static_assert(sizeof(RelayView) == 4 && alignof(RelayView) == 1);
 extern "C" {
 	RelayView ib_relay_init(RelayStorage&) noexcept;
+	ReleaseWait ib_takeover_progress(uint64_t elapsed, uint32_t captured) noexcept;
 	ReleaseWait ib_relay_progress(const RelayStorage&, uint64_t now, uint32_t queuedTaps, uint64_t previousReply) noexcept;
 	RelayView ib_relay_step(RelayStorage&, uint32_t action, uint32_t capture, uint64_t tick) noexcept;
 }

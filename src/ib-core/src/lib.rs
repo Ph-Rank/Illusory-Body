@@ -106,6 +106,11 @@ pub extern "C" fn ib_relay_init(storage: &mut MaybeUninit<relay::Session>) -> re
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn ib_takeover_progress(elapsed: u64, captured: u32) -> relay::Progress {
+    relay::takeover_progress(elapsed, captured != 0)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn ib_relay_progress(
     state: &relay::Session,
     now: u64,

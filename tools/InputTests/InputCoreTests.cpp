@@ -310,6 +310,10 @@ void TestPlayback() {
 }
 
 void TestAbi() {
+	Check(Detail::ib_takeover_progress(0, false) == ReleaseWait::LetQueueRun &&
+		Detail::ib_takeover_progress(4, false) == ReleaseWait::Current &&
+		Detail::ib_takeover_progress(31, true) == ReleaseWait::LetQueueRun &&
+		Detail::ib_takeover_progress(32, true) == ReleaseWait::Skip, "drag release has one bounded deadline");
 	PointerStream stream;
 	const Stamp stamp{110, 100, {7, 5, 3}};
 	const Edge up{WM_LBUTTONUP, 0, {125, 125}};

@@ -147,6 +147,20 @@ pub enum Progress {
     LetQueueRun,
 }
 
+// An interrupted remote drag ends through the broker, outside the
+// player's ordinary local release path. An up in the low-level hook can
+// still be queued when Windows reports the key as up. Preserve the same
+// dispatch floor and ceiling before changing the native pointer position.
+pub fn takeover_progress(elapsed: u64, captured: bool) -> Progress {
+    if elapsed >= RELEASE_MS {
+        Progress::Skip
+    } else if elapsed < DISPATCH_MS || captured {
+        Progress::LetQueueRun
+    } else {
+        Progress::WaitForCurrent
+    }
+}
+
 impl Session {
     pub fn view(&self, accepted: bool) -> View {
         use Gesture::*;
@@ -331,6 +345,28 @@ pub fn decode(code: u32, captured: bool, tick: u64) -> Option<Action> {
 #[cfg(test)]
 mod tests {
     use super::{Action::*, *};
+
+    #[test]
+    fn takeover_reuses_release_deadlines_even_if_capture_arrives_late() {
+        use Progress::*;
+        for age in 0..=RELEASE_MS + 1 {
+            assert_eq!(
+                takeover_progress(age, true),
+                if age >= RELEASE_MS { Skip } else { LetQueueRun }
+            );
+            assert_eq!(
+                takeover_progress(age, false),
+                if age < DISPATCH_MS {
+                    LetQueueRun
+                } else if age < RELEASE_MS {
+                    WaitForCurrent
+                } else {
+                    Skip
+                }
+            );
+        }
+        assert_eq!(takeover_progress(u64::MAX, true), Skip);
+    }
 
     #[test]
     fn pump_checks_survive_a_brief_capture_and_remain_bounded() {
