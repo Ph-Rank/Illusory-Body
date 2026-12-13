@@ -18,14 +18,14 @@ struct GameCursorReading {
 	HCURSOR transparent;
 
 	std::optional<HCURSOR> Resolve(const CURSORINFO& cursor) const noexcept {
+		if (transparent && cursor.hCursor == transparent) return std::nullopt;
 		const bool suppressed = (cursor.flags & CURSOR_SUPPRESSED) != 0;
 		const bool showing = (cursor.flags & CURSOR_SHOWING) != 0;
 		if ((suppressed && !touchInRange) || (nativeMasked && !showing && cursor.hCursor))
 			return std::nullopt;
 		const bool touchShape = touchInRange && (!stationarySample || suppressed);
 		const HCURSOR shape = (showing || touchShape) ? cursor.hCursor : nullptr;
-		if ((!shape && touchShape) || (transparent && shape == transparent))
-			return std::nullopt;
+		if (!shape && touchShape) return std::nullopt;
 		return shape;
 	}
 };

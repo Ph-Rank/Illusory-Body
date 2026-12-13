@@ -386,7 +386,11 @@ void TestGameCursor() {
 	CURSORINFO c{sizeof(c), CURSOR_SHOWING, cross};
 	Check(local.Resolve(c) == cross && touch.Resolve(c) == cross, "use visible game image");
 	c.hCursor = blank;
-	Check(!local.Resolve(c) && !touch.Resolve(c), "never adopt our transparent guard");
+	for (DWORD flags : { DWORD(0), DWORD(CURSOR_SHOWING), DWORD(CURSOR_SUPPRESSED) }) {
+		c.flags = flags;
+		Check(!local.Resolve(c) && !touch.Resolve(c) && !sample.Resolve(c),
+			"our blank remains distinct from an intentional game hide across a handoff");
+	}
 	c.flags = CURSOR_SUPPRESSED;
 	c.hCursor = cross;
 	Check(!local.Resolve(c) && touch.Resolve(c) == cross && sample.Resolve(c) == cross,
