@@ -2065,7 +2065,13 @@ struct Broker {
 		auto sample = RecordHardwareMotion(mouse.pt, *origin, view.layout);
 		if (nativePlacement && !pendingReturn && state.localGameCursorMasked) {
 			const auto other = nativePlacement->OtherOrigin(stamp, *origin);
-			if (other && LinearPointer()) sample.SetConcurrentOrigin(*other);
+			if (other) {
+				const bool linear = LinearPointer();
+				// For enhanced precision we cannot infer the gain. Only
+				// consider a reversal right at the conflicting placement.
+				if (linear || stamp.now - nativePlacement->at.now <= 2)
+					sample.SetConcurrentOrigin(*other, linear);
+			}
 		}
 		ApplyLocal(localStream.Motion(stamp, sample), stamp.epoch);
 		return Disposition::Consumed;

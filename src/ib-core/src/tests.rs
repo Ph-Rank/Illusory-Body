@@ -478,3 +478,32 @@ fn merged_motion_accepts_only_the_proved_placement_once() {
         raw
     );
 }
+
+#[test]
+fn enhanced_precision_preserves_gain_and_requires_both_axes_for_a_reversal() {
+    let raw = Point { x: -8, y: -2 };
+    for (measured, correct) in [
+        (Point { x: 8, y: 3 }, true),
+        (Point { x: -17, y: -5 }, false),
+        (Point { x: 8, y: -2 }, false),
+        (Point { x: 8, y: 0 }, false),
+    ] {
+        let sample = Sample {
+            before: L.physical,
+            proposed: L.physical + measured,
+            placements: [
+                Point::default(),
+                Point::default(),
+                L.physical + measured - raw,
+            ],
+            valid: 1 << 4,
+        };
+        assert_eq!(sample.linear_offset(measured), Point::default());
+        assert_eq!(sample.relative(None), measured);
+        assert_eq!(
+            sample.relative(Some(raw)),
+            if correct { raw } else { measured }
+        );
+        assert_eq!(sample.relative(Some(Point { x: -7, y: -2 })), measured);
+    }
+}

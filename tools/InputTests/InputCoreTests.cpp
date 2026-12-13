@@ -1072,7 +1072,7 @@ void TestNativePlacement() {
 	Check(!placement.OtherOrigin({5017, 8, at.epoch}, placement.from), "ignore old placement");
 	Check(!placement.OtherOrigin({5000, 12, at.epoch}, placement.to), "ignore unrelated report");
 	Sample motion{{600,451}, placement.from};
-	motion.SetConcurrentOrigin(placement.to);
+	motion.SetConcurrentOrigin(placement.to, true);
 	Check(motion.RelativeDelta().x == 14 && motion.RelativeDelta({9,4}).x == 9, "correct only an exact device delta");
 	Check(motion.RelativeDelta({9,5}).x == 14, "keep gain without an exact device delta");
 
@@ -1082,11 +1082,21 @@ void TestNativePlacement() {
 	const auto old = entry.OtherOrigin(now, entry.to);
 	Check(old.has_value(), "first placement retains the remote anchor");
 	Sample next{{718,522}, entry.to};
-	next.SetConcurrentOrigin(*old);
+	next.SetConcurrentOrigin(*old, true);
 	const auto confirmed = next.RelativeDelta({-8,-2});
 	Check(confirmed.x == -8 && confirmed.y == -2 && next.RelativeDelta().x == -4,
 		"raw device confirms the first placement raced a move");
 	Check(next.RelativeDelta({-8,-3}).x == -4, "no partial axis reconstruction");
+
+	Sample reverse{{714,522},{706,519}};
+	reverse.SetConcurrentOrigin({722,524}, false);
+	const auto projected = reverse.RelativeDelta({-8,-2});
+	Check(projected.x == -8 && projected.y == -2, "placed cursor cannot invert both reported axes");
+	Check(reverse.RelativeDelta({-8,-3}).x == 8, "do not guess a missing acceleration factor");
+	Check(reverse.RelativeDelta().x == 8, "do not infer counts from a placement alone");
+	Sample enhanced{{743,528}, {726,524}};
+	enhanced.SetConcurrentOrigin({735,526}, false);
+	Check(enhanced.RelativeDelta({8,2}).x == 17, "preserve acceleration even when counts match the other origin");
 }
 
 void TestNativeDelivery() {

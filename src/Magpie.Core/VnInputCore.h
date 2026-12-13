@@ -34,10 +34,11 @@ struct Sample {
     uint32_t valid = 0;
     // The local slot normally names the most recent destination. While
     // crossing it, one endpoint is already 'before'. Keep only the other.
-    void SetConcurrentOrigin(POINT other) noexcept {
+    void SetConcurrentOrigin(POINT other, bool linear) noexcept {
         if (other.x != placements[2].x || other.y != placements[2].y) valid &= ~(1u << 2);
         placements[2] = other;
-        valid |= 1u << 3;
+        // The accelerated slot is restricted to a fresh reversal.
+        valid |= linear ? (1u << 3) : (1u << 4);
     }
     template<size_t Index>
     void SetOrigin(POINT point) noexcept {

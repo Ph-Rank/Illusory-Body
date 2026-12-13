@@ -37,6 +37,13 @@ impl Point {
         i64::from(self.x.unsigned_abs().max(self.y.unsigned_abs()))
     }
 
+    fn reversed(self, counts: Self) -> bool {
+        fn axis(a: i32, b: i32) -> bool {
+            a.signum() == -b.signum()
+        }
+        axis(self.x, counts.x) && axis(self.y, counts.y)
+    }
+
     fn agrees(self, counts: Self) -> bool {
         fn axis(pixels: i32, counts: i32) -> bool {
             if counts == 0 {
@@ -76,11 +83,12 @@ impl Sample {
     pub fn relative(&self, counts: Option<Point>) -> Point {
         let mut best = self.proposed - self.before;
         // The hook may observe either side of a just committed game warp.
-        // The local slot gives the other endpoint, reported only for a
-        // linear system pointer. Require the device to confirm both axes.
-        if self.valid & (1 << 3) != 0
-            && let Some(raw) = counts
+        // For a linear pointer, require exact device confirmation. For
+        // enhanced precision also require a fresh placement and opposite
+        // signs on every moving axis. Leave plausible Windows gain alone.
+        if let Some(raw) = counts
             && raw != Point::default()
+            && (self.valid & (1 << 3) != 0 || self.valid & (1 << 4) != 0 && best.reversed(raw))
             && self.proposed - self.placements[2] == raw
         {
             return raw;
