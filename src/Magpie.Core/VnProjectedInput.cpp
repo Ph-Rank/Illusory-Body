@@ -2628,6 +2628,12 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			bool captured = false;
 			if (pointerSession.IsLocal() && !ReadGameCapture(captured)) { Cancel(); return RelayStep::Stop; }
 			if (!pointerSession.ConfirmRelease(captured, InputCore::MonotonicMillis())) { Cancel(); return RelayStep::Stop; }
+			// A bare hardware click can inherit a null shape from a remote
+			// contact, with no later motion to trigger the normal sample.
+			// Reuse the stationary, hit-checked cursor read only at idle.
+			if (pointerSession.IsNative() && !hasDisplayPointer && request.unroutedHardwareSequence &&
+				request.hardwareSequence == relay->HardwareSequence() && request.layout == relay->Layout())
+				gameCursorHover = GameCursorHover{request.hardwareSequence, GetTickCount64() + GameCursorQuietTime};
 			releaseProgress.Arm(nullptr, 0);
 			if (pointerSession.IsNative() && !request.originalRelease &&
 				request.hit && request.unroutedHardwareSequence && request.layout == relay->Layout()) {
