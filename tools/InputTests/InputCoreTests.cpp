@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "VnInputCore.h"
 #include "VnRelaySession.h"
+#include "VnReleaseProgress.h"
+#include <chrono>
+#include <semaphore>
 #include "VnPointerHandoff.h"
 #include "VnPressHits.h"
 #include "PlaybackSession.h"
@@ -368,6 +371,65 @@ void TestReleaseProgress() {
 		pointer.Progress(332, 0) == ReleaseWait::Skip, "bound native pump checks and avoid accumulating a backlog");
 	pointer.Invalidate();
 	Check(pointer.Progress(304, 0) == ReleaseWait::Skip, "invalidation clears a native pump request");
+}
+
+// Message-only windows exercise real asynchronous replies without touching
+// the foreground, a physical device, or another process's queue.
+void TestReleaseReplies() {
+	using namespace std::chrono_literals;
+	std::binary_semaphore step{0}, ready{0};
+	HWND receiver{};
+	std::thread target([&] {
+		receiver = CreateWindowExW(0, L"STATIC", nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+		ready.release();
+		for (int i = 0; i < 2; ++i) {
+			Check(step.try_acquire_for(5s), "waiting for permission to process the next probe");
+			MSG msg{};
+			PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);
+			ready.release();
+		}
+		Check(step.try_acquire_for(5s), "target shutdown");
+		DestroyWindow(receiver);
+	});
+	Check(ready.try_acquire_for(5s) && receiver, "message-only target");
+	const DWORD queue = GetWindowThreadProcessId(receiver, nullptr);
+	Check(queue && queue != GetCurrentThreadId(), "probe uses an independent receiver");
+	ReleaseProgress progress;
+	Check(!progress.Pending(ReleaseWait::Current), "empty progress check");
+	progress.Arm(receiver, GetCurrentThreadId());
+	Check(!progress.Pending(ReleaseWait::Current), "do not synchronously send to the current queue");
+	{
+		ReleaseProgress prior;
+		prior.Arm(receiver, queue);
+		Check(!prior.Pending(ReleaseWait::Skip) && prior.Pending(ReleaseWait::Current),
+			"failed to request first completion");
+		Check(!prior.Pending(ReleaseWait::Previous), "an aged report may overlap one handler");
+	}
+	progress.Arm(receiver, queue);
+	Check(progress.Pending(ReleaseWait::Previous), "preserve the limit across owner destruction");
+	auto next = [&] {
+		step.release();
+		Check(ready.try_acquire_for(5s), "target did not pump a message");
+	};
+	auto reply = [&](ReleaseWait request) {
+		const auto until = std::chrono::steady_clock::now() + 3s;
+		for (;;) {
+			MSG msg{};
+			PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);
+			if (!progress.Pending(request)) return;
+			Check(std::chrono::steady_clock::now() < until, "late or missing progress notification");
+			std::this_thread::sleep_for(1ms);
+		}
+	};
+	next();
+	reply(ReleaseWait::Previous);
+	Check(progress.Pending(ReleaseWait::Current), "the earlier reply cannot authorize a newer movement");
+	next();
+	reply(ReleaseWait::Current);
+	step.release();
+	target.join();
+	progress.Arm(receiver, queue);
+	Check(!progress.Pending(ReleaseWait::Current), "never wait for a destroyed target");
 }
 
 void TestTapDeadlines() {
@@ -848,6 +910,7 @@ void TestInputCore() {
 	TestBacklog();
 	TestBacklogTapBoundary();
 	TestReleaseProgress();
+	TestReleaseReplies();
 	TestTapDeadlines();
 	TestReentrantReports();
 	TestRelayIntent();
@@ -857,5 +920,5 @@ void TestInputCore() {
 	TestNativeDelivery();
 	TestRelayViews();
 	TestConcurrentChannel();
-	std::puts("PASS: Rust ABI, playback, worker notifications, hit regions, projection, native deliveries, 200000 view changes, channel saturation and 20000 concurrent press/release pairs");
+	std::puts("PASS: Rust ABI, playback, worker notifications, hit regions, projection, asynchronous replies, native deliveries, 200000 view changes, channel saturation and 20000 concurrent press/release pairs");
 }
