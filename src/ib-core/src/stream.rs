@@ -212,12 +212,14 @@ impl Motion {
             self.observation,
             Observation::Relative | Observation::Absolute
         );
-        if !absolute && !has_up && !confirmed {
+        let earlier = (time.wrapping_sub(self.time) as i32) < 0;
+        // The last relative packet may also contain the release. It can
+        // complete an existing prefix, but an older release cannot lend
+        // its displacement to the gesture on the other side of the edge.
+        if !absolute && !confirmed && (!has_up || (!earlier && self.received.is_some())) {
             self.record_relative(time, value);
         }
-        if (time.wrapping_sub(self.time) as i32) < 0
-            || (absolute && (value - self.latest.proposed).size() > 2)
-        {
+        if earlier || (absolute && (value - self.latest.proposed).size() > 2) {
             return None;
         }
         if confirmed {

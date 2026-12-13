@@ -725,3 +725,56 @@ fn a_zero_length_opening_does_not_prove_the_burst_ended_early() {
     assert_eq!(c.deadline, at(8).now);
     assert_eq!(s.advance(at(8)).position, lead + tail);
 }
+
+#[test]
+fn one_device_packet_can_finish_a_split_reversal_and_release() {
+    let lead = Point { x: -8, y: -3 };
+    let tail = Point { x: 10, y: 2 };
+    let burst = || {
+        let mut s = Stream::default();
+        s.on_motion(at(0), linear_step(Point { x: -13, y: -4 }, lead));
+        s.on_motion(at(3), linear_step(tail, Point { x: 5, y: 1 }));
+        s
+    };
+    // The tail shares the release packet. It must take part in the
+    // two-axis check, without sending a release before the hook.
+    let mut s = burst();
+    assert_empty(s.on_raw(at(4), lead, false, Edge::default()));
+    let r = s.on_raw(at(5), tail, false, L);
+    assert_eq!(r.movement, Movement::Relative);
+    assert_eq!(r.position, lead + tail);
+    assert_eq!(r.prior_edge.message, 0);
+    let edge = s.on_button(at(6), L, ButtonOrder::HeldUp);
+    assert_eq!(edge.route, Route::ReleaseFirst);
+    assert_eq!(edge.prior_edge.message, 0);
+    assert_eq!(edge.deadline, 0);
+    assert_empty(s.advance(at(50)));
+
+    // If the earlier report predates the last hook tick the hook
+    // release can be first. Deliver that edge with the finished motion.
+    let mut s = burst();
+    assert_empty(s.on_raw(Stamp { time: 0, ..at(4) }, lead, false, Edge::default()));
+    let queued = s.on_button(at(5), L, ButtonOrder::HeldUp);
+    assert_eq!(queued.route, Route::Consumed);
+    let r = s.on_raw(at(6), tail, false, L);
+    assert_eq!(r.position, lead + tail);
+    assert_eq!(r.prior_edge, L);
+    assert_eq!(r.deadline, 0);
+    assert_empty(s.advance(at(50)));
+
+    // An old release from before this burst cannot complete it.
+    let mut s = burst();
+    assert_empty(s.on_raw(at(4), lead, false, Edge::default()));
+    assert_empty(s.on_raw(
+        Stamp {
+            time: u32::MAX,
+            ..at(5)
+        },
+        tail,
+        false,
+        L,
+    ));
+    let out = s.advance(at(50));
+    assert_eq!(out.position, lead);
+    assert_eq!(out.prior_edge.message, 0);
+}
