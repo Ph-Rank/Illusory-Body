@@ -94,8 +94,12 @@ pub extern "C" fn ib_relay_init(storage: &mut MaybeUninit<relay::Session>) -> re
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn ib_relay_can_check_pump(state: &relay::Session, now: u64) -> u32 {
-    state.can_check_pump(now) as u32
+pub extern "C" fn ib_relay_progress(
+    state: &relay::Session,
+    now: u64,
+    queued_ms: u64,
+) -> relay::Progress {
+    state.progress(now, queued_ms)
 }
 
 #[unsafe(no_mangle)]

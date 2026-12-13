@@ -131,6 +131,15 @@ pub enum Action {
     Sampled,
 }
 
+// Returned only while an up has been accepted and the button is disarmed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Progress {
+    Skip,
+    WaitForCurrent,
+    WaitForPrevious,
+}
+
 impl Session {
     pub fn view(&self, accepted: bool) -> View {
         use Gesture::*;
@@ -148,19 +157,25 @@ impl Session {
         }
     }
 
-    // The target may still be handling the up after Windows has accepted
-    // it. Only a native gesture with no capture evidence may consult the
-    // target pump, and only inside the existing bounded release interval.
-    pub fn can_check_pump(&self, now: u64) -> bool {
-        if let Gesture::Draining {
-            capture: Capture::Unobserved,
-            acknowledged,
-        } = self.gesture
+    // A target can take and release capture entirely inside its down
+    // handler. Past capture evidence cannot tell us that its up has run.
+    // The caller separately observes capture that is still active.
+    pub fn progress(&self, now: u64, queued_ms: u64) -> Progress {
+        if let Gesture::Draining { acknowledged, .. } = self.gesture
+            && self.owner == Owner::LocalNative
+            && (DISPATCH_MS..RELEASE_MS).contains(&now.saturating_sub(acknowledged))
         {
-            return self.owner == Owner::LocalNative
-                && (DISPATCH_MS..RELEASE_MS).contains(&now.saturating_sub(acknowledged));
+            // Once a report has already waited a full release window, allow
+            // the target's work to overlap one movement. Never let successive
+            // gestures run further ahead while the previous probe is pending.
+            if queued_ms >= RELEASE_MS {
+                Progress::WaitForPrevious
+            } else {
+                Progress::WaitForCurrent
+            }
+        } else {
+            Progress::Skip
         }
-        false
     }
 
     fn drain(&self, capture: Capture, captured: bool, acknowledged: u64, now: u64) -> Gesture {
@@ -309,25 +324,30 @@ mod tests {
     use super::{Action::*, *};
 
     #[test]
-    fn pump_checks_are_native_uncaptured_and_time_bounded() {
+    fn pump_checks_survive_a_brief_capture_and_remain_bounded() {
+        use Progress::*;
         for owner in [Owner::Remote, Owner::LocalTouch, Owner::LocalNative] {
             for before in [false, true] {
                 for during in [false, true] {
                     for after in [false, true] {
                         let mut p = delivered(owner, before, during, after);
                         for tick in 95..=150 {
-                            assert_eq!(
-                                p.can_check_pump(tick),
-                                owner == Owner::LocalNative
-                                    && !before
-                                    && !during
-                                    && !after
-                                    && (100 + DISPATCH_MS..100 + RELEASE_MS).contains(&tick)
-                            );
+                            for lag in [0, RELEASE_MS - 1, RELEASE_MS, u64::MAX] {
+                                let should_wait = owner == Owner::LocalNative
+                                    && (100 + DISPATCH_MS..100 + RELEASE_MS).contains(&tick);
+                                let expected = if !should_wait {
+                                    Skip
+                                } else if lag < RELEASE_MS {
+                                    WaitForCurrent
+                                } else {
+                                    WaitForPrevious
+                                };
+                                assert_eq!(p.progress(tick, lag), expected);
+                            }
                         }
-                        assert!(!p.can_check_pump(u64::MAX));
+                        assert_eq!(p.progress(u64::MAX, 0), Skip);
                         p.step(Disarm);
-                        assert!(!p.can_check_pump(110));
+                        assert_eq!(p.progress(110, 0), Skip);
                     }
                 }
             }
@@ -341,12 +361,13 @@ mod tests {
             captured: false,
             now: 102,
         });
-        assert!(!p.can_check_pump(105));
+        assert_eq!(p.progress(105, 0), WaitForCurrent);
         p.step(Observe {
             captured: false,
             now: 105,
         });
         assert_eq!(p.view(true).stage, Stage::Idle);
+        assert_eq!(p.progress(105, 0), Skip);
     }
 
     fn delivered(owner: Owner, before: bool, during: bool, after: bool) -> Session {

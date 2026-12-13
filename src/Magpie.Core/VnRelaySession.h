@@ -5,6 +5,8 @@
 
 namespace Magpie::InputCore {
 
+enum class ReleaseWait : uint8_t { Skip, Current, Previous };
+
 namespace Detail {
 struct alignas(8) RelayStorage { std::byte data[32]; };
 enum class Owner : uint8_t { Unassigned, Remote, LocalTouch, LocalNative };
@@ -19,7 +21,7 @@ struct RelayView {
 static_assert(sizeof(RelayView) == 4 && alignof(RelayView) == 1);
 extern "C" {
 	RelayView ib_relay_init(RelayStorage&) noexcept;
-	uint32_t ib_relay_can_check_pump(const RelayStorage&, uint64_t now) noexcept;
+	ReleaseWait ib_relay_progress(const RelayStorage&, uint64_t now, uint64_t queueAge) noexcept;
 	RelayView ib_relay_step(RelayStorage&, uint32_t action, uint32_t capture, uint64_t tick) noexcept;
 }
 }
@@ -65,7 +67,9 @@ public:
 	[[nodiscard]] bool ConfirmWithdrawal() noexcept { return Step(Action::Withdrawn); }
 	[[nodiscard]] bool BeginRelease(bool captured) noexcept { return Step(Action::Release, captured); }
 	[[nodiscard]] bool ConfirmRelease(bool captured, uint64_t now) noexcept { return Step(Action::Released, captured, now); }
-	bool CanCheckPump(uint64_t now) const noexcept { return Detail::ib_relay_can_check_pump(_storage, now) != 0; }
+	ReleaseWait Progress(uint64_t now, uint64_t queueAge) const noexcept {
+		return Detail::ib_relay_progress(_storage, now, queueAge);
+	}
 	void Observe(bool captured, uint64_t now) noexcept { Step(Action::Observe, captured, now); }
 	void Disarm() noexcept { Step(Action::Disarm); }
 	void Invalidate() noexcept { Step(Action::Invalidate); }

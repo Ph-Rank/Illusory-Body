@@ -98,6 +98,10 @@ public:
 	bool empty() const noexcept { return _size == 0; }
 	const Report& front() const noexcept { return _data[_head]; }
 
+	uint64_t OldestAge(uint64_t now) const noexcept {
+		return empty() || front().enqueuedAt > now ? 0 : now - front().enqueuedAt;
+	}
+
 	// Windows may process a sent message while the player is choosing a
 	// cursor or verifying a hit. A resumed operation must not consume a
 	// replacement, even when the next report has identical coordinates.

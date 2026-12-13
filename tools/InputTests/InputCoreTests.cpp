@@ -357,13 +357,17 @@ void TestReentrantReports() {
 
 void TestReleaseProgress() {
 	RelaySession pointer;
-	Check(!pointer.CanCheckPump(0) && pointer.Select(true, true) &&
+	ReportInbox queue;
+	Check(queue.OldestAge(600) == 0 && queue.Push(Event(WM_MOUSEMOVE, 300), false) &&
+		queue.OldestAge(298) == 0 && queue.OldestAge(332) == 32, "oldest input age saturates");
+	Check(pointer.Progress(0, 0) == ReleaseWait::Skip && pointer.Select(true, true) &&
 		pointer.BeginPress(false) && pointer.ConfirmPress() &&
-		pointer.BeginRelease(false) && pointer.ConfirmRelease(false, 300), "uncaptured release");
-	Check(!pointer.CanCheckPump(299) && !pointer.CanCheckPump(303) && pointer.CanCheckPump(304) &&
-		pointer.CanCheckPump(331) && !pointer.CanCheckPump(332), "bound native pump checks");
+		pointer.BeginRelease(true) && pointer.ConfirmRelease(false, 300), "capture ended before up");
+	Check(pointer.Progress(299, 0) == ReleaseWait::Skip && pointer.Progress(303, 0) == ReleaseWait::Skip &&
+		pointer.Progress(304, 31) == ReleaseWait::Current && pointer.Progress(331, 32) == ReleaseWait::Previous &&
+		pointer.Progress(332, 0) == ReleaseWait::Skip, "bound native pump checks and avoid accumulating a backlog");
 	pointer.Invalidate();
-	Check(!pointer.CanCheckPump(304), "invalidation clears a native pump request");
+	Check(pointer.Progress(304, 0) == ReleaseWait::Skip, "invalidation clears a native pump request");
 }
 
 void TestTapDeadlines() {

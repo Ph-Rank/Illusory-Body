@@ -35,14 +35,15 @@ public:
 		_ticket = 0;
 	}
 
-	bool Pending() noexcept {
-		if (!_target) return false;
-		if (_ticket) return reply.target == _target && reply.sequence == _ticket;
+	bool Pending(InputCore::ReleaseWait wait) noexcept {
+		if (!_target || wait == InputCore::ReleaseWait::Skip) return false;
+		const bool waitCurrent = wait == InputCore::ReleaseWait::Current;
+		if (_ticket) return waitCurrent && reply.target == _target && reply.sequence == _ticket;
 		if (_queue == GetCurrentThreadId() || GetWindowThreadProcessId(_target, nullptr) != _queue)
 			return false;
 		// Limit outstanding notifications, including those whose wait expired.
 		if (reply.target && GetWindowThreadProcessId(reply.target, nullptr) == reply.queue)
-			return false;
+			return reply.queue == _queue;
 		_ticket = ++reply.sequence;
 		reply.target = _target;
 		reply.queue = _queue;
@@ -50,7 +51,7 @@ public:
 			reply.target = nullptr;
 			return false;
 		}
-		return reply.target != nullptr;
+		return waitCurrent && reply.target != nullptr;
 	}
 
 private:
@@ -2653,7 +2654,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			if (pointerSession.IsLocal() && !ReadGameCapture(captured)) { Cancel(); return RelayStep::Stop; }
 			if (!pointerSession.ConfirmRelease(captured, InputCore::MonotonicMillis())) { Cancel(); return RelayStep::Stop; }
 			releaseProgress.Arm(nullptr, 0);
-			if (pointerSession.IsNative() && !captured && !request.originalRelease &&
+			if (pointerSession.IsNative() && !request.originalRelease &&
 				request.hit && request.unroutedHardwareSequence && request.layout == relay->Layout()) {
 				const auto& tracker = ScalingWindow::Get().SrcTracker();
 				DWORD targetPid = 0;
@@ -2702,7 +2703,8 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			bool captured = false;
 			if (!ReadGameCapture(captured)) { Cancel(); return true; }
 			const auto now = InputCore::MonotonicMillis();
-			if (captured || !pointerSession.CanCheckPump(now) || !releaseProgress.Pending())
+			const auto queueAge = relayedInput.OldestAge(GetTickCount64());
+			if (captured || !releaseProgress.Pending(pointerSession.Progress(now, queueAge)))
 				pointerSession.Observe(captured, now);
 			if (pointerSession.Draining()) {
 				// Publish a fresh idle ticket after a stationary release. New
