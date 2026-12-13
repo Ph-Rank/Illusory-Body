@@ -40,7 +40,14 @@ public:
 		_hit = hit;
 		_due = now + Interval;
 	}
-	void Reset() noexcept { _hit = nullptr; }
+	// Motion cancels a stationary observation, but keeps its rate limit.
+	// The caller can sample a previously delivered pixel before moving
+	// the real pointer again. This never marks the new pixel as ready.
+	bool Moving(ULONGLONG now) noexcept {
+		_hit = nullptr;
+		return Due(now);
+	}
+	void Reset() noexcept { _hit = nullptr; _due = 0; }
 	explicit operator bool() const noexcept { return _hit != nullptr; }
 
 	HWND Poll(const CursorStamp& stamp, POINT at, ULONGLONG now) noexcept {
@@ -49,12 +56,15 @@ public:
 			Reset();
 			return nullptr;
 		}
-		if (now < _due) return nullptr;
-		_due = now + Interval;
-		return _hit;
+		return Due(now) ? _hit : nullptr;
 	}
 
 private:
+	bool Due(ULONGLONG now) noexcept {
+		if (now < _due) return false;
+		_due = now + Interval;
+		return true;
+	}
 	static constexpr ULONGLONG Interval = 15;
 	CursorAnchor _anchor{};
 	HWND _hit{};

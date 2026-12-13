@@ -351,6 +351,14 @@ void TestCursorWatch() {
 	watch.Observe(origin, hit, 1000);
 	watch.Reset();
 	Check(!watch.Poll(origin.stamp, origin.point, 1100), "detaching ends observation");
+
+	watch.Observe(origin, hit, 1200);
+	Check(!watch.Moving(1202) && !watch, "a move invalidates the stationary point immediately");
+	Check(!watch.Poll(origin.stamp, origin.point, 1216), "a moving sample grants no stationary access");
+	Check(watch.Moving(1216) && !watch.Moving(1217) && watch.Moving(1232),
+		"a continuous sweep can observe changing shapes without a pause or a new timer");
+	watch.Reset();
+	Check(watch.Moving(1233), "a fresh session does not inherit the motion delay");
 }
 
 void TestGameCursor() {

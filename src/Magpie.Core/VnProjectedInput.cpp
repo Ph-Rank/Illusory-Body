@@ -1085,17 +1085,20 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	bool GameAt(POINT at) const noexcept {
 		return ScalingWindow::Get().SrcTracker().OwnsInputWindow(WindowFromPoint(at));
 	}
-	void ReadGameCursor(bool sampled = false, HWND expected = nullptr) noexcept {
+	bool CopyGameCursor(bool sampled, HWND expected = nullptr) noexcept {
 		CURSORINFO cursor{sizeof(cursor)};
-		if (!GetCursorInfo(&cursor) || !SamePoint(cursor.ptScreenPos, lastNative)) return;
+		if (!GetCursorInfo(&cursor) || !SamePoint(cursor.ptScreenPos, lastNative)) return false;
 		const InputCore::GameCursorReading reading{touchInRange, sampled,
 			pointerSession.IsNative() && relay->LocalGameCursorMasked(), transparentCursor.get()};
 		const auto game = reading.Resolve(cursor);
-		if (!game || (expected && (gameCursor.Matches(*game) || !CanReadGameCursor() || !RelayAllowed()))) return;
+		if (!game || gameCursor.Matches(*game) || (expected && (!CanReadGameCursor() || !RelayAllowed()))) return false;
 		const auto hit = WindowFromPoint(lastNative);
-		if ((expected && hit != expected) || !ScalingWindow::Get().SrcTracker().OwnsInputWindow(hit)) return;
+		if ((expected && hit != expected) || !ScalingWindow::Get().SrcTracker().OwnsInputWindow(hit)) return false;
 		if (!touchInRange && *game != LoadCursorW(nullptr, IDC_ARROW)) nativeCursorFeedback = true;
-		if (!gameCursor.Update(*game)) return;
+		return gameCursor.Update(*game);
+	}
+	void ReadGameCursor(bool sampled = false, HWND expected = nullptr) noexcept {
+		if (!CopyGameCursor(sampled, expected)) return;
 		if ((hasDisplayPointer && !touchInRange) || (pointerSession.IsLocal() && pointerSession.Hovering() && !restoring)) {
 			hasDisplayPointer = displayedPointer.Show(window, gameCursor.Image(), lastVisual) && !gameCursor.Hidden();
 		}
@@ -2840,10 +2843,20 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			softwareHover.reset();
 			const auto at = useNative && wasNative && relay->LocalGameCursorMasked() ?
 				LocalImagePoint(projection).value_or(report.position) : report.position;
-			if (!previousLocal || !hasDisplayPointer) {
+			// A continuous sweep may never reach the stationary sample.
+			// Observe only the last native game pixel, paint at the newest
+			// visual point, and leave all delivery and hover state untouched.
+			const bool changed = wasNative && useNative && report.message == WM_MOUSEMOVE &&
+				pointerSession.Hovering() && !pointerSession.Pressed() && !nativeButton && nativeHoverParked &&
+				!restoring && !tracking && !touchInRange && !relayDelivery && !relayPointerReturn &&
+				relay->LocalGameCursorMasked() && cursorWatch.Moving(GetTickCount64()) &&
+				RelayAllowed() && CopyGameCursor(false);
+			if (changed || !previousLocal || (!hasDisplayPointer && !gameCursor.Hidden())) {
 				const auto shape = gameCursor.OrArrow();
-				hasDisplayPointer = shape && displayedPointer.Show(window, shape, at);
-			} else {
+				// A game can hide its cursor mid-sweep. A null shape must
+				// reach Show once to remove any previously visible copy.
+				hasDisplayPointer = displayedPointer.Show(window, shape, at) && shape;
+			} else if (hasDisplayPointer) {
 				hasDisplayPointer = displayedPointer.Move(at);
 			}
 		} else if (previousLocal) {
