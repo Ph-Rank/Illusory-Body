@@ -98,8 +98,9 @@ pub extern "C" fn ib_relay_progress(
     state: &relay::Session,
     now: u64,
     queued_taps: u32,
+    previous_reply: u64,
 ) -> relay::Progress {
-    state.progress(now, queued_taps)
+    state.progress(now, queued_taps, previous_reply)
 }
 
 #[unsafe(no_mangle)]

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "VnRelaySession.h"
+#include "VnInputCore.h"
 #include <windows.h>
 
 namespace Magpie::InputCore {
@@ -19,7 +20,17 @@ public:
 		_observing = false;
 	}
 
+	// Only a previous probe on the same input queue can postpone this
+	// release. A reply to our own probe never imposes another delay.
+	uint64_t PreviousReply() const noexcept {
+		return _target && !_ticket && reply.queue == _queue ? reply.completed : 0;
+	}
+
 	bool Pending(ReleaseWait wait) noexcept {
+		if (wait == ReleaseWait::LetQueueRun) {
+			_observing = false;
+			return _target != nullptr;
+		}
 		_observing = Check(wait);
 		_watched = reply.sequence;
 		return _observing;
@@ -47,6 +58,7 @@ private:
 		_ticket = ++reply.sequence;
 		reply.target = _target;
 		reply.queue = _queue;
+		reply.completed = 0;
 		if (!SendMessageCallbackW(_target, WM_NULL, 0, 0, Completed, _ticket)) {
 			reply.target = nullptr;
 			return false;
@@ -58,10 +70,14 @@ private:
 		HWND target;
 		DWORD queue;
 		ULONG_PTR sequence;
+		uint64_t completed;
 	};
 	static inline thread_local Reply reply{};
 	static void CALLBACK Completed(HWND target, UINT, ULONG_PTR ticket, LRESULT) noexcept {
-		if (ticket == reply.sequence && target == reply.target) reply.target = nullptr;
+		if (ticket == reply.sequence && target == reply.target) {
+			reply.completed = MonotonicMillis();
+			reply.target = nullptr;
+		}
 	}
 
 	HWND _target{};

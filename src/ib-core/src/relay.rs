@@ -27,8 +27,9 @@ impl Owner {
 const DISPATCH_MS: u64 = 4;
 const RELEASE_MS: u64 = 32;
 // Wait for the current probe unless several complete clicks need to be
-// drained. In a burst give the game two dispatch intervals, then permit at
-// most one overlap. An old move or an unfinished drag does not qualify.
+// drained. In a burst of four complete gestures allow one overlap after
+// two dispatch intervals. At twice that pressure use the dispatch floor.
+// A late reply from the preceding gesture still delays the next probe.
 const BURST_TAPS: u32 = 4;
 const OVERLAP_MS: u64 = 2 * DISPATCH_MS;
 
@@ -143,6 +144,7 @@ pub enum Progress {
     Skip,
     WaitForCurrent,
     WaitForPrevious,
+    LetQueueRun,
 }
 
 impl Session {
@@ -165,14 +167,20 @@ impl Session {
     // A target can take and release capture entirely inside its down
     // handler. Past capture evidence cannot tell us that its up has run.
     // The caller separately observes capture that is still active.
-    pub fn progress(&self, now: u64, queued_taps: u32) -> Progress {
+    pub fn progress(&self, now: u64, queued_taps: u32, previous_reply: u64) -> Progress {
         let Gesture::Draining { acknowledged, .. } = self.gesture else {
             return Progress::Skip;
         };
         let age = now.saturating_sub(acknowledged);
         if self.owner != Owner::LocalNative || !(DISPATCH_MS..RELEASE_MS).contains(&age) {
             Progress::Skip
-        } else if queued_taps >= BURST_TAPS && age >= OVERLAP_MS {
+        } else if previous_reply > acknowledged && now.saturating_sub(previous_reply) < OVERLAP_MS {
+            // The last handler was still executing when this up arrived.
+            // Consecutive sent messages can run ahead of both queued edges.
+            // Give the receiver a turn before submitting another probe.
+            Progress::LetQueueRun
+        } else if queued_taps >= BURST_TAPS && (age >= OVERLAP_MS || queued_taps >= 2 * BURST_TAPS)
+        {
             Progress::WaitForPrevious
         } else {
             Progress::WaitForCurrent
@@ -338,17 +346,19 @@ mod tests {
                                     && (100 + DISPATCH_MS..100 + RELEASE_MS).contains(&tick);
                                 let expected = if !should_wait {
                                     Skip
-                                } else if depth < BURST_TAPS || tick < 100 + OVERLAP_MS {
+                                } else if depth < BURST_TAPS
+                                    || (depth < 2 * BURST_TAPS && tick < 100 + OVERLAP_MS)
+                                {
                                     WaitForCurrent
                                 } else {
                                     WaitForPrevious
                                 };
-                                assert_eq!(p.progress(tick, depth), expected);
+                                assert_eq!(p.progress(tick, depth, 0), expected);
                             }
                         }
-                        assert_eq!(p.progress(u64::MAX, 0), Skip);
+                        assert_eq!(p.progress(u64::MAX, 0, 0), Skip);
                         p.step(Disarm);
-                        assert_eq!(p.progress(110, 0), Skip);
+                        assert_eq!(p.progress(110, 0, 0), Skip);
                     }
                 }
             }
@@ -362,13 +372,38 @@ mod tests {
             captured: false,
             now: 102,
         });
-        assert_eq!(p.progress(105, 0), WaitForCurrent);
+        assert_eq!(p.progress(105, 0, 0), WaitForCurrent);
         p.step(Observe {
             captured: false,
             now: 105,
         });
         assert_eq!(p.view(true).stage, Stage::Idle);
-        assert_eq!(p.progress(105, 0), Skip);
+        assert_eq!(p.progress(105, 0, 0), Skip);
+    }
+
+    #[test]
+    fn a_late_probe_cannot_authorize_a_second_queued_release() {
+        use Progress::*;
+        let p = delivered(Owner::LocalNative, false, false, false);
+        for tick in 96..=140 {
+            for previous in [0, 99, 100, 101, 104, 113, 124, 131, u64::MAX] {
+                for depth in [0, 3, 4, 7, 8] {
+                    let normal = p.progress(tick, depth, 0);
+                    let delayed = p.progress(tick, depth, previous);
+                    if !(104..132).contains(&tick) {
+                        assert_eq!(delayed, Skip);
+                    } else if previous > 100 && tick < previous.saturating_add(8) {
+                        assert_eq!(delayed, LetQueueRun);
+                    } else {
+                        assert_eq!(delayed, normal);
+                    }
+                }
+            }
+        }
+        assert_eq!(p.progress(104, 8, 0), WaitForPrevious);
+        assert_eq!(p.progress(104, 7, 0), WaitForCurrent);
+        assert_eq!(p.progress(130, 0, 122), WaitForCurrent);
+        assert_eq!(p.progress(130, 4, 122), WaitForPrevious);
     }
 
     fn delivered(owner: Owner, before: bool, during: bool, after: bool) -> Session {

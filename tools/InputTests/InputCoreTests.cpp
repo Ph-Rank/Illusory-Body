@@ -444,6 +444,9 @@ void TestReleaseProgress() {
 		pointer.Progress(304, 4) == ReleaseWait::Current && pointer.Progress(307, 4) == ReleaseWait::Current &&
 		pointer.Progress(308, 4) == ReleaseWait::Previous && pointer.Progress(331, 3) == ReleaseWait::Current &&
 		pointer.Progress(332, 0) == ReleaseWait::Skip, "bound native pump checks and avoid accumulating a backlog");
+	Check(pointer.Progress(308, 8, 304) == ReleaseWait::LetQueueRun &&
+		pointer.Progress(312, 8, 304) == ReleaseWait::Previous &&
+		pointer.Progress(332, 8, 331) == ReleaseWait::Skip, "a late reply is bounded by the original deadline");
 	pointer.Invalidate();
 	Check(pointer.Progress(304, 0) == ReleaseWait::Skip, "invalidation clears a native pump request");
 }
@@ -493,7 +496,12 @@ void TestReleaseReplies() {
 			PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);
 			if (progress.TakeReply()) {
 				Check(!progress.TakeReply(), "a notification must only wake the sender once");
-				Check(!progress.Pending(request), "the requested handler should have replied");
+				if (request == ReleaseWait::Previous) {
+					Check(progress.PreviousReply() != 0 && progress.Pending(ReleaseWait::LetQueueRun) &&
+						!progress.TakeReply(), "a late reply gives the queue a turn without rearming the wakeup");
+				}
+				Check(!progress.Pending(request) && !progress.PreviousReply(),
+					"a current turn cannot see its own reply as a previous completion");
 				return;
 			}
 			Check(std::chrono::steady_clock::now() < until, "late or missing progress notification");
