@@ -182,6 +182,24 @@ public:
 		return true;
 	}
 
+	// A local native press sends its own exact motion prefix. When the
+	// producer has already queued a complete click at the same pixel, that
+	// prefix can also deliver the immediately preceding move. Retain the
+	// motion if any report intervened or the pair can already be withdrawn.
+	bool FoldNativeTapMotion(ULONGLONG now) noexcept {
+		if (_size < 3) return false;
+		const auto& move = front();
+		const auto& press = At(1);
+		if (move.message != WM_MOUSEMOVE || move.originalButton || !move.localMouse ||
+			!SameRoute(move, press) || press.ordinal != move.ordinal + 1u ||
+			press.position.x != move.position.x || press.position.y != move.position.y ||
+			press.enqueuedAt < move.enqueuedAt) return false;
+		const auto tap = TimingAt(1, true);
+		if (!tap.pairedRelease || tap.Expired(now)) return false;
+		pop_front();
+		return true;
+	}
+
 	bool DiscardExpiredTap(ULONGLONG now) noexcept {
 		if (empty()) return false;
 		const auto timing = FrontTiming(true);

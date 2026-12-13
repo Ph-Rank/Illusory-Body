@@ -2540,6 +2540,12 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			relayFinishDue = 0;
 			return false;
 		}
+		// Only an established native route supplies a motion prefix on the
+		// same desktop packet as the press. Never fold across a handoff.
+		if (canDrainTap && opened && nativeHoverParked && !touchInRange &&
+			!tracking && !restoring && pending.empty() && pointerSession.Hovering()) {
+			relayedInput.FoldNativeTapMotion(GetTickCount64());
+		}
 		const auto front = relayedInput.Peek();
 		if (!front) return true;
 		if (front->report.message == WM_MOUSELEAVE) {

@@ -705,6 +705,49 @@ void TestReentrantReports() {
 		"only a complete matching pair can be withdrawn together");
 }
 
+void TestNativeTapMotion() {
+	ReportInbox queue;
+	auto move = Event(WM_MOUSEMOVE, 91);
+	auto down = Event(WM_LBUTTONDOWN, 91);
+	auto up = Event(WM_LBUTTONUP, 91);
+	move.ordinal = UINT32_MAX;
+	up.ordinal = 1;
+	up.enqueuedAt += 11;
+	Check(!queue.FoldNativeTapMotion(101), "empty motion prefix");
+	Check(queue.Push(move, false) && queue.Push(down, false) && !queue.FoldNativeTapMotion(101),
+		"no prefix reduction on an open drag");
+	const auto old = queue.Peek();
+	Check(old && queue.Push(up, false) && queue.FoldNativeTapMotion(111) &&
+		!queue.Consume(*old) && queue.front().message == WM_LBUTTONDOWN &&
+		queue.FrontTiming(true).pairedRelease == up.ordinal && !queue.FoldNativeTapMotion(111),
+		"fold a same-point move once across ordinal wrap, keeping both button edges");
+	const auto press = queue.Peek();
+	Check(press && queue.Consume(*press) && queue.front().message == WM_LBUTTONUP,
+		"the matching release remains queued");
+	const auto retain = [&](Report a, Report b, Report c, ULONGLONG now = 111) {
+		queue.clear();
+		Check(queue.Push(a, false) && queue.Push(b, false) && queue.Push(c, false),
+			"set up distinct movement");
+		const auto before = queue.Peek();
+		Check(before && !queue.FoldNativeTapMotion(now) && queue.Current(*before),
+			"independent movement keeps its original ticket");
+	};
+	auto other = move;
+	++other.layout; retain(other, down, up);
+	other = move; ++other.physicalSequence; retain(other, down, up);
+	other = move; ++other.unroutedHardwareSequence; retain(other, down, up);
+	other = move; other.originalButton = true; retain(other, down, up);
+	other = move; other.localMouse = false; retain(other, down, up);
+	other = move; ++other.position.y; retain(other, down, up);
+	other = move; --other.ordinal; retain(other, down, up);
+	other = move; ++other.enqueuedAt; retain(other, down, up);
+	other = move; other.message = WM_MOUSEWHEEL; retain(other, down, up);
+	other = up; ++other.position.x; retain(move, down, other);
+	other = up; other.message = WM_RBUTTONUP; retain(move, down, other);
+	other = down; other.originalButton = true; retain(move, other, up);
+	retain(move, down, up, 91 + Magpie::VnPointerRelay::LocalTapBudget - Magpie::VnPointerRelay::LocalAckGrace + 1);
+}
+
 void TestBurstTail() {
 	ReportInbox queue;
 	const auto tap = [&](LONG start, uint32_t id) {
@@ -1462,6 +1505,7 @@ void TestInputCore() {
 	TestLayout();
 	TestBacklog();
 	TestBacklogTapBoundary();
+	TestNativeTapMotion();
 	TestBurstTail();
 	TestReleaseProgress();
 	TestReleaseReplies();
