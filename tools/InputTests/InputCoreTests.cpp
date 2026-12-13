@@ -1130,8 +1130,26 @@ void TestRelayViews() {
 		!hover.ConfirmsHover(native, {-834, 504}, 1000), "stale or moved endpoint invalidates the pair");
 	hover.parked->dragging = true;
 	Check(!hover.ConfirmsHover(native, visual, 1000), "remote drag retains its own release");
-	hover.parked->dragging = false;
+	hover.layout = 3;
+	const ReleasedHover released{native, visual, 3, 9, 72, WM_LBUTTONDOWN, 1000};
+	Check(released.Confirms(hover, native, visual, 9, 72, WM_LBUTTONDOWN, 1002) &&
+		released.Confirms(hover, native, visual, 9, 72, 0, 1002), "original up can precede its view publication");
+	Check(!released.Confirms(hover, native, visual, 9, 73, 0, 1002) &&
+		!released.Confirms(hover, native, visual, 10, 72, 0, 1002) &&
+		!released.Confirms(hover, native, visual, 9, 72, WM_RBUTTONDOWN, 1002) &&
+		!released.Confirms(hover, native, visual, 9, 72, 0, 999), "another report or ownership change revokes the receipt");
+	hover.parked->native.x++;
+	Check(!released.Confirms(hover, native, visual, 9, 72, 0, 1002), "newer publication at another point wins");
+	hover.parked.reset();
+	hover.time = 1090;
+	Check(released.Confirms(hover, native, visual, 9, 72, 0, 1090) &&
+		!released.Confirms(hover, native, visual, 9, 72, 0, 1111), "a view heartbeat never renews an up");
+	hover.layout++;
+	Check(!released.Confirms(hover, native, visual, 9, 72, 0, 1090), "new layout revokes original up");
+	hover.layout--;
 	hover.active = false;
+	Check(!released.Confirms(hover, native, visual, 9, 72, 0, 1090), "inactive view revokes original up");
+	hover.parked = Magpie::VnPointerRelay::ParkedPosition{native, visual};
 	Check(!hover.ConfirmsHover(native, visual, 1000), "inactive view cannot transfer");
 	views.Publish(frame(1));
 	views.Refresh(3);

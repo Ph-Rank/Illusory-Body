@@ -27,6 +27,27 @@ struct RelayView {
 	}
 };
 
+// An original (unmodified) remote up was checked at both endpoints before
+// passing through the hook. Its release can be queued while the player is
+// still publishing a dragging view. Only the first subsequent hardware
+// report can inherit those exact endpoints. It does not inherit a press.
+struct ReleasedHover {
+	POINT native, visual;
+	DWORD layout, physical, nextHardware, activity;
+	ULONGLONG time;
+
+	bool Confirms(const RelayView& view, POINT anchor, POINT displayed, DWORD revision,
+		DWORD hardware, DWORD button, ULONGLONG now) const noexcept {
+		if (!view.active || !view.IsFresh(now) || layout != view.layout || physical != revision ||
+			nextHardware != hardware || (button && activity != button) ||
+			now < time || now - time > RelayView::Lifetime ||
+			native.x != anchor.x || native.y != anchor.y ||
+			visual.x != displayed.x || visual.y != displayed.y) return false;
+		return !view.parked || (view.parked->native.x == anchor.x && view.parked->native.y == anchor.y &&
+			view.parked->visual.x == displayed.x && view.parked->visual.y == displayed.y);
+	}
+};
+
 // One player publisher, desktop readers. A heartbeat belongs to exactly one
 // slot. Interrupting a publish must never lend its timestamp to an old view.
 class RelayViews {

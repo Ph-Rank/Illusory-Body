@@ -3058,7 +3058,9 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			.buttonData = WORD(motion ? 0 : point.intent.button->data), .originalRelease = point.intent.kind == RelayAction::OriginalRelease,
 			.visual = report.position, .hardwareSequence = relay->HardwareSequence()
 		};
-		if (report.localMouse && (!motion || pointerSession.IsNative()))
+		// Withheld local reports queued behind a verified original up do
+		// not change Windows state. Unrouted hardware still invalidates it.
+		if (request.originalRelease || (report.localMouse && (!motion || pointerSession.IsNative())))
 			request.unroutedHardwareSequence = report.unroutedHardwareSequence;
 		if (press) request.pairedRelease = timing.pairedRelease;
 		if (hit.moveWithPacket) request.moveFrom = point.current;

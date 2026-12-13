@@ -548,6 +548,7 @@ struct Broker {
 	HANDLE notify;
 	NativeInputDispatch nativeInput{state};
 	std::optional<POINT> lastRemote, lastLocal;
+	std::optional<InputCore::ReleasedHover> remoteUp;
 	InputCore::PointerStream localStream;
 	struct LocalDesktopExit {
 		POINT point;
@@ -1745,6 +1746,10 @@ struct Broker {
 		}
 		if (up) {
 			held &= ~bit;
+			if (originalButton && !local && !held)
+				remoteUp = InputCore::ReleasedHover{physical, logical, view.layout, event.physicalSequence,
+					state.hardwareSequence.load(std::memory_order_relaxed) + 1,
+					DWORD(MAKELONG(button->down, button->data)), now};
 		}
 		return originalButton ? Disposition::Direct : Disposition::Consumed;
 	}
@@ -1971,9 +1976,9 @@ struct Broker {
 	// the tablet's final move and translate the same delta a second time.
 	bool AdoptRemoteHover(UINT message, const MSLLHOOKSTRUCT& mouse, const std::optional<POINT>& origin,
 		const View& view, ULONGLONG now) noexcept {
-		if (!lastRemote || !rawMouse || lastLocal || held || skippedPresses || state.buttonToRelease ||
+		if (!lastRemote || !rawMouse || lastLocal || held || skippedPresses ||
 			deferredMove || pendingReturn || localDesktopExit || delivery || cleanupRelease ||
-			nativeInput.Busy() || state.channel.Waiting()) return false;
+			nativeInput.Busy()) return false;
 		if (message == WM_MOUSEMOVE) {
 			if (!origin) return false;
 		} else if (message != WM_MOUSEWHEEL && message != WM_MOUSEHWHEEL) {
@@ -1981,8 +1986,17 @@ struct Broker {
 			if (!button || message != button->down) return false;
 		}
 		const POINT native = origin.value_or(mouse.pt);
-		if (!view.ConfirmsHover(native, *lastRemote, now) || !InPicture(native, view) ||
-			!InPicture(*lastRemote, view) || !AtPoint(native) || !cursorMask.AdoptLocal(now + View::Lifetime))
+		const DWORD activity = state.buttonToRelease.load(std::memory_order_acquire);
+		const auto waiting = state.channel.Waiting();
+		if (activity || waiting || !view.ConfirmsHover(native, *lastRemote, now)) {
+			if (!remoteUp || waiting > 1 || !remoteUp->Confirms(view, native, *lastRemote,
+				state.physical.load(std::memory_order_acquire), state.hardwareSequence.load(std::memory_order_relaxed),
+				activity, now)) return false;
+			const auto* button = TrackedButton(remoteUp->activity);
+			if (!button || GetAsyncKeyState(button->virtualKey) < 0) return false;
+		}
+		if (!InPicture(native, view) || !InPicture(*lastRemote, view) ||
+			!AtPoint(native) || !cursorMask.AdoptLocal(now + View::Lifetime))
 			return false;
 		localStream.Reset();
 		localAllowedAt = 0;
@@ -2095,12 +2109,24 @@ struct Broker {
 		}
 		if (hardware && (AlreadyReplayedDesktopRelease(message, mouse, now) || HoldDesktopButton(message, mouse.mouseData)))
 			return true;
+		// A new physical button can arrive before the player's receipt for
+		// an original remote up. Only a handoff into the same ordered queue
+		// may keep that obligation. Otherwise the hardware owns the button.
+		DWORD pendingRemoteUp = 0;
 		if (hardware && (lastRemote || !lastLocal || deferredMove || pendingReturn)) {
 			auto active = state.buttonToRelease.load(std::memory_order_acquire);
 			if (const auto* button = TrackedButton(active); button && (message == button->down || message == button->up) &&
-				(!button->data || HIWORD(mouse.mouseData) == button->data))
-				state.buttonToRelease.compare_exchange_strong(active, 0, std::memory_order_acq_rel);
+				(!button->data || HIWORD(mouse.mouseData) == button->data)) {
+				if (lastRemote && remoteUp && remoteUp->activity == active && remoteUp->nextHardware == state.hardwareSequence)
+					pendingRemoteUp = active;
+				else
+					state.buttonToRelease.compare_exchange_strong(active, 0, std::memory_order_acq_rel);
+			}
 		}
+		const auto clearUnroutedUp = wil::scope_exit([&] {
+			if (pendingRemoteUp && !queuedLocalInput)
+				state.buttonToRelease.compare_exchange_strong(pendingRemoteUp, 0, std::memory_order_acq_rel);
+		});
 		if (hardware && (deferredMove || pendingReturn)) {
 			if (origin && BufferPhysicalMove(mouse, *origin, now)) return true;
 			if (deferredMove) ClearDeferredMove();
@@ -2114,6 +2140,7 @@ struct Broker {
 		const bool externalMouse = injected && !(mouse.flags & LLMHF_LOWER_IL_INJECTED) && !mouse.dwExtraInfo;
 		if (injected && ConsumeInjectedEcho(message, mouse, now)) return false;
 		if (externalMouse) {
+			remoteUp.reset();
 			if (cursorMask.Local()) cursorMask.ClaimRemote();
 			localDesktopExit.reset();
 			desktopRelease.reset();
