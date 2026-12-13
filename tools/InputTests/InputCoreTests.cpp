@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "VnInputCore.h"
+#include "VnCursorMask.h"
 #include "VnContactPath.h"
 #include "VnGestureQueue.h"
 #include "VnRelaySession.h"
@@ -307,6 +308,89 @@ void TestPlayback() {
 	Check(run.Failed(cancel, true, true) == Action::Ignore, "old error cannot retry newer run");
 	run.Stop();
 	Check(!run.Active() && !run.Matches(run.Ticket()), "retired generation cannot accept messages");
+}
+
+struct CursorAdapter {
+	bool ready = true, hidden = false, published = false, permit = true;
+	unsigned hides = 0, shows = 0;
+	bool Hide() noexcept {
+		Check(!hidden && !permit, "only one hide operation, no competing refresh");
+		if (!ready) return false;
+		hidden = true;
+		++hides;
+		return true;
+	}
+	void Show() noexcept {
+		Check(hidden, "a show must match a successful hide");
+		hidden = false;
+		++shows;
+	}
+	void PublishLocal(bool mask) noexcept { published = mask; }
+	void CancelRefresh() noexcept { permit = false; }
+	void Trace(uint32_t) noexcept {}
+};
+
+void TestCursorMask() {
+	CursorAdapter os;
+	{
+		CursorMask mask(os);
+		os.ready = false;
+		mask.ClaimRemote();
+		Check(!mask.Remote() && !mask.ClaimLocal(40) && !os.hidden, "failed hide leaves the desktop visible");
+		os.ready = true;
+		mask.ClaimRemote();
+		Check(mask.Remote() && !mask.ClaimLocal(35) && !os.published, "an unverified takeover cannot claim a remote cursor");
+		Check(mask.RequestRestore(true, 90) && !mask.RequestRestore(true, 97), "first raw report owns the deadline");
+		mask.FinishRemote(10000, 97, true);
+		Check(mask.Remote() && mask.LimitWait(10000, 70) == 2, "raw-first report leaves time for the hook");
+		mask.FinishRemote(10000, 98, true);
+		Check(!os.hidden && !mask.MayRouteLocal() && mask.LimitWait(10001, 70) == 19, "bounded remote return");
+		Check(!mask.TakeRefresh(10019) && mask.AdoptLocal(10100), "validated endpoints cancel a late refresh");
+		Check(!mask.TakeRefresh(10020) && mask.LocalExpired(10100) && !mask.LocalExpired(10099), "local lease on view clock");
+		mask.ClaimRemote();
+		Check(mask.RequestRestore(true, 101) && mask.RequestRestore(false, 102), "hook ends raw wait");
+		Check(mask.AdoptLocal(10400) && os.hides == 2 && os.shows == 1, "no intermediate show during ownership transfer");
+		mask.FinishLocal(10401, true);
+		Check(mask.MayRouteLocal() && !mask.TakeRefresh(10420) && mask.TakeRefresh(10421) &&
+			!mask.TakeRefresh(10422), "desktop refresh is single use");
+		os.permit = true;
+		mask.ClaimRemote();
+		Check(mask.RequestRestore(true, 310), "raw input before focus switch");
+		mask.FinishRemote(10500, 310, false);
+		Check(!os.hidden && !mask.Remote(), "focus loss skips the grace interval");
+		mask.ClaimRemote();
+	}
+	Check(!os.hidden && !os.published && os.hides == os.shows, "destruction always restores the image");
+
+	// Short sessions with arbitrary ownership changes, failed acquisition,
+	// focus loss, refresh and shutdown must never show twice or leak a mask.
+	for (unsigned code = 0; code < 100000; ++code) {
+		CursorAdapter adapter;
+		{
+			CursorMask mask(adapter);
+			unsigned remaining = code;
+			for (unsigned n = 1; n <= 5; ++n, remaining /= 10) {
+				const uint64_t now = n * 11;
+				switch (remaining % 10) {
+				case 0: mask.ClaimRemote(); break;
+				case 1: mask.ClaimLocal(now + 18); break;
+				case 2: mask.AdoptLocal(now + 18); break;
+				case 3: mask.RequestRestore(true, now); break;
+				case 4: mask.RequestRestore(false, now); break;
+				case 5: mask.FinishRemote(now, now, true); break;
+				case 6: mask.FinishLocal(now, true); break;
+				case 7: if (mask.TakeRefresh(now)) adapter.permit = true; break;
+				case 8: mask.Close(); break;
+				case 9: adapter.ready = !adapter.ready; break;
+				}
+				Check((mask.Local() || mask.Remote()) == adapter.hidden &&
+					mask.Local() == adapter.published && !(mask.Local() && mask.Remote()) &&
+					mask.LimitWait(now, 23) <= 23, "cursor ownership and published visibility agree");
+			}
+		}
+		Check(!adapter.hidden && !adapter.published && !adapter.permit &&
+			adapter.hides == adapter.shows, "cursor resource released once");
+	}
 }
 
 void TestAbi() {
@@ -1120,6 +1204,7 @@ void TestConcurrentChannel() {
 }
 
 void TestInputCore() {
+	TestCursorMask();
 	TestAbi();
 	TestPlayback();
 	TestFeedback();

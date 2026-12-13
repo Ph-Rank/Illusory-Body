@@ -2,6 +2,7 @@
 #include "pch.h"
 #include "VnPointerRelay.h"
 #include "VnInputCore.h"
+#include "VnCursorMask.h"
 #include "VnReleaseProgress.h"
 #include "VnInputQueue.h"
 #include "VnRelayViews.h"
@@ -492,6 +493,56 @@ private:
 
 using HardwareMotion = InputCore::Sample;
 
+// Owns the magnifier API and the optional desktop refresh process. The
+// state machine above it is the only client allowed to hide/show the image.
+struct DesktopCursorPlatform {
+	Shared& state;
+	wil::unique_handle desktopCursorPermit, desktopCursorProcess;
+	bool initialized = false;
+	DWORD masks = 0, restores = 0;
+
+	explicit DesktopCursorPlatform(Shared& shared) noexcept : state(shared) {}
+	~DesktopCursorPlatform() noexcept {
+		if (initialized) MagUninitialize();
+	}
+	bool Initialize() noexcept {
+		if (!initialized) initialized = MagInitialize() != FALSE;
+		return initialized;
+	}
+	bool Hide() noexcept { return Initialize() && MagShowSystemCursor(FALSE); }
+	void Show() noexcept {
+		MagShowSystemCursor(TRUE);
+		MagUninitialize();
+		initialized = false;
+	}
+	void PublishLocal(bool value) noexcept {
+		state.localGameCursorMasked.store(value, std::memory_order_release);
+	}
+	void CancelRefresh() noexcept {
+		if (desktopCursorPermit) ResetEvent(desktopCursorPermit.get());
+	}
+	void Trace(DWORD status) noexcept {
+		if (status == 1) ++masks;
+		if (status == 3 || status == 4) ++restores;
+		const DWORD value = ((masks & 255) << 24) | ((restores & 255) << 16) | status;
+		SetPropW(state.picture, L"VN.DesktopCursorTrace", reinterpret_cast<HANDLE>(UINT_PTR(value)));
+	}
+	bool StartRefresh() noexcept {
+		if (desktopCursorProcess && WaitForSingleObject(desktopCursorProcess.get(), 0) == WAIT_TIMEOUT)
+			return SetEvent(desktopCursorPermit.get()) != FALSE;
+
+		SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
+		wil::unique_handle permit(CreateEventW(&security, TRUE, TRUE, nullptr));
+		if (!permit) return false;
+		HANDLE handles[]{permit.get()};
+		auto child = StartDesktopHelper(DesktopCursorRefreshArgument, UINT_PTR(permit.get()), handles);
+		if (!child) return false;
+		desktopCursorPermit = std::move(permit);
+		desktopCursorProcess = std::move(child);
+		return true;
+	}
+};
+
 struct Broker {
 	Shared& state;
 	HANDLE notify;
@@ -573,159 +624,53 @@ struct Broker {
 	std::optional<CleanupRelease> cleanupRelease;
 	ULONG_PTR nativePacketSequence = 0;
 	bool rawMouse = false, positioningCursor = false, submittingReturn = false;
-	bool cursorVisibilityInitialized = false, remoteDesktopCursorHidden = false, restoreDesktopCursor = false;
-	bool desktopCursorRefreshFromLocalSample = false;
-	ULONGLONG desktopCursorRefreshAt = 0, localCursorMaskUntil = 0;
-	uint64_t rawRestoreAt = 0;
-	DWORD desktopCursorMasks = 0, desktopCursorRestores = 0;
-	wil::unique_handle desktopCursorPermit, desktopCursorProcess;
+	DesktopCursorPlatform desktop{state};
+	InputCore::CursorMask<DesktopCursorPlatform> cursorMask{desktop};
 	SourceAppearance sourceAppearance;
 
-	void TraceDesktopCursor(DWORD status) noexcept {
-		const DWORD value = ((desktopCursorMasks & 255) << 24) | ((desktopCursorRestores & 255) << 16) | status;
-		SetPropW(state.picture, L"VN.DesktopCursorTrace", reinterpret_cast<HANDLE>(UINT_PTR(value)));
-	}
-
-	~Broker() noexcept {
-		if (desktopCursorPermit) ResetEvent(desktopCursorPermit.get());
-		if (cursorVisibilityInitialized) CloseDesktopCursor();
-	}
-
-	void HideDesktopCursor() noexcept {
-		restoreDesktopCursor = false;
-		desktopCursorRefreshFromLocalSample = false;
-		desktopCursorRefreshAt = 0;
-		if (desktopCursorPermit) ResetEvent(desktopCursorPermit.get());
-		if (std::exchange(localCursorMaskUntil, 0)) {
-			state.localGameCursorMasked = false;
-			remoteDesktopCursorHidden = true;
-			++desktopCursorMasks;
-			TraceDesktopCursor(1);
-			return;
-		}
-		if (!cursorVisibilityInitialized) cursorVisibilityInitialized = MagInitialize() != FALSE;
-		if (cursorVisibilityInitialized && !remoteDesktopCursorHidden) {
-			remoteDesktopCursorHidden = MagShowSystemCursor(FALSE) != FALSE;
-			if (remoteDesktopCursorHidden) ++desktopCursorMasks;
-			TraceDesktopCursor(remoteDesktopCursorHidden ? 1 : 2);
-		}
-	}
-
-	bool MaskLocalCursor(ULONGLONG deadline, bool confirmedHover = false) noexcept {
-		if (remoteDesktopCursorHidden || restoreDesktopCursor ||
-			(desktopCursorRefreshAt && !desktopCursorRefreshFromLocalSample && !confirmedHover)) return false;
-		if (desktopCursorRefreshFromLocalSample || (confirmedHover && desktopCursorRefreshAt)) {
-			// A fast reentry or verified handoff owns the desktop refresh.
-			desktopCursorRefreshFromLocalSample = false;
-			desktopCursorRefreshAt = 0;
-			if (desktopCursorPermit) ResetEvent(desktopCursorPermit.get());
-		}
-		if (!localCursorMaskUntil) {
-			if (!cursorVisibilityInitialized) cursorVisibilityInitialized = MagInitialize() != FALSE;
-			if (!cursorVisibilityInitialized || !MagShowSystemCursor(FALSE)) return false;
-		}
-		localCursorMaskUntil = deadline;
-		state.localGameCursorMasked = true;
-		return true;
-	}
-
-	// Keep the native image masked while the projected cursor takes over.
-	// Both modes already own exactly one call to MagShowSystemCursor(FALSE).
-	bool TransferCursorMask(ULONGLONG deadline) noexcept {
-		if (!remoteDesktopCursorHidden) return MaskLocalCursor(deadline, true);
-		restoreDesktopCursor = remoteDesktopCursorHidden = false;
-		localCursorMaskUntil = deadline;
-		state.localGameCursorMasked = true;
-		++desktopCursorRestores;
-		TraceDesktopCursor(4);
-		return true;
-	}
-
 	void RequestDesktopCursorRestore(bool rawOnly = false) noexcept {
-		if (!remoteDesktopCursorHidden) return;
-		if (!rawOnly) rawRestoreAt = 0;
-		if (restoreDesktopCursor) return;
-		// Hold one short motion budget for a matching hook report. Raw
-		// input alone still restores the desktop and never extends this wait.
-		rawRestoreAt = rawOnly && lastRemote ? InputCore::MonotonicMillis() + 8 : 0;
-		restoreDesktopCursor = true;
-		PostThreadMessageW(GetCurrentThreadId(), WM_NULL, 0, 0);
-	}
-
-	void CloseDesktopCursor() noexcept {
-		if (remoteDesktopCursorHidden || localCursorMaskUntil) MagShowSystemCursor(TRUE);
-		MagUninitialize();
-		cursorVisibilityInitialized = remoteDesktopCursorHidden = restoreDesktopCursor = false;
-		localCursorMaskUntil = 0;
-		state.localGameCursorMasked = false;
+		if (!cursorMask.Remote()) return;
+		const bool waitForHook = rawOnly && lastRemote;
+		if (cursorMask.RequestRestore(waitForHook, waitForHook ? InputCore::MonotonicMillis() : 0))
+			PostThreadMessageW(GetCurrentThreadId(), WM_NULL, 0, 0);
 	}
 
 	void RestoreDesktopCursorAfterInput() noexcept {
 		const auto now = GetTickCount64();
-		if (localCursorMaskUntil) {
+		if (cursorMask.Local()) {
 			const auto view = ReadView();
 			CURSORINFO cursor{sizeof(cursor)};
 			const bool known = GetCursorInfo(&cursor) != FALSE;
-			const DWORD desktop = state.desktopMove.load(std::memory_order_acquire);
-			const bool awaitingPresentation = desktop && state.deferredPhysical == desktop &&
-				state.physical == desktop && state.presentedDesktopMove != desktop &&
+			const DWORD exitSequence = state.desktopMove.load(std::memory_order_acquire);
+			const bool awaitingPresentation = exitSequence && state.deferredPhysical == exitSequence &&
+				state.physical == exitSequence && state.presentedDesktopMove != exitSequence &&
 				view && view->active && view->IsFresh(now);
 			const bool localTransition = lastLocal || (deferredMove && deferredMove->retireTouch) ||
 				(pendingReturn && pendingReturn->desktopMotionSequence) || awaitingPresentation;
 			const bool outside = GetForegroundWindow() != state.game ||
 				(!localTransition && view && known && !InPicture(cursor.ptScreenPos, *view));
-			const bool suppressed = !localTransition && now >= localCursorMaskUntil && known &&
+			const bool suppressed = !localTransition && cursorMask.LocalExpired(now) && known &&
 				(cursor.flags & CURSOR_SUPPRESSED) && !held && !state.buttonToRelease;
 			const bool returningToPicture = now < state.localCursorMaskHold && GetForegroundWindow() == state.game;
-			if (!returningToPicture && (outside || (view && !view->active) || suppressed)) {
-				CloseDesktopCursor();
-				if (outside) {
-					desktopCursorRefreshFromLocalSample = true;
-					desktopCursorRefreshAt = now + 20;
-				}
-			}
+			if (!returningToPicture && (outside || (view && !view->active) || suppressed))
+				cursorMask.FinishLocal(now, outside);
 		}
-		if (restoreDesktopCursor) {
-			if (rawRestoreAt && InputCore::MonotonicMillis() < rawRestoreAt && GetForegroundWindow() == state.game)
-				return;
-			CloseDesktopCursor();
-			++desktopCursorRestores;
-			TraceDesktopCursor(3);
-			// The low-level hook can return before the target window has
-			// processed the real move and selected its own cursor shape.
-			desktopCursorRefreshFromLocalSample = false;
-			desktopCursorRefreshAt = now + 20;
-		}
-		if (!desktopCursorRefreshAt || now < desktopCursorRefreshAt) return;
-		desktopCursorRefreshAt = 0;
-		desktopCursorRefreshFromLocalSample = false;
+		const bool wait = cursorMask.AwaitingHook();
+		cursorMask.FinishRemote(now, wait ? InputCore::MonotonicMillis() : 0,
+			!wait || GetForegroundWindow() == state.game);
+		if (!cursorMask.TakeRefresh(now)) return;
 		CURSORINFO cursor{sizeof(cursor)};
 		const auto view = ReadView();
 		if (!GetCursorInfo(&cursor) || !(cursor.flags & CURSOR_SHOWING) ||
 			(cursor.flags & CURSOR_SUPPRESSED) || !cursor.hCursor) {
-			TraceDesktopCursor(0x10 | (cursor.flags & 3) | (cursor.hCursor ? 4 : 0));
+			desktop.Trace(0x10 | (cursor.flags & 3) | (cursor.hCursor ? 4 : 0));
 			return;
 		}
 		if (view && view->active && InPicture(cursor.ptScreenPos, *view)) {
-			TraceDesktopCursor(0x20);
+			desktop.Trace(0x20);
 			return;
 		}
-		TraceDesktopCursor(StartDesktopCursorRefresh() ? 0x50 : 0x51);
-	}
-
-	bool StartDesktopCursorRefresh() noexcept {
-		if (desktopCursorProcess && WaitForSingleObject(desktopCursorProcess.get(), 0) == WAIT_TIMEOUT)
-			return SetEvent(desktopCursorPermit.get()) != FALSE;
-
-		SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
-		wil::unique_handle permit(CreateEventW(&security, TRUE, TRUE, nullptr));
-		if (!permit) return false;
-		HANDLE handles[]{permit.get()};
-		auto child = StartDesktopHelper(DesktopCursorRefreshArgument, UINT_PTR(permit.get()), handles);
-		if (!child) return false;
-		desktopCursorPermit = std::move(permit);
-		desktopCursorProcess = std::move(child);
-		return true;
+		desktop.Trace(desktop.StartRefresh() ? 0x50 : 0x51);
 	}
 
 	bool ConsumeInjectedEcho(UINT message, const MSLLHOOKSTRUCT& mouse, ULONGLONG now) noexcept {
@@ -812,7 +757,7 @@ struct Broker {
 	}
 
 	void ObserveRawMove(HRAWINPUT input) noexcept {
-		if (!localStream.Deadline() && !deferredMove && !remoteDesktopCursorHidden && !(lastLocal && held))
+		if (!localStream.Deadline() && !deferredMove && !cursorMask.Remote() && !(lastLocal && held))
 			return;
 
 		RAWINPUT raw{};
@@ -931,8 +876,7 @@ struct Broker {
 	}
 
 	bool LocalRouteAvailable(ULONGLONG now) const noexcept {
-		return rawMouse && !lastRemote && now >= localAllowedAt && !remoteDesktopCursorHidden &&
-			(!desktopCursorRefreshAt || desktopCursorRefreshFromLocalSample) && !deferredMove && !pendingReturn;
+		return rawMouse && !lastRemote && now >= localAllowedAt && cursorMask.MayRouteLocal() && !deferredMove && !pendingReturn;
 	}
 
 	// A late player heartbeat must not split a gesture between Windows and
@@ -947,7 +891,7 @@ struct Broker {
 		if (!view.active || state.stop || !view.time ||
 			(!burst && now > view.time && now - view.time > VnPointerRelay::LocalTapBudget) ||
 			view.layout != currentLayout || !state.views.Current().Allows(view.layout) ||
-			!lastLocal || !localCursorMaskUntil || !state.localGameCursorMasked || localDesktopExit ||
+			!lastLocal || !cursorMask.Local() || !state.localGameCursorMasked || localDesktopExit ||
 			!LocalRouteAvailable(now) || !OwnsGameWindow(state.game) || GetForegroundWindow() != state.game ||
 			!IsWindowVisible(state.picture) || IsIconic(state.picture) || IsIconic(state.game) ||
 			!InPicture(*lastLocal, view)) return false;
@@ -1071,7 +1015,7 @@ struct Broker {
 			// Do not let a delayed hover, an unrelated capture or a pointer
 			// handoff turn into a native click at a different location.
 			const auto& parked = view.parked;
-			if (!parked || parked->dragging != release || !localCursorMaskUntil || !state.localGameCursorMasked ||
+			if (!parked || parked->dragging != release || !cursorMask.Local() || !state.localGameCursorMasked ||
 				!state.channel.IsSettled(parked->nativeEdgeTicket) || !SamePoint(visual, parked->visual) ||
 				!SamePoint(physical, parked->native) || localStream.Deadline() ||
 				delivery || pendingReturn || nativeInput.Busy()) return false;
@@ -1203,10 +1147,8 @@ struct Broker {
 			const auto streamTime = InputCore::MonotonicMillis();
 			wait = std::min(wait, streamTime < deadline ? DWORD(deadline - streamTime) : 0);
 		}
-		if (localDesktopExit || (restoreDesktopCursor && rawRestoreAt)) wait = std::min(wait, 2ul);
-		if (now < localCursorMaskUntil) wait = std::min(wait, DWORD(localCursorMaskUntil - now));
-		if (desktopCursorRefreshAt)
-			wait = std::min(wait, now < desktopCursorRefreshAt ? DWORD(desktopCursorRefreshAt - now) : 0);
+		if (localDesktopExit) wait = std::min(wait, 2ul);
+		wait = cursorMask.LimitWait(now, wait);
 		return sourceAppearance.WaitingForWatcher() ? std::min(wait, 5ul) : wait;
 	}
 
@@ -1265,7 +1207,7 @@ struct Broker {
 			// cursor's previous native pixel and the visible projection target.
 			const HWND hit = WindowFromPoint(request.target);
 			RECT picture{};
-			if (state.stop || now > request.deadline || lastRemote || remoteDesktopCursorHidden ||
+			if (state.stop || now > request.deadline || lastRemote || cursorMask.Remote() ||
 				GetForegroundWindow() != state.game ||
 				!IsWindowVisible(state.picture) || !GetWindowRect(state.picture, &picture) ||
 				!PtInRect(&picture, request.target) || !hit || (hit != state.picture && hit != request.localPositionTarget) ||
@@ -1277,7 +1219,7 @@ struct Broker {
 			const auto clear = wil::scope_exit([this] { localPlacement.reset(); });
 			if (!SetPhysicalCursorPos(request.target.x, request.target.y) || !AtPoint(request.target))
 				return Result::Rejected;
-			if (localCursorMaskUntil) CloseDesktopCursor();
+			cursorMask.FinishLocal(now, false);
 			return Result::Delivered;
 		}
 		if (!view || !view->active || view->layout != request.layout || state.stop ||
@@ -1305,7 +1247,7 @@ struct Broker {
 			if (request.cursorSampleWindow && (!view->parked ||
 				view->parked->dragging || !SamePoint(*lastLocal, view->parked->visual) ||
 				!SamePoint(request.target, view->parked->native) || !OwnsGameWindow(request.cursorSampleWindow) ||
-				!MaskLocalCursor(request.deadline))) return Result::Outside;
+				!cursorMask.ClaimLocal(request.deadline))) return Result::Outside;
 			// The hook rechecks the live point while Windows accepts this
 			// report, so a later hardware move cannot be displaced.
 			input->mi.dwExtraInfo = OwnCursorRefresh;
@@ -1719,15 +1661,15 @@ struct Broker {
 			if (!local && !InPicture(logical, view)) {
 				// Preserve the Windows desktop's own hit-testing and coordinates.
 				// Its captured cursor is redundant while a remote pointer is active.
-				HideDesktopCursor();
+				cursorMask.ClaimRemote();
 				RecordRemoteDesktopExit(logical, view, now);
 				if (!held) pointer.reset();
 				return Disposition::Unhandled;
 			}
-			if (!local && !pointer && !remoteDesktopCursorHidden) {
+			if (!local && !pointer && !cursorMask.Remote()) {
 				POINT origin{};
 				if (GetPhysicalCursorPos(&origin) && !PtInRect(&view.picture, origin))
-					HideDesktopCursor();
+					cursorMask.ClaimRemote();
 			}
 		} else {
 			if (!button && message != WM_MOUSEWHEEL && message != WM_MOUSEHWHEEL) return Disposition::Unhandled;
@@ -1736,12 +1678,12 @@ struct Broker {
 				return Disposition::Consumed;
 			}
 			if (!pointer || (up && !(held & bit))) {
-				if (!local && !InPicture(physical, view)) HideDesktopCursor();
+				if (!local && !InPicture(physical, view)) cursorMask.ClaimRemote();
 				return Disposition::Unhandled;
 			}
 			logical = *pointer;
 			if (!InPicture(logical, view) && !up && !(local && held)) {
-				if (!local) HideDesktopCursor();
+				if (!local) cursorMask.ClaimRemote();
 				return Disposition::Unhandled;
 			}
 		}
@@ -1755,14 +1697,14 @@ struct Broker {
 			// edges. Do not queue a synthetic drag in front of a release.
 			// A pending placement, a different pixel or a new owner must
 			// still go through the normal motion path.
-			if (local && localCursorMaskUntil && state.localGameCursorMasked &&
+			if (local && cursorMask.Local() && state.localGameCursorMasked &&
 				view.parked && view.parked->dragging == bool(held) &&
 				state.channel.IsSettled(view.parked->nativeEdgeTicket) &&
 				SamePoint(view.parked->visual, logical) && AtPoint(view.parked->native))
 				return Disposition::Consumed;
 			if (!held) {
 				const auto native = ConfirmedNativePoint(logical, view, false);
-				if (native && ((local && localCursorMaskUntil) || CursorSuppressedAt(*native))) return Disposition::Consumed;
+				if (native && ((local && cursorMask.Local()) || CursorSuppressedAt(*native))) return Disposition::Consumed;
 			}
 		}
 		// Both edges keep the same owner, including when motion between
@@ -1775,7 +1717,7 @@ struct Broker {
 		}
 		if (message == WM_MOUSEMOVE) {
 			pointer = logical;
-			if (local) MaskLocalCursor(now + View::Lifetime);
+			if (local) cursorMask.ClaimLocal(now + View::Lifetime);
 		}
 		const VnPointerRelay::Report event{ .position = logical, .message = message, .data = data,
 			.physicalSequence = state.physical.load(std::memory_order_relaxed), .layout = view.layout,
@@ -2035,7 +1977,7 @@ struct Broker {
 		}
 		const POINT native = origin.value_or(mouse.pt);
 		if (!view.ConfirmsHover(native, *lastRemote, now) || !InPicture(native, view) ||
-			!InPicture(*lastRemote, view) || !AtPoint(native) || !TransferCursorMask(now + View::Lifetime))
+			!InPicture(*lastRemote, view) || !AtPoint(native) || !cursorMask.AdoptLocal(now + View::Lifetime))
 			return false;
 		localStream.Reset();
 		localAllowedAt = 0;
@@ -2082,7 +2024,7 @@ struct Broker {
 		}
 		if (!lastLocal) {
 			const auto& parked = view.parked;
-			if (origin && localCursorMaskUntil && parked && SamePoint(*origin, parked->native) &&
+			if (origin && cursorMask.Local() && parked && SamePoint(*origin, parked->native) &&
 				InPicture(parked->visual, view)) {
 				// Rebuild local history at the displayed point before
 				// classifying this physical report as relative or absolute.
@@ -2167,14 +2109,14 @@ struct Broker {
 		const bool externalMouse = injected && !(mouse.flags & LLMHF_LOWER_IL_INJECTED) && !mouse.dwExtraInfo;
 		if (injected && ConsumeInjectedEcho(message, mouse, now)) return false;
 		if (externalMouse) {
-			if (localCursorMaskUntil) HideDesktopCursor();
+			if (cursorMask.Local()) cursorMask.ClaimRemote();
 			localDesktopExit.reset();
 			desktopRelease.reset();
 			if (message == WM_MOUSEMOVE) FollowRemoteDesktopMove(mouse.pt, foreground, now);
 		}
 		if ((!view || !view->active || !view->IsFresh(viewTime) || foreground != state.game) &&
 			externalMouse && IsWindow(state.picture) && !IsIconic(state.game))
-			HideDesktopCursor();
+			cursorMask.ClaimRemote();
 		if (!view && foreground == state.game) {
 			if (hardware && lastRemote) ReportPhysicalInput(message);
 			return false;
@@ -2514,7 +2456,7 @@ static int RunRelay(HWND picture, DWORD pid, HANDLE mapping, HANDLE event, HANDL
 		MSG message{};
 		PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE);
 		Broker broker{*shared, notify.get()};
-		if (!shared->receiverLeaveOnly) broker.cursorVisibilityInitialized = MagInitialize() != FALSE;
+		if (!shared->receiverLeaveOnly) broker.desktop.Initialize();
 		if (!shared->receiverLeaveOnly && !broker.nativeInput.Initialize()) return GetLastError();
 		const auto rawWindow = shared->receiverLeaveOnly ? wil::unique_hwnd{} : broker.ObserveRawMouse();
 		const auto unregisterRaw = wil::scope_exit([&] {
@@ -2577,7 +2519,7 @@ static int RunRelay(HWND picture, DWORD pid, HANDLE mapping, HANDLE event, HANDL
 			shared->sourceAppearanceRequest.load(std::memory_order_relaxed) & ~AppearanceValueMask,
 			std::memory_order_release);
 		SetEvent(notify.get());
-		if (broker.cursorVisibilityInitialized) broker.CloseDesktopCursor();
+		broker.cursorMask.Close();
 		broker.nativeInput.Drain();
 		broker.ReleaseOwnedButton();
 		broker.nativeInput.Drain();
