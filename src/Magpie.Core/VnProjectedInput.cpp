@@ -5,6 +5,7 @@
 #include "VnPointerRelay.h"
 #include "VnInputCore.h"
 #include "VnContactPath.h"
+#include "VnGestureQueue.h"
 #include "VnRelayIntent.h"
 #include "VnRelaySession.h"
 #include "VnReleaseProgress.h"
@@ -43,7 +44,7 @@ constexpr auto PhysicalWheelTargetHold = std::chrono::milliseconds(20);
 constexpr uint32_t FirstMouseSample = 16384;
 constexpr uint32_t SecondMouseSample = 24576;
 constexpr wchar_t RelayReadyProperty[] = L"VN.RemotePointerRelay";
-struct InteractionCanceled {};
+using InputCore::InteractionCanceled;
 struct Button {
 	Mouse down, up;
 	uint32_t data = 0;
@@ -178,7 +179,8 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	std::optional<Gesture> hover;
 	std::optional<POINT> deliveredHover;
 	HWND hoverViewport{};
-	std::deque<Gesture> pending;
+	using Gestures = InputCore::GestureQueue<Gesture, MaxPending>;
+	Gestures pending;
 	wil::unique_handle inputTimer;
 	bool kernelTimerArmed = false;
 	UINT32 pointerId = 0;
@@ -911,6 +913,8 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	// A real mouse can move between the game's hover and our return packet. Its
 	// relative displacement belongs to the displayed point, never to the game pixel.
 	bool ResumeHoverMovement(POINT physical, bool fromPointerMessage, bool fromParkedMouse = false) {
+		const auto head = pending.HeadVersion();
+		const auto beforeHandoff = cancellation;
 		const bool ownsPendingHover = pending.size() == 1 && pending.front().hover;
 		if ((nativeHoverParked && !fromParkedMouse) || !hoverTransfer || !touchInRange || !returning || restoring || nativeButton || tracking ||
 			(!pending.empty() && !ownsPendingHover) ||
@@ -971,6 +975,8 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		}
 		if (!player.InputProjection().Contains(visual) || !OpenAt(physical,true) ||
 			WindowFromPoint(visual) != guard.get()) return false;
+		CheckCancellation(beforeHandoff);
+		pending.CheckHead(head);
 		if (fromParkedMouse) {
 			localTakeoverUntil = GetTickCount64() + 90;
 			keepSoftwareCursorAtGame = nativeHoverParked = false;
@@ -988,6 +994,8 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		}
 		lastVisual = visual;
 		if (hasDisplayPointer) displayedPointer.Move(visual);
+		CheckCancellation(beforeHandoff);
+		pending.CheckHead(head);
 		if (ownsPendingHover) { pending.pop_front(); positionSamples = 0; }
 		hover.reset();
 		const auto projection = player.InputProjection();
@@ -1852,8 +1860,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		if (pending.size() < MaxPending-2) {
 			Gesture action{.source=client,.picture=picture,.viewport=viewport,.points={*mapped},.release=at,
 				.wheel=wheel,.wheelDelta=delta,.queuedWheelAt=arrival,.hardwareWheel=hardwareWheel};
-			pending.push_back(std::move(action));
-			Schedule(1);
+			if (pending.Push(action)) Schedule(1);
 		} else {
 			// During backpressure, retain the delta only if it can join the
 			// last report without changing the target, axis, or direction.
@@ -1997,16 +2004,20 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			tracking->release = at;
 			tracking->contactTime = info.dwTime - tracking->pressedAt;
 			const bool atSoftwareHover = softwareHover && softwareHover->continuous && SamePoint(at,softwareHover->point);
-			if (!tracking->drawPointerForTap && tracking->button.down == Mouse::LeftDown &&
-				tracking->points.size() == 1 && tracking->contactTime <= SoftwareTapDuration &&
-				!atSoftwareHover) {
-				// Keep a direct-touch tap from leaving a Windows cursor over the picture.
-				HideTouchCursor();
-			}
+			const bool hidePointer = !tracking->drawPointerForTap && tracking->button.down == Mouse::LeftDown &&
+				tracking->points.size() == 1 && tracking->contactTime <= SoftwareTapDuration && !atSoftwareHover;
+			// Finish the contact before a cursor change can dispatch another
+			// message. Cancellation can now discard this exact tap, and a new
+			// press won't be cleared on our way back.
 			if (!atSoftwareHover) softwareHover.reset();
-			if (pending.size() < MaxPending) pending.push_back(std::move(*tracking));
+			const bool queued = pending.Push(*tracking);
 			tracking.reset();
-			Schedule(1);
+			if (hidePointer) {
+				const auto before = cancellation;
+				HideTouchCursor();
+				CheckCancellation(before);
+			}
+			if (queued) Schedule(1);
 		} else if (message == WM_POINTERUPDATE) {
 			if (info.historyCount > 1 && !stationaryOnGuard) {
 				std::array<POINTER_INFO,InputCore::ContactPath::Capacity> history;
@@ -2058,8 +2069,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		// Keep the screen coordinates while the cursor is over the toolbar's
 		// reveal area so that the toolbar can open under it.
 		if (ScalingWindow::Get().PlayerToolbarCanRevealAt(now, candidate->picture)) return;
-		pending.push_back(std::move(*candidate));
-		Tick();
+		if (pending.empty() && pending.Push(*candidate)) Tick();
 	}
 	bool ContactTap(HWND receiver, UINT32 id) {
 		if (canceling || detached || gamePointerLocked) return false;
@@ -2074,9 +2084,9 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		if (!mapped || pending.size() >= MaxPending) return false;
 		lastVisual = info.ptPixelLocation;
 		const auto& tracker = ScalingWindow::Get().SrcTracker();
-		pending.push_back(Gesture{.source=client,.picture=picture,.viewport=viewport,
+		if (!pending.Push(Gesture{.source=client,.picture=picture,.viewport=viewport,
 			.initialControl=tracker.InputControlAt(*mapped),.button={Mouse::LeftDown,Mouse::LeftUp},
-			.points={*mapped},.release=info.ptPixelLocation,.drawPointerForTap=false});
+			.points={*mapped},.release=info.ptPixelLocation,.drawPointerForTap=false})) return false;
 		Schedule(1);
 		return true;
 	}
@@ -3089,7 +3099,10 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			positionSamples = 0;
 			touchPosition.reset();
 		}
-		if (!pending.empty() && pending.front().sdlMouseSample && !AdvanceSdlMouseSample(pending.front())) return;
+		if (!pending.empty() && pending.front().sdlMouseSample) {
+			auto sample = pending.Begin();
+			if (!AdvanceSdlMouseSample(sample.Get()) || !sample.Current()) return;
+		}
 		if (awaitingSystemPointer && pending.empty() && !returning) { CheckDisplayPointer(); return; }
 		if (secondLeaveSample) {
 			POINT at{};
@@ -3135,7 +3148,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			if (ReadGameCapture(held) && !held) {
 				// A new physical move arrived during the click. Deliver the latest
 				// mapped hover before returning the desktop cursor to its display pixel.
-				pending.push_back(std::move(*hover));
+				if (!hover || !pending.empty() || !pending.Push(*hover)) return;
 				hover.reset();
 				KillTimer(window,HoverTimerId);
 			}
@@ -3147,15 +3160,15 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		}
 		exiting = exitAcknowledged = false;
 		auto& player = ScalingWindow::Get();
-		auto& action = pending.front();
-		hoverTransfer = action.hover;
-		if (!player.InputProjection().Matches({action.picture, action.source, action.viewport})) { Cancel(); return; }
+		auto action = pending.Begin();
+		hoverTransfer = action->hover;
+		if (!player.InputProjection().Matches({action->picture, action->source, action->viewport})) { Cancel(); return; }
 		// Deliver the last drag coordinate while the button is still held;
 		// sliders and streamed hosts may commit their selection on that move.
-		const size_t last = action.points.size();
-		const POINT at = action.points.AtOrLast(next);
+		const size_t last = action->points.size();
+		const POINT at = action->points.AtOrLast(next);
 		bool sdlWheelPrimed = false;
-		if (action.wheel != Mouse::None) {
+		if (action->wheel != Mouse::None) {
 			if (sdlMouse && positionSamples && touchInRange && !moonlightReceiver) {
 				POINT physical{};
 				sdlWheelPrimed = GetPhysicalCursorPos(&physical) && SamePoint(physical,at) && GameAt(at);
@@ -3169,18 +3182,18 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 				// Absolute mice can repeat their screen point on the release which
 				// follows a wheel report. Give the guard a short window to collect
 				// a burst while bounding the delay of the oldest action.
-				const auto quietUntil = action.hardwareWheel ? lastHardwareWheelArrival+FirstPhysicalWheelQuiet :
+				const auto quietUntil = action->hardwareWheel ? lastHardwareWheelArrival+FirstPhysicalWheelQuiet :
 					lastWheelArrival+InjectedWheelQuiet;
-				const auto limit = action.hardwareWheel ? FirstPhysicalWheelWaitLimit : InjectedWheelWaitLimit;
-				due = std::max(due, std::min(quietUntil,action.queuedWheelAt+limit));
+				const auto limit = action->hardwareWheel ? FirstPhysicalWheelWaitLimit : InjectedWheelWaitLimit;
+				due = std::max(due, std::min(quietUntil,action->queuedWheelAt+limit));
 			}
-			if (action.wheelAwaitedDevice || (action.hardwareWheel && !SamePoint(action.release,lastVisual))) {
+			if (action->wheelAwaitedDevice || (action->hardwareWheel && !SamePoint(action->release,lastVisual))) {
 				// Keep the recorded target of each detent while the same device
 				// continues moving the pointer to a newer visible location.
-				const auto quietUntil = action.hardwareWheel ? lastHardwareWheelArrival+PhysicalWheelQuiet :
+				const auto quietUntil = action->hardwareWheel ? lastHardwareWheelArrival+PhysicalWheelQuiet :
 					lastWheelArrival+InjectedWheelQuiet;
-				const auto limit = action.hardwareWheel ? PhysicalWheelWaitLimit : InjectedWheelWaitLimit;
-				due = std::max(due, std::min(quietUntil,action.queuedWheelAt+limit));
+				const auto limit = action->hardwareWheel ? PhysicalWheelWaitLimit : InjectedWheelWaitLimit;
+				due = std::max(due, std::min(quietUntil,action->queuedWheelAt+limit));
 			}
 			if (DeferWheelUntil(due)) {
 				if (!sdlWheelPrimed) {
@@ -3188,8 +3201,8 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 					// Time waiting for the device is outside the native-position
 					// and cursor-suppression timeouts for the next attempt.
 					touchPosition.reset();
-					action.wheelSuppressionStarted = {};
-					action.wheelCursorRenewed = false;
+					action->wheelSuppressionStarted = {};
+					action->wheelCursorRenewed = false;
 				}
 				return;
 			}
@@ -3203,16 +3216,16 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			}
 		}
 		POINT currentPoint{};
-		if (action.hover && !sdlMouse && positionSamples) {
+		if (action->hover && !sdlMouse && positionSamples) {
 			if (!GetCursorPos(&currentPoint) || !SamePoint(currentPoint,at)) {
-				if (touchInRange && !ConfirmTouchPosition(at,action.release)) return;
+				if (touchInRange && !ConfirmTouchPosition(at,action->release)) return;
 				if (GetTickCount64()-positionStarted < PositionTimeout) { Schedule(6); return; }
 				deliveredHover.reset();
 			} else {
 				deliveredHover = at;
-				hoverViewport = action.viewport;
+				hoverViewport = action->viewport;
 			}
-			pending.pop_front();
+			action.Consume();
 			positionSamples = 0;
 			usedMouseFallback = false;
 			Finish();
@@ -3221,12 +3234,12 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		if (positionSamples && !nativeButton && !next && !touchInRange &&
 			(!GetCursorPos(&currentPoint) || !SamePoint(currentPoint,at))) {
 			if (GetTickCount64()-positionStarted >= PositionTimeout) { Cancel(); return; }
-			if (!action.hover && !action.nativePositionRetried && GetPhysicalCursorPos(&currentPoint) &&
+			if (!action->hover && !action->nativePositionRetried && GetPhysicalCursorPos(&currentPoint) &&
 				SamePoint(currentPoint,lastVisual) && IsNewPicturePoint(currentPoint)) {
 				// Revisit the queued click after a newer mouse move on our picture.
 				// lastVisual retains the real move and still owns the return point.
 				if (!OpenAt(at) || !GameAt(at) || !Current()) { Cancel(); return; }
-				action.nativePositionRetried = true;
+				action->nativePositionRetried = true;
 				PositionGamePointer(at);
 			}
 			Schedule(10);
@@ -3237,7 +3250,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		// Touch positioning can update SDL's cached location before it sees
 		// the mouse move, leaving the remote cursor at the previous point.
 		const bool nativeReceiverAction = moonlightReceiver;
-		const bool drawPointer = action.drawPointerForTap || action.points.size() > 1;
+		const bool drawPointer = action->drawPointerForTap || action->points.size() > 1;
 		if (nativeReceiverAction && touchInRange) {
 			if (returning) {
 				Finish();
@@ -3253,12 +3266,13 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		if (touchAvailable && !nativeReceiverAction && !returning && !next) {
 			POINT physical{};
 			if (!GetCursorPos(&physical)) { Cancel(); return; }
-			if (action.hover && touchInRange && !parkedTouch && SamePoint(physical,action.release)) {
-				if (auto latest=NewDisplayInput(physical,action.release)) {
+			if (action->hover && touchInRange && !parkedTouch && SamePoint(physical,action->release)) {
+				if (auto latest=NewDisplayInput(physical,action->release)) {
 					// The initial tablet packet can finish after the player has
 					// already resumed moving. Discard the stale hover in that case.
 					POINT check{};
 					if (WindowFromPoint(*latest)==window && GetCursorPos(&check) && SamePoint(check,physical)) {
+						action.Check();
 						InjectMouse({Packet(*latest,Mouse::None)});
 						physical=*latest;
 					}
@@ -3266,11 +3280,11 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			}
 			// The first retry records the outside point as lastVisual. Recheck
 			// the picture on the next wake even if that point has stayed still.
-			if (!PtInRect(&action.picture,physical)) {
-				if (action.hover || !BeginDepartedAction(physical,at)) Cancel();
+			if (!PtInRect(&action->picture,physical)) {
+				if (action->hover || !BeginDepartedAction(physical,at)) Cancel();
 				return;
 			}
-			if (!SamePoint(physical,lastVisual) || (action.hover && !SamePoint(physical,action.release))) {
+			if (!SamePoint(physical,lastVisual) || (action->hover && !SamePoint(physical,action->release))) {
 				if (WindowFromPoint(physical)!=window) { Cancel(); return; }
 				lastVisual=physical;
 				// The mouse has already moved on our picture. Retiring the tablet at
@@ -3282,16 +3296,16 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 					awaitingSystemPointer = true;
 					CheckDisplayPointer();
 				}
-				if (action.hover) {
-					const auto bounds=action.picture, sourceBounds=action.source;
-					const HWND viewport=action.viewport;
-					pending.pop_front();
+				if (action->hover) {
+					const auto bounds=action->picture, sourceBounds=action->source;
+					const HWND viewport=action->viewport;
+					action.Consume();
 					if (auto native=StreamingGeometry::MapPoint(lastVisual,bounds,sourceBounds))
 						QueueHover(lastVisual,*native,bounds,sourceBounds,viewport);
 					return;
 				}
 			}
-			BeginPointerImage(action.hover ? action.release : lastVisual,drawPointer);
+			BeginPointerImage(action->hover ? action->release : lastVisual,drawPointer);
 			if (!touchInRange || parkedTouch) {
 				if (GetCursorPos(&physical) && !SamePoint(physical,lastVisual)) { Schedule(1); return; }
 				Cancel();
@@ -3313,16 +3327,16 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		}
 		// Position over our own input surface. WM_POINTER handlers in the game
 		// cannot stop that movement or see a synthetic touch before its mouse press.
-		const bool isDrag = !action.hover && last > 1;
+		const bool isDrag = !action->hover && last > 1;
 		const bool legacySdl = sdlMouse && !sdl2OrLater;
 		const bool guardedTouch = touchInRange;
-		const bool wheel = action.wheel != Mouse::None;
+		const bool wheel = action->wheel != Mouse::None;
 		const bool guardedWheel = guardedTouch && wheel;
 		if (guardedWheel && !sdlWheelPrimed && (!OpenAt(at,true) || WindowFromPoint(at)!=guard.get() || !Current())) { Cancel(); return; }
-		if (guardedTouch && !ConfirmTouchPosition(at,action.release,
+		if (guardedTouch && !ConfirmTouchPosition(at,action->release,
 			guardedWheel ? PointerPosition::GuardedWheel : PointerPosition::BehindGuard)) return;
 		if (guardedWheel) {
-			if (!sdlWheelPrimed && !ConfirmWheelSuppression(action,at)) return;
+			if (!sdlWheelPrimed && !ConfirmWheelSuppression(action.Get(),at)) return;
 		} else if (!OpenAt(at) || !GameAt(at) || !Current()) {
 			Cancel();
 			return;
@@ -3336,11 +3350,12 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			// WinDIB drains WM_MOUSEWHEEL before polling the cursor. Let the
 			// game's cached coordinates reach the mapped point first.
 			const auto now = std::chrono::steady_clock::now();
-			if (action.wheelPositionDeadline == std::chrono::steady_clock::time_point{})
-				action.wheelPositionDeadline = now + std::chrono::milliseconds(300);
-			if (now >= action.wheelPositionDeadline) { Cancel(); return; }
-			if (BeginSdlMouseSample(action,at)) return;
+			if (action->wheelPositionDeadline == std::chrono::steady_clock::time_point{})
+				action->wheelPositionDeadline = now + std::chrono::milliseconds(300);
+			if (now >= action->wheelPositionDeadline) { Cancel(); return; }
+			if (BeginSdlMouseSample(action.Get(),at)) return;
 			if (!OpenAt(at) || !GameAt(at) || !Current()) { Cancel(); return; }
+			action.Check();
 			lastNative = at;
 			returning = true;
 			++positionSamples;
@@ -3348,32 +3363,33 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			Schedule(24);
 			return;
 		}
-		const bool refreshSdlPosition = sdlMouse && (legacySdl || !action.hover);
-		if (guardedTouch && refreshSdlPosition && !wheel && !next && !positionSamples && !action.sdlSampleAttempted) {
-			action.sdlSampleAttempted = true;
-			if (BeginSdlMouseSample(action,at)) return;
+		const bool refreshSdlPosition = sdlMouse && (legacySdl || !action->hover);
+		if (guardedTouch && refreshSdlPosition && !wheel && !next && !positionSamples && !action->sdlSampleAttempted) {
+			action->sdlSampleAttempted = true;
+			if (BeginSdlMouseSample(action.Get(),at)) return;
 			if (!OpenAt(at) || !GameAt(at) || !Current() ||
 				!GetPhysicalCursorPos(&currentPoint) || !SamePoint(currentPoint,at)) { Cancel(); return; }
 		}
-		if (!next && !action.hover && action.wheel == Mouse::None) {
+		if (!next && !action->hover && action->wheel == Mouse::None) {
 			// A new physical press can arrive while the previous one is being
 			// positioned. Windows would already see its button as pressed even
 			// before the guard receives the notification.
 			if (tracking || MouseButtonHeld()) { Schedule(6); return; }
 			// A native HUD can cover the same pixel as a browser-rendered command.
 			// Recheck after opening the picture and immediately before the native press.
-			const auto control = action.initialControl;
+			const auto control = action->initialControl;
 			const HWND hit = WindowFromPoint(at);
 			if (control != player.SrcTracker().InputControlAt(at) || (control && hit != control && !IsChild(control, hit))) {
 				Cancel(); return;
 			}
 		}
-		if (guardedTouch && action.hover) {
+		if (guardedTouch && action->hover) {
 			if (legacySdl && !positionSamples) {
 				// WinDIB polls the desktop after draining window messages.
 				// Hold its native position through a second input sample.
 				++positionSamples;
 				InjectMouse({MouseAtCursor(Mouse::Move|Mouse::MoveNoCoalesce)});
+				action.Check();
 				TouchHover(at,TouchFlags::Update|TouchFlags::InRange);
 				Schedule(18);
 				return;
@@ -3389,8 +3405,8 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			// After exposing the game's pixel, tell it about the already-mapped
 			// position without moving the suppressed system cursor.
 			deliveredHover = at;
-			hoverViewport = action.viewport;
-			pending.pop_front();
+			hoverViewport = action->viewport;
+			action.Consume();
 			positionSamples = 0;
 			InjectMouse({MouseAtCursor(Mouse::Move|Mouse::MoveNoCoalesce)});
 			if (legacySdl) TouchHover(at,TouchFlags::Update|TouchFlags::InRange);
@@ -3399,53 +3415,56 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		}
 		// Embedded drawing windows can have their own touch promotion and
 		// capture policy. Keep their normal mouse-only handoff.
-		const bool nativePress = !wheel && !action.hover && action.drawPointerForTap && relay && relay->Ready() &&
+		const bool nativePress = !wheel && !action->hover && action->drawPointerForTap && relay && relay->Ready() &&
 			!moonlightReceiver && (!sdlMouse || sdl2OrLater);
-		const bool primeHover = guardedTouch && !sdlMouse && !wheel && !action.viewport && !action.initialControl;
+		const bool primeHover = guardedTouch && !sdlMouse && !wheel && !action->viewport && !action->initialControl;
 		if (guardedTouch && !wheel && !next && positionSamples < (sdlMouse || primeHover ? 2u : 1u)) {
 			// The game can receive a promoted move once its pixel is exposed.
 			// Leave the tablet in range to keep the desktop cursor suppressed.
 			if (primeHover && !positionSamples) TouchHover(at,TouchFlags::Update|TouchFlags::InRange);
 			else InjectMouse({MouseAtCursor(Mouse::Move|Mouse::MoveNoCoalesce)});
+			action.Check();
 			if (legacySdl) TouchHover(at,TouchFlags::Update|TouchFlags::InRange);
 			++positionSamples;
 			Schedule(legacySdl ? 18 : primeHover && positionSamples == 1 ? 4 : 10);
 			return;
 		}
-		if (guardedTouch && !nativePress && !sdlMouse && !action.initialControl && !wheel && !next && last == 1 &&
-			action.pressedAt && action.contactTime <= 64) {
-			InjectMouse({MouseAtCursor(action.button.down,action.button.data),MouseAtCursor(action.button.up,action.button.data)});
+		if (guardedTouch && !nativePress && !sdlMouse && !action->initialControl && !wheel && !next && last == 1 &&
+			action->pressedAt && action->contactTime <= 64) {
+			InjectMouse({MouseAtCursor(action->button.down,action->button.data),MouseAtCursor(action->button.up,action->button.data)});
 			// Some engines read the desktop cursor when their up event reaches the next frame.
+			action.Check();
 			buttonReleaseDue = GetTickCount64()+28;
 			lastNative = at;
 			deliveredHover = at;
-			hoverViewport = action.viewport;
+			hoverViewport = action->viewport;
 			returning = true;
-			pending.pop_front();
+			action.Consume();
 			positionSamples = 0;
 			Schedule(16);
 			return;
 		}
-		if (!touchInRange && !nativePress && !sdlMouse && !action.initialControl && !action.hover && !wheel &&
-			!next && last == 1 && action.pressedAt &&
-			positionSamples && (action.contactTime <= 64 || pending.size() > 1)) {
+		if (!touchInRange && !nativePress && !sdlMouse && !action->initialControl && !action->hover && !wheel &&
+			!next && last == 1 && action->pressedAt &&
+			positionSamples && (action->contactTime <= 64 || pending.size() > 1)) {
 			// Windows can dequeue a button pair before a move in the same input
 			// batch. Position the mouse on its own tick for games that cache hover.
 			// Keep the button transitions together to avoid taking an intervening press.
 			MOUSEMOVEPOINT sample{};
 			if (MouseHistory(lastVisual,&sample,1)==1) nativeTap = NativeTap{at,lastVisual,sample,GetTickCount()};
-			InjectMouse({Packet(at,action.button.down,action.button.data),Packet(at,action.button.up,action.button.data)});
+			InjectMouse({Packet(at,action->button.down,action->button.data),Packet(at,action->button.up,action->button.data)});
+			action.Check();
 			lastNative = at;
 			deliveredHover = at;
-			hoverViewport = action.viewport;
+			hoverViewport = action->viewport;
 			returning = true;
-			pending.pop_front();
+			action.Consume();
 			positionSamples = 0;
 			usedMouseFallback = false;
 			Schedule(16);
 			return;
 		}
-		const bool confirmPosition = sdlMouse || action.initialControl || (!action.hover && action.contactTime > 64);
+		const bool confirmPosition = sdlMouse || action->initialControl || (!action->hover && action->contactTime > 64);
 		if (!guardedTouch && positionSamples < (confirmPosition ? 2u : 1u)) {
 			// The first move enters the native client. SDL receivers may still have
 			// the previous position cached on entry. Send the same pixel again on
@@ -3460,47 +3479,49 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			// messages. Give that poll a separate native motion before the press.
 			if (legacySample) InjectMouse({Packet(at,Mouse::None,0,SecondMouseSample)});
 			else PositionGamePointer(at);
+			action.Check();
 			++positionSamples;
-			if (!action.hover || sdlMouse) {
+			if (!action->hover || sdlMouse) {
 				deliveredHover = at;
-				hoverViewport = action.viewport;
+				hoverViewport = action->viewport;
 			}
-			const UINT delay = legacySample && !action.hover ? 34 : 12;
-			if (action.hover && sdlMouse && positionSamples == 2) {
-				pending.pop_front(); positionSamples = 0; usedMouseFallback = false;
+			const UINT delay = legacySample && !action->hover ? 34 : 12;
+			if (action->hover && sdlMouse && positionSamples == 2) {
+				action.Consume(); positionSamples = 0; usedMouseFallback = false;
 			}
 			Schedule(delay);
 			return;
 		}
-		const Mouse phase = wheel ? action.wheel : !next ? action.button.down : next == last ? action.button.up : Mouse::None;
+		const Mouse phase = wheel ? action->wheel : !next ? action->button.down : next == last ? action->button.up : Mouse::None;
 		// Give a polling game a full frame to observe the final drag position with
 		// the button still down. Otherwise it can release at the right pixel while
 		// committing the previous position it saw during the hold.
 		const bool finalDragMove = guardedTouch && isDrag && phase == Mouse::None && next+1 == last;
 		UINT hold = 12;
 		if (finalDragMove || (guardedTouch && isDrag && sdl2OrLater && !next)) hold = 34;
-		else if (!wheel && !next && !isDrag) hold = std::clamp<UINT>(action.contactTime,12,48);
+		else if (!wheel && !next && !isDrag) hold = std::clamp<UINT>(action->contactTime,12,48);
 		// A button-only packet acts at the current desktop cursor. Complete
 		// positioning first even when the next native drag sample is far away.
-		if (!guardedTouch && touchInRange && phase!=Mouse::None && !ConfirmTouchPosition(at,action.release)) return;
+		if (!guardedTouch && touchInRange && phase!=Mouse::None && !ConfirmTouchPosition(at,action->release)) return;
 		if (usedMouseFallback && phase!=Mouse::None && (!GetPhysicalCursorPos(&currentPoint) || !SamePoint(currentPoint,at))) {
 			if (GetTickCount64()-positionStarted >= PositionTimeout) Cancel();
 			else Schedule(10);
 			return;
 		}
-		if (nativeReceiverAction && !wheel && !action.initialControl && !next && last == 1 && action.pressedAt &&
-			action.contactTime <= 64) {
+		if (nativeReceiverAction && !wheel && !action->initialControl && !next && last == 1 && action->pressedAt &&
+			action->contactTime <= 64) {
 			// A video receiver can drain all queued motion before it forwards either
 			// button. Keep both halves of a short tap in one native input batch,
 			// after the two confirmed samples at the clicked video point.
-			InjectMouse({Packet(at,action.button.down,action.button.data),Packet(at,action.button.up,action.button.data)});
+			InjectMouse({Packet(at,action->button.down,action->button.data),Packet(at,action->button.up,action->button.data)});
+			action.Check();
 			sdlUpAt = GetTickCount64();
 			sawClickCapture = false;
 			lastNative = at;
 			deliveredHover = at;
-			hoverViewport = action.viewport;
+			hoverViewport = action->viewport;
 			returning = true;
-			pending.pop_front();
+			action.Consume();
 			positionSamples = 0;
 			usedMouseFallback = false;
 			Schedule(16);
@@ -3524,6 +3545,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 				if (sdl2OrLater && positionSamples < 2) {
 					// SDL caches hover independently from the wheel message. Give
 					// the engine two native samples at the same pixel on separate ticks.
+					action.Check();
 					const auto sample = positionSamples++ ? SecondMouseSample : FirstMouseSample;
 					InjectMouse({Packet(at,Mouse::None,0,sample)});
 					Schedule(14);
@@ -3533,17 +3555,17 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			// The Windows broker can pump messages during delivery. Remove the
 			// delivered part first. Windows can combine device reports before this
 			// window sees them, so replay an accumulated delta one detent at a time.
-			const int total=action.wheelDelta;
+			const int total=action->wheelDelta;
 			const int amount=std::clamp(total,-WHEEL_DELTA,WHEEL_DELTA);
 			const uint32_t delta=uint32_t(amount);
-			const bool hardwareWheel = action.hardwareWheel;
-			hoverViewport=action.viewport;
-			if (total==amount) pending.pop_front();
+			const bool hardwareWheel = action->hardwareWheel;
+			hoverViewport=action->viewport;
+			if (total==amount) action.Consume();
 			else {
-				action.wheelDelta=total-amount;
-				action.wheelSuppressionStarted={};
-				action.wheelPositionDeadline={};
-				action.wheelCursorRenewed=false;
+				action->wheelDelta=total-amount;
+				action->wheelSuppressionStarted={};
+				action->wheelPositionDeadline={};
+				action->wheelCursorRenewed=false;
 			}
 			const bool moreWheel=!pending.empty() && pending.front().wheel!=Mouse::None;
 			const bool sameNativeTarget = moreWheel && pending.front().viewport == hoverViewport &&
@@ -3555,7 +3577,9 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			positionSamples=0;
 			usedMouseFallback=false;
 			if (guardedWheel) {
+				const auto before = cancellation;
 				if (hasDisplayPointer && transparentCursor) SetCursor(transparentCursor.get());
+				CheckCancellation(before);
 				InjectMouse({MouseAtCursor(phase,delta)});
 
 				if (sdl2OrLater) {
@@ -3564,6 +3588,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 					POINT current{};
 					if (Current() && GetPhysicalCursorPos(&current) && SamePoint(current,at) && GameAt(at)) {
 						if (transparentCursor) SetCursor(transparentCursor.get());
+						CheckCancellation(before);
 						TouchHover(at,TouchFlags::Update|TouchFlags::InRange);
 					}
 				} else {
@@ -3593,39 +3618,41 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			Schedule(wheelTargetToCover ? 4 : guardedWheel || moreWheel ? readDelay : hold);
 			return;
 		}
+		action.Check();
 		if (nativePress && !next) {
 			const auto message = ButtonMessage(phase);
 			const VnPointerRelay::DeliveryRequest request{ .position = at, .hit = WindowFromPoint(at),
 				.physicalSequence = relay->PhysicalSequence(), .layout = relay->Layout(),
 				.deadline = GetTickCount64() + VnPointerRelay::MaxPressAge, .message = message,
-				.buttonData = LOWORD(action.button.data), .hardwareSequence = relay->HardwareSequence() };
+				.buttonData = LOWORD(action->button.data), .hardwareSequence = relay->HardwareSequence() };
 			if (message && relay->QueueDelivery(request)) {
 				relayDelivery = request;
-				nativeButton = action.button;
+				nativeButton = action->button;
 			} else {
-				GameAction(at, phase, action.button.data, &action.button, !guardedTouch || legacySdl);
+				GameAction(at, phase, action->button.data, &action->button, !guardedTouch || legacySdl);
 			}
 		} else if (nativePress && next == last && relay->OwnsButtonPress()) {
 			const auto message = ButtonMessage(phase);
 			const VnPointerRelay::DeliveryRequest request{ .position = at, .hit = WindowFromPoint(at),
 				.physicalSequence = relay->PhysicalSequence(), .layout = relay->Layout(),
 				.deadline = GetTickCount64() + VnPointerRelay::MaxPressAge, .message = message,
-				.buttonData = LOWORD(action.button.data), .hardwareSequence = relay->HardwareSequence() };
+				.buttonData = LOWORD(action->button.data), .hardwareSequence = relay->HardwareSequence() };
 			if (message && relay->QueueDelivery(request)) relayDelivery = request;
-			else GameAction(at, phase, action.button.data, &action.button, !guardedTouch || legacySdl);
+			else GameAction(at, phase, action->button.data, &action->button, !guardedTouch || legacySdl);
 		} else if (guardedTouch && phase == Mouse::None) {
 			InjectMouse({MouseAtCursor(Mouse::Move|Mouse::MoveNoCoalesce)});
 		} else {
-			GameAction(at,phase,action.button.data,&action.button,!guardedTouch || legacySdl);
+			GameAction(at,phase,action->button.data,&action->button,!guardedTouch || legacySdl);
 		}
+		action.Check();
 		if (guardedTouch && next == last) buttonReleaseDue = GetTickCount64()+28;
 		if (sdlMouse && (!guardedTouch || legacySdl) && !next) { sdlDownAt = GetTickCount64(); sawClickCapture = false; }
 		if (sdlMouse && (!guardedTouch || legacySdl) && next == last) { sdlUpAt = GetTickCount64(); sdlDownAt = 0; }
 		lastNative = at;
 		deliveredHover = at;
-		hoverViewport = action.viewport;
+		hoverViewport = action->viewport;
 		returning = true;
-		if (next == last) { pending.pop_front(); next = 0; positionSamples = 0; usedMouseFallback = false; }
+		if (next == last) { action.Consume(); next = 0; positionSamples = 0; usedMouseFallback = false; }
 		else ++next;
 		Schedule(hold);
 	}

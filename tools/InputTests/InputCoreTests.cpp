@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "VnInputCore.h"
 #include "VnContactPath.h"
+#include "VnGestureQueue.h"
 #include "VnRelaySession.h"
 #include "VnReleaseProgress.h"
 #include <chrono>
@@ -63,6 +64,61 @@ void TestLocalDisplay() {
 		Check(head && head->report.position.x == 20 && queue.Consume(*head) &&
 			queue.front().message == WM_LBUTTONUP && queue.front().position.x == 20, "artwork cannot retarget a press");
 	}
+}
+
+void TestGestureQueue() {
+	struct Example {
+		ContactPath path;
+		int remaining;
+	};
+	GestureQueue<Example, 3> queue;
+	const Example initial{ ContactPath({ 10, 20 }), 240 };
+	Check(queue.Push(initial), "enqueue gesture");
+	const auto observed = queue.HeadVersion();
+	{
+		auto active = queue.Begin();
+		active->remaining -= 120;
+		Check(queue.front().remaining == 120 && queue.back().remaining == 120, "visible progress during callback");
+		Check(queue.Push(initial), "a callback can enqueue unrelated input");
+		Check(queue.back().remaining == 240 && active.Current(), "appending preserves the current gesture");
+		bool rejected = false;
+		try { auto nested = queue.Begin(); (void)nested; }
+		catch (const InteractionCanceled&) { rejected = true; }
+		Check(rejected, "a gesture cannot dispatch itself recursively");
+	}
+	queue.CheckHead(observed);
+	Check(queue.front().remaining == 120, "commit partial wheel progress");
+	{
+		auto active = queue.Begin();
+		auto& retained = active.Get();
+		queue.clear();
+		for (int n = 0; n < 3; ++n) Check(queue.Push(initial), "replace canceled gesture after wrap");
+		Check(!queue.Push(initial) && queue.size() == 3, "bounded gesture queue");
+		retained.remaining = 0;
+		retained.path.Append({ 100, 100 });
+		Check(!active.Current() && queue.front().path.size() == 1, "retired references remain private");
+		bool rejected = false;
+		try { active.Consume(); }
+		catch (const InteractionCanceled&) { rejected = true; }
+		Check(rejected, "a late completion cannot pop the replacement");
+		rejected = false;
+		try { queue.CheckHead(observed); }
+		catch (const InteractionCanceled&) { rejected = true; }
+		Check(rejected, "a late hover handoff cannot erase another gesture");
+	}
+	Check(queue.size() == 3 && queue.front().remaining == 240, "late progress cannot overwrite a new head");
+	{
+		auto active = queue.Begin();
+		active->remaining = 0;
+		active.Consume();
+		Check(queue.size() == 2 && !active.Current() && queue.front().remaining == 240, "detach before injection");
+	}
+	for (int i = 0; i < 1024; ++i) {
+		auto active = queue.Begin();
+		Check(queue.Push(initial), "reuse free gesture storage");
+		active.Consume();
+	}
+	Check(queue.size() == 2 && queue.front().remaining == 240, "gesture queue wraparound");
 }
 
 void TestContactPath() {
@@ -998,6 +1054,7 @@ void TestInputCore() {
 	TestPressHits();
 	TestLocalDisplay();
 	TestContactPath();
+	TestGestureQueue();
 	TestPointerHandoff();
 	RelaySession pointer;
 	Check(!pointer.IsLocal() && !pointer.Hovering() && !pointer.Pressed(), "idle input adapter");
