@@ -82,21 +82,32 @@ public:
 	HCURSOR Image() const noexcept { return _owned.get(); }
 	HCURSOR Or(HCURSOR fallback) const noexcept { return Known() ? Image() : fallback; }
 	HCURSOR OrArrow() const noexcept { return Known() ? Image() : LoadCursorW(nullptr, IDC_ARROW); }
-	void Forget() noexcept { _original.reset(); EndResume(); }
+	void Forget() noexcept { _original.reset(); EndObservation(); }
 
-	// Right after retiring a contact, CURSOR_SUPPRESSED can clear before
-	// the game image becomes readable. Keep only an already known image
-	// through the first few passive reads. Never synthesize an arrow,
-	// extend the deadline on motion, or defer the first visible image.
+	// A contact may leave a suppressed cursor, followed first by a null
+	// reading and only then by the normal mouse shape. Keep an existing
+	// game image briefly. No additional timer or simulated motion.
 	void ResumeMouse(ULONGLONG now) noexcept {
+		_pendingArrow = nullptr;
 		_resumeUntil = Known() && Image() ? now + 3 * CursorWatch::Interval : 0;
 	}
-	void EndResume() noexcept { _resumeUntil = 0; }
-	bool Resuming() const noexcept { return _resumeUntil != 0; }
-	bool DeferEmpty(HCURSOR shape, ULONGLONG now) noexcept {
-		if (!shape && now < _resumeUntil) return true;
-		EndResume();
-		return false;
+	void EndObservation() noexcept { _resumeUntil = 0; _pendingArrow = nullptr; }
+	bool Observing() const noexcept { return _resumeUntil || _pendingArrow; }
+
+	bool Accept(HCURSOR shape, HCURSOR arrow, HWND hit, bool masked, ULONGLONG now) noexcept {
+		if (masked && !shape && now < _resumeUntil) return false;
+		_resumeUntil = 0;
+		const auto previous = _pendingArrow;
+		_pendingArrow = nullptr;
+		if (Matches(shape)) return false;
+		// A stock arrow can briefly appear between default window
+		// handling and the game's WM_SETCURSOR. Only replace a known
+		// choice after a second observation at the same game window.
+		if (masked && Known() && shape && shape == arrow && hit && previous != hit) {
+			_pendingArrow = hit;
+			return false;
+		}
+		return true;
 	}
 
 	bool Update(HCURSOR source) noexcept {
@@ -112,6 +123,7 @@ private:
 	struct Destroy {
 		void operator()(HCURSOR copy) const noexcept { DestroyCursor(copy); }
 	};
+	HWND _pendingArrow = nullptr;
 	ULONGLONG _resumeUntil = 0;
 	std::optional<HCURSOR> _original;
 	std::unique_ptr<std::remove_pointer_t<HCURSOR>, Destroy> _owned;

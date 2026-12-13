@@ -402,27 +402,38 @@ void TestGameCursor() {
 	Check(local.Resolve(c) == nullptr && !touch.Resolve(c) && sample.Resolve(c) == nullptr,
 		"explicit null differs from a missing contact image");
 
-	Check(!icon.DeferEmpty(nullptr, 90), "a local mouse alone can always hide");
+	const auto game = reinterpret_cast<HWND>(UINT_PTR(17));
+	const auto child = reinterpret_cast<HWND>(UINT_PTR(19));
+	auto accept = [&](HCURSOR next, ULONGLONG tick) {
+		return icon.Accept(next, arrow, game, true, tick);
+	};
+	Check(accept(nullptr, 90), "a local mouse alone can always hide");
 	icon.ResumeMouse(100);
-	Check(icon.Resuming() && icon.DeferEmpty(nullptr, 100) && icon.DeferEmpty(nullptr, 144) &&
+	Check(icon.Observing() && !accept(nullptr, 100) && !accept(nullptr, 144) &&
 		icon.Matches(cross), "a temporary null keeps only the confirmed game image");
-	Check(!icon.DeferEmpty(nullptr, 145) && !icon.Resuming() && icon.Update(nullptr),
+	Check(accept(nullptr, 145) && !icon.Observing() && icon.Update(nullptr),
 		"repeated reads cannot postpone a persistent hide");
 	icon.ResumeMouse(200);
-	Check(!icon.Resuming() && !icon.DeferEmpty(nullptr, 201) && icon.Hidden(),
+	Check(!icon.Observing() && !accept(nullptr, 201) && icon.Hidden(),
 		"never manufacture a pointer for a hidden game");
-	Check(icon.Update(cross), "game may switch its pointer back on");
+	Check(accept(cross, 202) && icon.Update(cross), "game may switch its pointer back on");
 	icon.ResumeMouse(300);
-	Check(!icon.DeferEmpty(cross, 301) && !icon.DeferEmpty(nullptr, 302),
+	Check(!accept(cross, 301) && accept(nullptr, 302),
 		"even the same image validates subsequent hides immediately");
 	icon.ResumeMouse(400);
-	Check(!icon.DeferEmpty(arrow, 401) && icon.Update(arrow) && !icon.Resuming(),
-		"the latest image wins without waiting");
-	icon.ResumeMouse(500);
+	Check(!accept(arrow, 401) && !accept(cross, 410) && !icon.Observing() && icon.Matches(cross),
+		"a brief default arrow cannot replace an existing custom cursor");
+	Check(!accept(arrow, 430) && !icon.Accept(arrow, arrow, child, true, 450) &&
+		!accept(arrow, 470) && accept(arrow, 490) && icon.Update(arrow),
+		"a real default arrow is accepted across reads from the same game window only");
+	Check(accept(cross, 510) && icon.Update(cross), "custom shapes do not wait");
+	Check(!accept(arrow, 520) && icon.Accept(arrow, arrow, game, false, 521) && !icon.Observing(),
+		"non-projected pointers never wait for the game");
+	icon.ResumeMouse(530);
 	icon.Forget();
-	icon.ResumeMouse(501);
-	Check(!icon.Resuming() && !icon.Known() && !icon.DeferEmpty(nullptr, 502),
-		"a stale copy cannot follow a canceled session");
+	icon.ResumeMouse(531);
+	Check(!icon.Observing() && !icon.Known() && accept(arrow, 532),
+		"first shape of a new session does not require confirmation");
 }
 
 void TestCursorMask() {

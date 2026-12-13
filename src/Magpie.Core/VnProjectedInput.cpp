@@ -1091,16 +1091,13 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		const InputCore::GameCursorReading reading{touchInRange, sampled,
 			pointerSession.IsNative() && relay->LocalGameCursorMasked(), transparentCursor.get()};
 		const auto game = reading.Resolve(cursor);
-		if (!game || (!gameCursor.Resuming() && gameCursor.Matches(*game)) ||
+		if (!game || (!gameCursor.Observing() && gameCursor.Matches(*game)) ||
 			(expected && (!CanReadGameCursor() || !RelayAllowed()))) return false;
 		const auto hit = WindowFromPoint(lastNative);
 		if ((expected && hit != expected) || !ScalingWindow::Get().SrcTracker().OwnsInputWindow(hit)) return false;
-		if (gameCursor.Resuming()) {
-			if (!reading.nativeMasked) gameCursor.EndResume();
-			else if (gameCursor.DeferEmpty(*game, GetTickCount64())) return false;
-			if (gameCursor.Matches(*game)) return false;
-		}
-		if (!touchInRange && *game != LoadCursorW(nullptr, IDC_ARROW)) nativeCursorFeedback = true;
+		const auto arrow = LoadCursorW(nullptr, IDC_ARROW);
+		if (!gameCursor.Accept(*game, arrow, hit, reading.nativeMasked, GetTickCount64())) return false;
+		if (!touchInRange && *game != arrow) nativeCursorFeedback = true;
 		return gameCursor.Update(*game);
 	}
 	void ReadGameCursor(bool sampled = false, HWND expected = nullptr) noexcept {
@@ -2868,7 +2865,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 				hasDisplayPointer = displayedPointer.Move(at);
 			}
 		} else if (previousLocal) {
-			gameCursor.EndResume();
+			gameCursor.EndObservation();
 			localPressHits.Clear();
 			HideTouchCursor();
 		}
