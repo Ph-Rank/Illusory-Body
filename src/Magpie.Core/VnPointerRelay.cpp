@@ -625,6 +625,18 @@ struct Broker {
 		return true;
 	}
 
+	// Keep the native image masked while the projected cursor takes over.
+	// Both modes already own exactly one call to MagShowSystemCursor(FALSE).
+	bool TransferCursorMask(ULONGLONG deadline) noexcept {
+		if (!remoteDesktopCursorHidden) return MaskLocalCursor(deadline);
+		restoreDesktopCursor = remoteDesktopCursorHidden = false;
+		localCursorMaskUntil = deadline;
+		state.localGameCursorMasked = true;
+		++desktopCursorRestores;
+		TraceDesktopCursor(4);
+		return true;
+	}
+
 	void RequestDesktopCursorRestore() noexcept {
 		if (!remoteDesktopCursorHidden || restoreDesktopCursor) return;
 		restoreDesktopCursor = true;
@@ -1972,9 +1984,37 @@ struct Broker {
 		}
 	}
 
+	// A quiet remote hover already identifies both ends of the projection.
+	// Continue in display pixels and let the normal raw input stream classify
+	// the first report. Returning Windows to the display pixel first can race
+	// the tablet's final move and translate the same delta a second time.
+	bool AdoptRemoteHover(UINT message, const MSLLHOOKSTRUCT& mouse, const std::optional<POINT>& origin,
+		const View& view, ULONGLONG now) noexcept {
+		if (!lastRemote || !rawMouse || lastLocal || held || skippedPresses || state.buttonToRelease ||
+			deferredMove || pendingReturn || localDesktopExit || delivery || cleanupRelease ||
+			nativeInput.Busy() || state.channel.Waiting()) return false;
+		if (message == WM_MOUSEMOVE) {
+			if (!origin) return false;
+		} else if (message != WM_MOUSEWHEEL && message != WM_MOUSEHWHEEL) {
+			const auto* button = FindButtonTransition(message, HIWORD(mouse.mouseData));
+			if (!button || message != button->down) return false;
+		}
+		const POINT native = origin.value_or(mouse.pt);
+		if (!view.ConfirmsHover(native, *lastRemote, now) || !InPicture(native, view) ||
+			!InPicture(*lastRemote, view) || !AtPoint(native) || !TransferCursorMask(now + View::Lifetime))
+			return false;
+		localStream.Reset();
+		localAllowedAt = 0;
+		lastLocal = std::exchange(lastRemote, std::nullopt);
+		lastHoverDelivery.reset();
+		nativePlacement.reset();
+		return true;
+	}
+
 	std::optional<Disposition> RouteLocalMouse(UINT message, const MSLLHOOKSTRUCT& mouse,
 		const std::optional<POINT>& origin, const View& view, ULONGLONG now) noexcept {
-		if (!LocalRouteAvailable(now)) return std::nullopt;
+		if (!LocalRouteAvailable(now) && !AdoptRemoteHover(message, mouse, origin, view, now))
+			return std::nullopt;
 		if (message != WM_MOUSEMOVE) {
 			const auto* button = FindButtonTransition(message, HIWORD(mouse.mouseData));
 			const bool heldUp = button && message == button->up && lastLocal && (held & ButtonBit(*button));

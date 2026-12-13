@@ -19,6 +19,12 @@ struct RelayView {
 		// The player can refresh after the input thread samples its clock.
 		return now <= time || now - time <= Lifetime;
 	}
+
+	bool ConfirmsHover(POINT native, POINT visual, ULONGLONG now) const noexcept {
+		return active && IsFresh(now) && parked && !parked->dragging &&
+			native.x == parked->native.x && native.y == parked->native.y &&
+			visual.x == parked->visual.x && visual.y == parked->visual.y;
+	}
 };
 
 // One player publisher, desktop readers. A heartbeat belongs to exactly one

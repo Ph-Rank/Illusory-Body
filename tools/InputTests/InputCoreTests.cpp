@@ -1017,6 +1017,22 @@ void TestRelayViews() {
 				a.sampledHit == b.sampledHit, "parked positions and hit share a publication");
 		}
 	};
+	const POINT native{-726, 485}, visual{-834, 503};
+	RelayView hover{};
+	hover.time = 1000;
+	hover.active = true;
+	Check(!hover.ConfirmsHover(native, visual, 1000), "pending hover cannot transfer");
+	hover.parked = Magpie::VnPointerRelay::ParkedPosition{native, visual};
+	Check(hover.ConfirmsHover(native, visual, 1000 + RelayView::Lifetime) &&
+		hover.ConfirmsHover(native, visual, 999), "handoff uses the confirmed pair on a fresh publication");
+	Check(!hover.ConfirmsHover(native, visual, 1001 + RelayView::Lifetime) &&
+		!hover.ConfirmsHover({-725, 485}, visual, 1000) &&
+		!hover.ConfirmsHover(native, {-834, 504}, 1000), "stale or moved endpoint invalidates the pair");
+	hover.parked->dragging = true;
+	Check(!hover.ConfirmsHover(native, visual, 1000), "remote drag retains its own release");
+	hover.parked->dragging = false;
+	hover.active = false;
+	Check(!hover.ConfirmsHover(native, visual, 1000), "inactive view cannot transfer");
 	views.Publish(frame(1));
 	views.Refresh(3);
 	const auto first = views.Read();
