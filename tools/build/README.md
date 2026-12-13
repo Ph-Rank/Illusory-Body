@@ -19,12 +19,22 @@ msbuild tools/InputTests/InputTests.vcxproj -p:Configuration=Release -p:Platform
 
 ## Core regression checks
 
-Run `pwsh -NoProfile -File tools/build/Test-Core.ps1` from an x64 Developer
+For a workstation in use, start with the checks that leave the desktop pointer alone.
+
+~~~powershell
+pwsh -NoProfile -File tools/build/Test-Core.ps1 -InputCoreOnly -Graphics
+~~~
+
+Omit `-InputCoreOnly` only on a dedicated test desktop. The full input suite
+moves the system pointer and requires exclusive use of the desktop. Report
+the two runs separately.
+
+Run the script from an x64 Developer
 PowerShell after restoring the version of WIL in `src/Magpie.Core/packages.config`.
 Use the same Rust toolchain for Cargo and the native build. The script checks
 formatting, runs the release Rust tests and Clippy offline, then rebuilds the
-x64 input tests with file tracking disabled. It exercises the C ABI, the
-synthetic input windows, renderer startup and shutdown, WinRT dispatchers and
+x64 input tests with file tracking disabled. Both modes check the C ABI,
+message-only windows, renderer startup and shutdown, WinRT dispatchers and
 bounded capture retirement. The native test outputs stay in `work/core-tests`.
 
 Add `-Graphics` to test frame transfer, fences, resize and pixel readback on
