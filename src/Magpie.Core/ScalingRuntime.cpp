@@ -180,6 +180,7 @@ void ScalingRuntime::_ScalingThreadProc() noexcept {
 		auto& input = scalingWindow._projectedInput;
 		if (const HANDLE event = input.RelayEvent(); event && WaitForSingleObject(event, 0) == WAIT_OBJECT_0)
 			input.ReadRelay();
+		input.ServiceReleaseReply();
 		if (const HANDLE timer = input.InputTimer(); timer && WaitForSingleObject(timer, 0) == WAIT_OBJECT_0)
 			input.Tick();
 	};
@@ -209,6 +210,9 @@ void ScalingRuntime::_ScalingThreadProc() noexcept {
 		}
 
 		if (_link.Closing()) return;
+		// PeekMessage may complete an asynchronous native release probe
+		// without returning a posted message.
+		scalingWindow._projectedInput.ServiceReleaseReply();
 		ScalingWake wake;
 		if (scalingWindow) {
 			_State(ScalingState::Scaling);

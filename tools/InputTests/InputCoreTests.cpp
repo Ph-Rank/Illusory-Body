@@ -481,7 +481,7 @@ void TestReleaseReplies() {
 		Check(!prior.Pending(ReleaseWait::Previous), "an aged report may overlap one handler");
 	}
 	progress.Arm(receiver, queue);
-	Check(progress.Pending(ReleaseWait::Previous), "preserve the limit across owner destruction");
+	Check(progress.Pending(ReleaseWait::Previous) && !progress.TakeReply(), "preserve the limit across owner destruction");
 	auto next = [&] {
 		step.release();
 		Check(ready.try_acquire_for(5s), "target did not pump a message");
@@ -491,7 +491,11 @@ void TestReleaseReplies() {
 		for (;;) {
 			MSG msg{};
 			PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);
-			if (!progress.Pending(request)) return;
+			if (progress.TakeReply()) {
+				Check(!progress.TakeReply(), "a notification must only wake the sender once");
+				Check(!progress.Pending(request), "the requested handler should have replied");
+				return;
+			}
 			Check(std::chrono::steady_clock::now() < until, "late or missing progress notification");
 			std::this_thread::sleep_for(1ms);
 		}
@@ -504,7 +508,7 @@ void TestReleaseReplies() {
 	step.release();
 	target.join();
 	progress.Arm(receiver, queue);
-	Check(!progress.Pending(ReleaseWait::Current), "never wait for a destroyed target");
+	Check(!progress.Pending(ReleaseWait::Current) && !progress.TakeReply(), "never wait for a destroyed target");
 }
 
 void TestTapDeadlines() {

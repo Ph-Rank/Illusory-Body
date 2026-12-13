@@ -16,9 +16,26 @@ public:
 		_target = target;
 		_queue = queue;
 		_ticket = 0;
+		_observing = false;
 	}
 
 	bool Pending(ReleaseWait wait) noexcept {
+		_observing = Check(wait);
+		_watched = reply.sequence;
+		return _observing;
+	}
+
+	// The STA drains callbacks before it decides whether to sleep. Give the
+	// waiting gesture a single turn then, outside the callback and any
+	// foreign window procedure. The existing deadline remains the fallback.
+	bool TakeReply() noexcept {
+		if (!_observing || (reply.target && _watched == reply.sequence)) return false;
+		_observing = false;
+		return true;
+	}
+
+private:
+	bool Check(ReleaseWait wait) noexcept {
 		if (!_target || wait == ReleaseWait::Skip) return false;
 		const bool waitCurrent = wait == ReleaseWait::Current;
 		if (_ticket) return waitCurrent && reply.target == _target && reply.sequence == _ticket;
@@ -37,7 +54,6 @@ public:
 		return waitCurrent && reply.target != nullptr;
 	}
 
-private:
 	struct Reply {
 		HWND target;
 		DWORD queue;
@@ -51,6 +67,8 @@ private:
 	HWND _target{};
 	DWORD _queue{};
 	ULONG_PTR _ticket{};
+	ULONG_PTR _watched{};
+	bool _observing = false;
 };
 
 } // namespace Magpie::InputCore

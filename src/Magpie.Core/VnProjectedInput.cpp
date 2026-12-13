@@ -3754,6 +3754,9 @@ void VnProjectedInput::UpdateRelay() noexcept {
 		active->PublishRelay();
 	}
 }
+void VnProjectedInput::ServiceReleaseReply() noexcept {
+	if (_session && _session->releaseProgress.TakeReply() && _session->pointerSession.Draining()) Tick();
+}
 void VnProjectedInput::ReadRelay() noexcept {
 	if (const auto active = _session) {
 		active->PublishRelay();

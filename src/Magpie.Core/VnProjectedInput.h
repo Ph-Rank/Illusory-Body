@@ -38,6 +38,7 @@ public:
 	HANDLE RelayEvent() const noexcept;
 	void UpdateRelay() noexcept;
 	void ReadRelay() noexcept;
+	void ServiceReleaseReply() noexcept;
 	void Tick() noexcept;
 	void Wake() noexcept;
 	void WindowTimer() noexcept;
