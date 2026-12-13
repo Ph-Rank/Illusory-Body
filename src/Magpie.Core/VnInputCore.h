@@ -32,6 +32,7 @@ struct Edge {
 struct Sample {
     POINT proposed{}, before{}, placements[3]{};
     uint32_t valid = 0;
+    POINT opening{};
     // The local slot normally names the most recent destination. While
     // crossing it, one endpoint is already 'before'. Keep only the other.
     void SetConcurrentOrigin(POINT other, bool linear) noexcept {
@@ -39,6 +40,12 @@ struct Sample {
         placements[2] = other;
         // The accelerated slot is restricted to a fresh reversal.
         valid |= linear ? (1u << 3) : (1u << 4);
+    }
+    // Device proof only. Never let this point influence the fallback
+    // estimate when there is no relative hardware report.
+    void SetOpeningOrigin(POINT point) noexcept {
+        opening = point;
+        valid |= 1u << 5;
     }
     template<size_t Index>
     void SetOrigin(POINT point) noexcept {
@@ -62,18 +69,19 @@ struct Commands {
     Edge priorEdge;
 };
 
-static_assert(sizeof(Stamp) == 24 && sizeof(Sample) == 44 && sizeof(Commands) == 56 && sizeof(Edge) == 16);
+static_assert(sizeof(Stamp) == 24 && sizeof(Sample) == 52 && sizeof(Commands) == 56 && sizeof(Edge) == 16);
 static_assert(sizeof(POINT) == 8 && sizeof(Epoch) == 12);
 static_assert(offsetof(Epoch, physical) == 4 && offsetof(Epoch, unrouted) == 8);
 static_assert(offsetof(Stamp, time) == 8 && offsetof(Stamp, epoch) == 12);
 static_assert(offsetof(Sample, before) == 8 && offsetof(Sample, placements) == 16 && offsetof(Sample, valid) == 40);
+static_assert(offsetof(Sample, opening) == 44);
 static_assert(offsetof(Edge, data) == 4 && offsetof(Edge, physical) == 8);
 static_assert(offsetof(Commands, route) == 8 && offsetof(Commands, movement) == 12);
 static_assert(offsetof(Commands, position) == 16 && offsetof(Commands, before) == 24);
 static_assert(offsetof(Commands, time) == 32 && offsetof(Commands, priorEdge) == 36);
 
 namespace Detail {
-struct alignas(8) Storage { std::byte data[136]; };
+struct alignas(8) Storage { std::byte data[160]; };
 extern "C" {
     void ib_mouse_init(Storage&) noexcept;
     Commands ib_mouse_motion(Storage&, Stamp, const Sample&) noexcept;

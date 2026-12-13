@@ -38,14 +38,15 @@ const _: () = {
     );
     assert!(size_of::<relay::View>() == 4 && align_of::<relay::View>() == 1);
     assert!(size_of::<contact::Path>() == 260 && align_of::<contact::Path>() == 4);
-    assert!(size_of::<Stream>() <= 136 && align_of::<Stream>() <= 8 && !needs_drop::<Stream>());
-    assert!(size_of::<Stamp>() == 24 && size_of::<Sample>() == 44);
+    assert!(size_of::<Stream>() <= 160 && align_of::<Stream>() <= 8 && !needs_drop::<Stream>());
+    assert!(size_of::<Stamp>() == 24 && size_of::<Sample>() == 52);
     assert!(size_of::<Commands>() == 56 && size_of::<Edge>() == 16);
     assert!(size_of::<Point>() == 8 && size_of::<Epoch>() == 12);
     assert!(offset_of!(Epoch, physical) == 4 && offset_of!(Epoch, unrouted) == 8);
     assert!(offset_of!(Stamp, time) == 8 && offset_of!(Stamp, epoch) == 12);
     assert!(offset_of!(Sample, before) == 8 && offset_of!(Sample, placements) == 16);
     assert!(offset_of!(Sample, valid) == 40);
+    assert!(offset_of!(Sample, opening) == 44);
     assert!(offset_of!(Edge, data) == 4 && offset_of!(Edge, physical) == 8);
     assert!(offset_of!(Commands, route) == 8 && offset_of!(Commands, movement) == 12);
     assert!(offset_of!(Commands, position) == 16 && offset_of!(Commands, before) == 24);

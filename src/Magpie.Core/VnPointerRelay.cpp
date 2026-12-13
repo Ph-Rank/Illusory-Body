@@ -1241,7 +1241,7 @@ struct Broker {
 			// Publish both endpoints before entering the reentrant API. The
 			// linear device sample must confirm the displaced origin exactly.
 			nativePlacement = InputCore::NativePlacement{
-				LocalStamp(request.layout, DWORD(now)), request.observed, request.target};
+				LocalStamp(request.layout, DWORD(now)), request.observed, request.target, true};
 			localPlacement = recentLocalPlacement = request.target;
 			localPlacementTime = now;
 			const auto clear = wil::scope_exit([this] { localPlacement.reset(); });
@@ -1334,12 +1334,13 @@ struct Broker {
 				return false;
 			}
 			if (moving) {
-				nativePlacement.reset();
 				if (packet.request.moveFrom) {
 					recentLocalPlacement = mouse.pt;
 					localPlacementTime = GetTickCount64();
-					nativePlacement = InputCore::NativePlacement{
-						LocalStamp(packet.request.layout, mouse.time), *packet.request.moveFrom, mouse.pt};
+					nativePlacement = InputCore::NativePlacement::Hover(
+						LocalStamp(packet.request.layout, mouse.time), *packet.request.moveFrom, mouse.pt, nativePlacement);
+				} else {
+					nativePlacement.reset();
 				}
 			}
 			packet.Applied(step);
@@ -2072,14 +2073,7 @@ struct Broker {
 		const auto stamp = LocalStamp(view.layout, mouse.time);
 		auto sample = RecordHardwareMotion(mouse.pt, *origin, view.layout);
 		if (nativePlacement && !pendingReturn && state.localGameCursorMasked) {
-			const auto other = nativePlacement->OtherOrigin(stamp, *origin);
-			if (other) {
-				const bool linear = LinearPointer();
-				// For enhanced precision we cannot infer the gain. Only
-				// consider a reversal right at the conflicting placement.
-				if (linear || stamp.now - nativePlacement->at.now <= 2)
-					sample.SetConcurrentOrigin(*other, linear);
-			}
+			nativePlacement->Describe(sample, stamp, LinearPointer);
 		}
 		ApplyLocal(localStream.Motion(stamp, sample), stamp.epoch);
 		return Disposition::Consumed;

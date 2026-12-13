@@ -1092,6 +1092,30 @@ void TestNativePlacement() {
 		"raw device confirms the first placement raced a move");
 	Check(next.RelativeDelta({-8,-3}).x == -4, "no partial axis reconstruction");
 
+	// A direct guard opening and the next accepted hover start from
+	// the same pixel. Only their brief overlap admits a third origin.
+	const NativePlacement opening{at, {727,524}, {728,524}, true};
+	const auto placed = NativePlacement::Hover({5006, 0, at.epoch}, opening.from, {732,524}, opening);
+	const auto linear = []() noexcept { return true; };
+	const auto accelerated = []() noexcept { return false; };
+	Sample overlap{{739,524}, placed.to};
+	placed.Describe(overlap, now, linear);
+	Check(overlap.RelativeDelta().x == 7 && overlap.RelativeDelta({11,0}).x == 11 &&
+		overlap.RelativeDelta({11,1}).x == 7 && overlap.RelativeDelta({12,0}).x == 12,
+		"both placements require exact evidence");
+	Sample expired{{739,524}, placed.to};
+	placed.Describe(expired, {5017, 9, at.epoch}, linear);
+	Check(expired.RelativeDelta({11,0}).x == 7 && expired.RelativeDelta({12,0}).x == 12,
+		"the second placement cannot extend the first deadline");
+	Sample gain{{739,524}, placed.to};
+	placed.Describe(gain, placed.at, accelerated);
+	Check(gain.RelativeDelta({11,0}).x == 7, "no initial correction on accelerated motion");
+	const auto repeated = NativePlacement::Hover(now, placed.from, {735,524}, placed);
+	Check(!repeated.landing && !NativePlacement::Hover(now, opening.to, {735,524}, opening).landing,
+		"no shared opening on unrelated or repeated motion");
+	const auto stale = NativePlacement::Hover({5010, 5, {3,7,13}}, opening.from, {732,524}, opening);
+	Check(!stale.landing, "new input epoch rejects the intervening placement");
+
 	Sample reverse{{714,522},{706,519}};
 	reverse.SetConcurrentOrigin({722,524}, false);
 	const auto projected = reverse.RelativeDelta({-8,-2});

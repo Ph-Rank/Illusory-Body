@@ -497,6 +497,7 @@ fn enhanced_precision_preserves_gain_and_requires_both_axes_for_a_reversal() {
                 L.physical + measured - raw,
             ],
             valid: 1 << 4,
+            ..Sample::default()
         };
         assert_eq!(sample.linear_offset(measured), Point::default());
         assert_eq!(sample.relative(None), measured);

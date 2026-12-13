@@ -6,22 +6,51 @@
 
 namespace Magpie::InputCore {
 
-// A real device move and a masked cursor placement can cross in either
-// order. Only the two endpoints of that one placement can be competing
-// origins. Check both the device tick and the local monotonic clock to
-// exclude delayed observations, layout changes and wrapped timestamps.
+// A proposed hardware point can race a masked game placement. Authorize
+// only the other endpoint of a recent move in this same input epoch.
 struct NativePlacement {
 	Stamp at;
 	POINT from, to;
 
+	// Opening the guard and sending the first hover can both start
+	// from the same desktop point. Preserve the intervening destination
+	// for that one pair, without renewing its observation interval.
+	struct Landing { Stamp at; POINT point; };
+	bool opening = false;
+	std::optional<Landing> landing{};
+
+	static NativePlacement Hover(Stamp at, POINT from, POINT to,
+		const std::optional<NativePlacement>& previous) noexcept {
+		NativePlacement current{at, from, to};
+		if (previous && previous->opening && Same(previous->from, from) &&
+			!Same(previous->to, to) && previous->OtherOrigin(at, from))
+			current.landing = Landing{previous->at, previous->to};
+		return current;
+	}
+
 	std::optional<POINT> OtherOrigin(Stamp current, POINT observed) const noexcept {
-		constexpr DWORD oneTick = 16;
-		if (at.epoch != current.epoch || current.now - at.now > oneTick ||
-			(current.time - at.time > oneTick && at.time - current.time > oneTick) ||
-			(from.x == to.x && from.y == to.y)) return {};
-		if (observed.x == from.x && observed.y == from.y) return to;
-		if (observed.x == to.x && observed.y == to.y) return from;
+		if (!Recent(at, current) || Same(from, to)) return {};
+		if (Same(observed, from)) return to;
+		if (Same(observed, to)) return from;
 		return {};
+	}
+
+	void Describe(Sample& sample, Stamp current, bool (*isLinear)() noexcept) const noexcept {
+		const auto other = OtherOrigin(current, sample.before);
+		if (!other) return;
+		const bool linear = isLinear();
+		if (!linear && current.now - at.now > 2) return;
+		sample.SetConcurrentOrigin(*other, linear);
+		if (linear && landing && Recent(landing->at, current))
+			sample.SetOpeningOrigin(landing->point);
+	}
+
+private:
+	static bool Same(POINT a, POINT b) noexcept { return a.x == b.x && a.y == b.y; }
+	static bool Recent(Stamp at, Stamp current) noexcept {
+		constexpr DWORD oneTick = 16;
+		return at.epoch == current.epoch && current.now - at.now <= oneTick &&
+			(current.time - at.time <= oneTick || at.time - current.time <= oneTick);
 	}
 };
 

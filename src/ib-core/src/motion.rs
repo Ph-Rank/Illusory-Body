@@ -67,6 +67,7 @@ pub struct Sample {
     pub before: Point,
     pub placements: [Point; 3],
     pub valid: u32,
+    pub opening: Point,
 }
 
 impl Sample {
@@ -80,8 +81,19 @@ impl Sample {
         }
     }
 
+    pub fn opening_delta(&self) -> Option<Point> {
+        const LINEAR_OPENING: u32 = (1 << 3) | (1 << 5);
+        (self.valid & LINEAR_OPENING == LINEAR_OPENING).then(|| self.proposed - self.opening)
+    }
+
     pub fn relative(&self, counts: Option<Point>) -> Point {
         let mut best = self.proposed - self.before;
+        if let Some(raw) = counts
+            && raw != Point::default()
+            && self.opening_delta() == Some(raw)
+        {
+            return raw;
+        }
         // The hook may observe either side of a just committed game warp.
         // For a linear pointer, require exact device confirmation. For
         // enhanced precision also require a fresh placement and opposite
