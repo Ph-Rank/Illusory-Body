@@ -705,6 +705,23 @@ void TestReentrantReports() {
 		"only a complete matching pair can be withdrawn together");
 }
 
+void TestInterruptedEdges() {
+	WithheldPresses pending;
+	for (const auto& button : TrackableButtons) {
+		Check(!pending.Take(button, button.up, 110), "a normal desktop up has no owner");
+		pending.Remember(button, 290);
+	}
+	for (const auto& button : TrackableButtons) {
+		Check(pending.Take(button, button.up, 290) && !pending.Take(button, button.up, 290),
+			"consume a matching interrupted up once, including separate X buttons");
+		pending.Remember(button, 290);
+		Check(!pending.Take(button, button.down, 150) && !pending.Take(button, button.up, 160),
+			"a subsequent down retires the earlier projection");
+		pending.Remember(button, 290);
+		Check(!pending.Take(button, button.up, 291), "an old press cannot swallow a later release");
+	}
+}
+
 void TestNativeTapMotion() {
 	ReportInbox queue;
 	auto move = Event(WM_MOUSEMOVE, 91);
@@ -1505,6 +1522,7 @@ void TestInputCore() {
 	TestLayout();
 	TestBacklog();
 	TestBacklogTapBoundary();
+	TestInterruptedEdges();
 	TestNativeTapMotion();
 	TestBurstTail();
 	TestReleaseProgress();

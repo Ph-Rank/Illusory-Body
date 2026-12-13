@@ -38,4 +38,25 @@ inline uint32_t ButtonBit(const TrackableButton& button) noexcept {
 	return 1u << (&button - TrackableButtons);
 }
 
+// The physical release of a withheld local press can arrive after a
+// foreground change has already invalidated the projection. Keep only
+// its identity and original deadline, independently for each button.
+class WithheldPresses {
+public:
+	void Remember(const TrackableButton& button, ULONGLONG until) noexcept {
+		_until[&button - TrackableButtons] = until;
+	}
+
+	// The next edge of that button retires the record, even if it is a
+	// new press, a device change or an up delivered to the game as usual.
+	bool Take(const TrackableButton& button, UINT message, ULONGLONG now) noexcept {
+		auto& until = _until[&button - TrackableButtons];
+		const bool match = message == button.up && until && now <= until;
+		until = 0;
+		return match;
+	}
+private:
+	ULONGLONG _until[ARRAYSIZE(TrackableButtons)]{};
+};
+
 } // namespace Magpie::InputCore

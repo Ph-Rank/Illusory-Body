@@ -583,6 +583,7 @@ struct Broker {
 	std::optional<VnPointerRelay::DeliveryRequest> lastHoverDelivery;
 	std::optional<NativeDelivery> delivery;
 	uint32_t held = 0, skippedPresses = 0;
+	InputCore::WithheldPresses withheld;
 	ULONGLONG mostRecentPress = 0;
 	DWORD currentLayout = 0;
 	struct ObservedMove {
@@ -2123,6 +2124,9 @@ struct Broker {
 			if (message == WM_MOUSEMOVE && IsRetiredTouchMove(mouse, now)) return true;
 			if (message != WM_MOUSEMOVE) remoteDesktopExit.reset();
 		}
+		const auto* transition = message == WM_MOUSEMOVE ? nullptr :
+			FindButtonTransition(message, HIWORD(mouse.mouseData));
+		const bool matchingUp = transition && withheld.Take(*transition, message, now) && hardware;
 		if (hardware && (AlreadyReplayedDesktopRelease(message, mouse, now) || HoldDesktopButton(message, mouse.mouseData)))
 			return true;
 		// A new physical button can arrive before the player's receipt for
@@ -2171,6 +2175,11 @@ struct Broker {
 		}
 		if (!view || !view->active || foreground != state.game ||
 			(!view->IsFresh(viewTime) && !(hardware && CanBufferLocal(*view, viewTime)))) {
+			// A focus switch can cancel the down between its hover prefix
+			// and delivery. Do not leak the corresponding hardware up into
+			// the new window. A button Windows still holds always gets its up.
+			const bool canceledUp = matchingUp && foreground != state.game &&
+				GetAsyncKeyState(transition->virtualKey) >= 0;
 			if (hardware && lastLocal && view && view->active && !view->IsFresh(viewTime) &&
 				view->layout == currentLayout && foreground == state.game) {
 				// Revoke the stalled queue before handing control to Windows.
@@ -2185,7 +2194,7 @@ struct Broker {
 			lastLocal.reset();
 			localStream.Reset();
 			held = skippedPresses = 0;
-			return false;
+			return canceledUp;
 		}
 		if (currentLayout != view->layout) {
 			currentLayout = view->layout;
@@ -2198,6 +2207,8 @@ struct Broker {
 			if (hardware) {
 				if (auto routed = RouteLocalMouse(message, mouse, origin, *view, now)) {
 					queuedLocalInput = *routed != Disposition::Unhandled && lastLocal && !localDesktopExit && !deferredMove;
+					if (transition && message == transition->down && queuedLocalInput && *routed == Disposition::Consumed)
+						withheld.Remember(*transition, now + VnPointerRelay::LocalMaxPressAge);
 					if (*routed == Disposition::Unhandled) {
 						// An inactive view may have let a physical down through
 						// between cancellation and the next publication. Its
