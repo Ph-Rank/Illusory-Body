@@ -98,21 +98,6 @@ public:
 	bool empty() const noexcept { return _size == 0; }
 	const Report& front() const noexcept { return _data[_head]; }
 
-	// Only a real queued press can justify overlapping one native release.
-	// An old hover, a wheel or an unrelated device must not rush the game.
-	uint64_t NextPressAge(uint64_t now) const noexcept {
-		for (size_t i = 0; i < _size; ++i) {
-			const auto& report = _data[(_head + i) % _data.size()];
-			if (!report.localMouse || report.originalButton || !SameRoute(report, front())) break;
-			if (report.message == WM_MOUSEMOVE) continue;
-			const auto* button = FindButtonTransition(report.message, HIWORD(report.data));
-			if (button && report.message == button->down && report.enqueuedAt < now)
-				return now - report.enqueuedAt;
-			break;
-		}
-		return 0;
-	}
-
 	// Windows may process a sent message while the player is choosing a
 	// cursor or verifying a hit. A resumed operation must not consume a
 	// replacement, even when the next report has identical coordinates.
@@ -149,18 +134,22 @@ public:
 	// Only adjacent, matching edges constitute a delayed tap. A motion,
 	// another button, a new owner or a direct edge keeps the short deadline.
 	Timing FrontTiming(bool allowTap) const noexcept {
-		const auto& first = front();
-		if (!first.localMouse) return {first.enqueuedAt + VnPointerRelay::MaxPressAge};
-		const Timing ordinary{first.enqueuedAt + VnPointerRelay::LocalMaxPressAge};
-		if (!allowTap || _size < 2 || first.originalButton) return ordinary;
-		const auto* button = FindButtonTransition(first.message, HIWORD(first.data));
-		if (!button || button->down != first.message) return ordinary;
-		const auto& second = _data[(_head + 1) % _data.size()];
-		if (second.ordinal != first.ordinal + 1u || second.originalButton ||
-			second.message != button->up || HIWORD(second.data) != button->data ||
-			!SameRoute(first, second) || first.position.x != second.position.x || first.position.y != second.position.y ||
-			second.enqueuedAt < first.enqueuedAt || second.enqueuedAt > ordinary.deadline) return ordinary;
-		return {first.enqueuedAt + VnPointerRelay::LocalTapBudget, second.ordinal};
+		return TimingAt(0, allowTap);
+	}
+
+	// Pressure comes from complete gestures in the same local run. A single
+	// late press, a drag, or an old hover cannot rush the previous release.
+	uint32_t QueuedTaps() const noexcept {
+		uint32_t count = 0;
+		for (size_t i = 0; i < _size; ++i) {
+			const auto& report = At(i);
+			if (!report.localMouse || report.originalButton || !SameRoute(report, front())) break;
+			if (report.message == WM_MOUSEMOVE) continue;
+			if (!TimingAt(i, true).pairedRelease) break;
+			++count;
+			++i;
+		}
+		return count;
 	}
 
 	// Only the prevalidated local pair may lose its release after the
@@ -215,6 +204,22 @@ public:
 	}
 
 private:
+	Timing TimingAt(size_t offset, bool allowTap) const noexcept {
+		const auto& first = At(offset);
+		if (!first.localMouse) return {first.enqueuedAt + VnPointerRelay::MaxPressAge};
+		const Timing ordinary{first.enqueuedAt + VnPointerRelay::LocalMaxPressAge};
+		if (!allowTap || offset + 1 >= _size || first.originalButton) return ordinary;
+		const auto* button = FindButtonTransition(first.message, HIWORD(first.data));
+		if (!button || button->down != first.message) return ordinary;
+		const auto& second = At(offset + 1);
+		if (second.ordinal != first.ordinal + 1u || second.originalButton ||
+			second.message != button->up || HIWORD(second.data) != button->data ||
+			!SameRoute(first, second) || first.position.x != second.position.x || first.position.y != second.position.y ||
+			second.enqueuedAt < first.enqueuedAt || second.enqueuedAt > ordinary.deadline) return ordinary;
+		return {first.enqueuedAt + VnPointerRelay::LocalTapBudget, second.ordinal};
+	}
+
+	const Report& At(size_t i) const noexcept { return _data[(_head + i) % _data.size()]; }
 	Report& At(size_t i) noexcept { return _data[(_head + i) % _data.size()]; }
 	std::array<Report, ReportChannel::Capacity> _data{};
 	size_t _head = 0, _size = 0;

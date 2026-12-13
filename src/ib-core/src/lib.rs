@@ -97,9 +97,9 @@ pub extern "C" fn ib_relay_init(storage: &mut MaybeUninit<relay::Session>) -> re
 pub extern "C" fn ib_relay_progress(
     state: &relay::Session,
     now: u64,
-    press_age: u64,
+    queued_taps: u32,
 ) -> relay::Progress {
-    state.progress(now, press_age)
+    state.progress(now, queued_taps)
 }
 
 #[unsafe(no_mangle)]

@@ -26,11 +26,11 @@ impl Owner {
 // Both budgets start at the up acknowledgement, never at the next movement.
 const DISPATCH_MS: u64 = 4;
 const RELEASE_MS: u64 = 32;
-// One busy handler may overlap movement only once the next press has
-// waited three full release windows. Even then allow the target time
-// to enter the up handler before giving the next gesture a head start.
-const BACKLOG_MS: u64 = 3 * RELEASE_MS;
-const OVERLAP_MS: u64 = 3 * DISPATCH_MS;
+// Wait for the current probe unless several complete clicks need to be
+// drained. In a burst give the game two dispatch intervals, then permit at
+// most one overlap. An old move or an unfinished drag does not qualify.
+const BURST_TAPS: u32 = 4;
+const OVERLAP_MS: u64 = 2 * DISPATCH_MS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Capture {
@@ -165,14 +165,14 @@ impl Session {
     // A target can take and release capture entirely inside its down
     // handler. Past capture evidence cannot tell us that its up has run.
     // The caller separately observes capture that is still active.
-    pub fn progress(&self, now: u64, press_age: u64) -> Progress {
+    pub fn progress(&self, now: u64, queued_taps: u32) -> Progress {
         let Gesture::Draining { acknowledged, .. } = self.gesture else {
             return Progress::Skip;
         };
         let age = now.saturating_sub(acknowledged);
         if self.owner != Owner::LocalNative || !(DISPATCH_MS..RELEASE_MS).contains(&age) {
             Progress::Skip
-        } else if press_age >= BACKLOG_MS && age >= OVERLAP_MS {
+        } else if queued_taps >= BURST_TAPS && age >= OVERLAP_MS {
             Progress::WaitForPrevious
         } else {
             Progress::WaitForCurrent
@@ -333,17 +333,17 @@ mod tests {
                     for after in [false, true] {
                         let mut p = delivered(owner, before, during, after);
                         for tick in 95..=150 {
-                            for lag in [0, BACKLOG_MS - 1, BACKLOG_MS, u64::MAX] {
+                            for depth in [0, BURST_TAPS - 1, BURST_TAPS, u32::MAX] {
                                 let should_wait = owner == Owner::LocalNative
                                     && (100 + DISPATCH_MS..100 + RELEASE_MS).contains(&tick);
                                 let expected = if !should_wait {
                                     Skip
-                                } else if lag < BACKLOG_MS || tick < 100 + OVERLAP_MS {
+                                } else if depth < BURST_TAPS || tick < 100 + OVERLAP_MS {
                                     WaitForCurrent
                                 } else {
                                     WaitForPrevious
                                 };
-                                assert_eq!(p.progress(tick, lag), expected);
+                                assert_eq!(p.progress(tick, depth), expected);
                             }
                         }
                         assert_eq!(p.progress(u64::MAX, 0), Skip);

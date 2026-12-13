@@ -369,10 +369,52 @@ void TestReentrantReports() {
 void TestReleaseProgress() {
 	RelaySession pointer;
 	ReportInbox queue;
-	Check(queue.NextPressAge(600) == 0 && queue.Push(Event(WM_MOUSEMOVE, 300), false) &&
-		queue.NextPressAge(650) == 0, "an old move does not put pressure on a release");
-	Check(queue.Push(Event(WM_LBUTTONDOWN, 618), false) && queue.NextPressAge(610) == 0 &&
-		queue.NextPressAge(650) == 32, "pressure belongs to the next press, not the move");
+	Check(queue.QueuedTaps() == 0 && queue.Push(Event(WM_MOUSEMOVE, 300), false) &&
+		queue.QueuedTaps() == 0, "an old move does not put pressure on a release");
+	for (uint32_t i = 0; i < 6; ++i) {
+		auto down = Event(WM_LBUTTONDOWN, 320 + i * 30);
+		down.ordinal = i * 3 + 1;
+		auto up = down;
+		up.message = WM_LBUTTONUP;
+		++up.ordinal;
+		up.enqueuedAt += 10;
+		Check(queue.Push(down, false) && queue.QueuedTaps() == i &&
+			queue.Push(up, false) && queue.Push(Event(WM_MOUSEMOVE, 340 + i * 30), false) &&
+			queue.QueuedTaps() == i + 1, "only completed adjacent taps count toward a backlog");
+	}
+	queue.clear();
+	for (uint32_t i = 0; i + 1 < ReportChannel::Capacity; ++i) {
+		Check(queue.Push(Event(WM_MOUSEMOVE, i), false), "advance the ring");
+		queue.pop_front();
+	}
+	const auto start = Event(WM_LBUTTONDOWN, 300);
+	auto finish = start;
+	finish.message = WM_LBUTTONUP;
+	++finish.ordinal;
+	for (uint32_t i = 1; i <= ReportChannel::Capacity / 2; ++i) {
+		Check(queue.Push(start, false) && queue.Push(finish, false) && queue.QueuedTaps() == i,
+			"count complete pairs even across a ring wrap");
+	}
+	for (int scenario = 0; scenario < 5; ++scenario) {
+		queue.clear();
+		const auto down = Event(WM_LBUTTONDOWN, 320);
+		auto up = down;
+		up.message = WM_LBUTTONUP;
+		++up.ordinal;
+		switch (scenario) {
+		case 0: ++up.ordinal; break;
+		case 1: ++up.position.x; break;
+		case 2: up.originalButton = true; break;
+		case 3: up.enqueuedAt += Magpie::VnPointerRelay::LocalMaxPressAge + 1; break;
+		case 4: ++up.layout; break;
+		}
+		const auto tail = Event(WM_LBUTTONDOWN, 620);
+		auto end = tail;
+		end.message = WM_LBUTTONUP;
+		++end.ordinal;
+		Check(queue.Push(down, false) && queue.Push(up, false) && queue.Push(tail, false) &&
+			queue.Push(end, false) && queue.QueuedTaps() == 0, "a tap cannot cross a broken gesture");
+	}
 	for (int scenario = 0; scenario < 6; ++scenario) {
 		queue.clear();
 		auto next = Event(WM_LBUTTONDOWN, 420);
@@ -384,16 +426,23 @@ void TestReleaseProgress() {
 		case 4: ++next.layout; break;
 		case 5: ++next.unroutedHardwareSequence; break;
 		}
+		auto up = next;
+		up.message = WM_LBUTTONUP;
+		++up.ordinal;
+		const auto tail = Event(WM_LBUTTONDOWN, 450);
+		auto end = tail;
+		end.message = WM_LBUTTONUP;
+		++end.ordinal;
 		Check(queue.Push(Event(WM_MOUSEMOVE, 410), false) && queue.Push(next, false) &&
-			queue.Push(Event(WM_LBUTTONDOWN, 430), false) && queue.NextPressAge(620) == 0,
+			queue.Push(up, false) && queue.Push(tail, false) && queue.Push(end, false) && queue.QueuedTaps() == 0,
 			"do not look past a different operation or owner");
 	}
 	Check(pointer.Progress(0, 0) == ReleaseWait::Skip && pointer.Select(true, true) &&
 		pointer.BeginPress(false) && pointer.ConfirmPress() &&
 		pointer.BeginRelease(true) && pointer.ConfirmRelease(false, 300), "capture ended before up");
 	Check(pointer.Progress(299, 0) == ReleaseWait::Skip && pointer.Progress(303, 0) == ReleaseWait::Skip &&
-		pointer.Progress(304, 300) == ReleaseWait::Current && pointer.Progress(311, 96) == ReleaseWait::Current &&
-		pointer.Progress(312, 96) == ReleaseWait::Previous && pointer.Progress(331, 95) == ReleaseWait::Current &&
+		pointer.Progress(304, 4) == ReleaseWait::Current && pointer.Progress(307, 4) == ReleaseWait::Current &&
+		pointer.Progress(308, 4) == ReleaseWait::Previous && pointer.Progress(331, 3) == ReleaseWait::Current &&
 		pointer.Progress(332, 0) == ReleaseWait::Skip, "bound native pump checks and avoid accumulating a backlog");
 	pointer.Invalidate();
 	Check(pointer.Progress(304, 0) == ReleaseWait::Skip, "invalidation clears a native pump request");
