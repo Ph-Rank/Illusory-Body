@@ -118,36 +118,18 @@ HRESULT AdaptivePresenter::_WaitForSwapChain() noexcept {
 	return hr;
 }
 
-HRESULT AdaptivePresenter::BeginFrame(
-	winrt::com_ptr<ID3D11Texture2D>& frameTex,
-	winrt::com_ptr<ID3D11RenderTargetView>& frameRtv,
-	POINT& drawOffset
-) noexcept {
+HRESULT AdaptivePresenter::BeginFrame(Graphics::DisplayTarget& frame) noexcept {
 	if (_isDCompPresenting) {
-		HRESULT hr = _dcompSurface->BeginDraw(nullptr, IID_PPV_ARGS(&frameTex), &drawOffset);
-		if (FAILED(hr)) {
-			Logger::Get().ComError("BeginDraw 失败", hr);
-			return hr;
-		}
-
-		hr = _deviceResources->GetD3DDevice()->CreateRenderTargetView(
-			frameTex.get(), nullptr, frameRtv.put());
-		if (FAILED(hr)) {
-			Logger::Get().ComError("CreateRenderTargetView 失败", hr);
-			CancelFrame();
-			return hr;
-		}
-	} else {
-		drawOffset = {};
-
-		const HRESULT hr = _WaitForSwapChain();
-		if (FAILED(hr)) return hr;
-		if (!_backBuffer || !_backBufferRtv) return E_UNEXPECTED;
-
-		frameTex = _backBuffer;
-		frameRtv = _backBufferRtv;
+		const HRESULT hr = _dcompSurface->BeginDraw(nullptr, IID_PPV_ARGS(frame.texture.put()), &frame.offset);
+		if (FAILED(hr)) Logger::Get().ComError("BeginDraw", hr);
+		return hr;
 	}
-	
+
+	const HRESULT hr = _WaitForSwapChain();
+	if (FAILED(hr)) return hr;
+	if (!_backBuffer || !_backBufferRtv) return E_UNEXPECTED;
+	frame.texture = _backBuffer;
+	frame.view = _backBufferRtv;
 	return S_OK;
 }
 

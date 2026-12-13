@@ -71,9 +71,14 @@ public:
 			&& options.ClearView;
 	}
 
+	bool NeedsView(const DisplayBlit& plan) const noexcept {
+		return plan.count && (_clearView || plan.entireTarget);
+	}
+
 	HRESULT Clear(ID3D11DeviceContext1* context, ID3D11Texture2D* target,
 		ID3D11RenderTargetView* view, const DisplayBlit& plan) noexcept {
 		if (!plan.count) return S_OK;
+		if (!view && NeedsView(plan)) return E_POINTER;
 		if (_clearView) {
 			context->ClearView(view, Black, plan.bars.data(), plan.count);
 			return S_OK;
@@ -123,6 +128,38 @@ private:
 	static constexpr LONG Side = 256;
 	bool _clearView = false;
 	winrt::com_ptr<ID3D11Texture2D> _tile;
+};
+
+// One update from the presenter. A swap chain can supply its cached view.
+// Composition surfaces need no view or drawing state for a copy-only frame.
+// The texture and any temporary view belong to this update, never to the next.
+struct DisplayTarget {
+	winrt::com_ptr<ID3D11Texture2D> texture;
+	winrt::com_ptr<ID3D11RenderTargetView> view;
+	POINT offset{};
+
+	std::optional<DisplayBlit> Plan(RECT viewport, RECT image) const noexcept {
+		if (!texture) return std::nullopt;
+		D3D11_TEXTURE2D_DESC desc{};
+		texture->GetDesc(&desc);
+		return DisplayBlit::Plan(viewport, image, offset, desc.Width, desc.Height);
+	}
+
+	HRESULT Prepare(ID3D11DeviceContext1* context, Letterbox& matte,
+		const DisplayBlit& blit, bool overlay) noexcept {
+		if (!texture || !context) return E_POINTER;
+		if (!view && (overlay || matte.NeedsView(blit))) {
+			winrt::com_ptr<ID3D11Device> device;
+			context->GetDevice(device.put());
+			const HRESULT hr = device->CreateRenderTargetView(texture.get(), nullptr, view.put());
+			if (FAILED(hr)) return hr;
+		}
+		if (overlay) {
+			context->ClearState();
+			context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+		}
+		return matte.Clear(context, texture.get(), view.get(), blit);
+	}
 };
 
 } // namespace Magpie::Graphics

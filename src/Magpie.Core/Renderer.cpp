@@ -489,26 +489,18 @@ bool Renderer::_FrontendRender(bool waitForGpu) noexcept {
 	if (_renderFailed.load() || !_displayFrames.Published()) {
 		return false;
 	}
-	winrt::com_ptr<ID3D11Texture2D> frameTex;
-	winrt::com_ptr<ID3D11RenderTargetView> frameRtv;
-	POINT drawOffset;
-	HRESULT hr = _presenter->BeginFrame(frameTex, frameRtv, drawOffset);
+	Graphics::DisplayTarget frame;
+	HRESULT hr = _presenter->BeginFrame(frame);
 	if (hr != S_OK) {
 		_StopOnRenderFailure("Begin display frame", hr);
 		return false;
 	}
 
-	ID3D11DeviceContext4* d3dDC = _frontendResources.GetD3DDC();
-	d3dDC->ClearState();
-
-	// 所有渲染都使用三角形带拓扑
-	d3dDC->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-
-	D3D11_TEXTURE2D_DESC desc{};
-	frameTex->GetDesc(&desc);
-	const auto blit = Graphics::DisplayBlit::Plan(ScalingWindow::Get().RendererRect(), _destRect,
-		drawOffset, desc.Width, desc.Height);
-	hr = blit ? _letterbox.Clear(d3dDC, frameTex.get(), frameRtv.get(), *blit) : E_BOUNDS;
+	const auto& window = ScalingWindow::Get();
+	auto* context = _frontendResources.GetD3DDC();
+	const bool overlay = !window.Options().isolatedCapture;
+	const auto blit = frame.Plan(window.RendererRect(), _destRect);
+	hr = blit ? frame.Prepare(context, _letterbox, *blit, overlay) : E_BOUNDS;
 	if (FAILED(hr)) {
 		_presenter->CancelFrame();
 		_StopOnRenderFailure("Prepare display update", hr);
@@ -516,8 +508,8 @@ bool Renderer::_FrontendRender(bool waitForGpu) noexcept {
 	}
 
 	uint64_t position = 0;
-	hr = _displayFrames.Read(d3dDC, _frontendSharedTextureMutex.get(), position, [&]() noexcept {
-		blit->Copy(d3dDC, frameTex.get(), _frontendSharedTexture.get());
+	hr = _displayFrames.Read(context, _frontendSharedTextureMutex.get(), position, [&]() noexcept {
+		blit->Copy(context, frame.texture.get(), _frontendSharedTexture.get());
 	});
 	if (hr != S_OK) {
 		_presenter->CancelFrame();
@@ -525,11 +517,11 @@ bool Renderer::_FrontendRender(bool waitForGpu) noexcept {
 		return false;
 	}
 
-	if (!ScalingWindow::Get().Options().isolatedCapture) {
-		ID3D11RenderTargetView* target = frameRtv.get();
-		d3dDC->OMSetRenderTargets(1, &target, nullptr);
-		_overlayDrawer.Draw(2, _stepTimer.GetFPS(), _effectsProfiler.GetTimings(), drawOffset);
-		_cursorDrawer.Draw(frameTex.get(), drawOffset);
+	if (overlay) {
+		ID3D11RenderTargetView* target = frame.view.get();
+		context->OMSetRenderTargets(1, &target, nullptr);
+		_overlayDrawer.Draw(2, _stepTimer.GetFPS(), _effectsProfiler.GetTimings(), frame.offset);
+		_cursorDrawer.Draw(frame.texture.get(), frame.offset);
 	}
 
 	hr = _presenter->EndFrame(waitForGpu);

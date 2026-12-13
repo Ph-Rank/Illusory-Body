@@ -1,5 +1,6 @@
 #pragma once
 #include <dcomp.h>
+#include "DisplayBlit.h"
 
 namespace Magpie {
 
@@ -13,11 +14,7 @@ public:
 
 	// The caller must complete or cancel every successful BeginFrame.
 	// Only S_OK from EndFrame publishes the frame.
-	virtual HRESULT BeginFrame(
-		winrt::com_ptr<ID3D11Texture2D>& frameTex,
-		winrt::com_ptr<ID3D11RenderTargetView>& frameRtv,
-		POINT& drawOffset
-	) noexcept = 0;
+	virtual HRESULT BeginFrame(Graphics::DisplayTarget& frame) noexcept = 0;
 
 	virtual HRESULT EndFrame(bool waitForGpu = false) noexcept = 0;
 	virtual void CancelFrame() noexcept {}

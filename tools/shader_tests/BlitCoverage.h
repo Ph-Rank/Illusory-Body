@@ -84,32 +84,49 @@ inline void CheckPixels(ID3D11Device* device, ID3D11DeviceContext1* context) {
 		desc = {UINT(iw), UINT(ih), 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
 			D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0};
 		Require(SUCCEEDED(device->CreateTexture2D(&desc, &initial, source.put())), "display pattern");
-		for (auto* brush : {&normal, &legacy}) for (int a = 0; a < int(OutputAlignment::COUNT); ++a) {
-			const auto image = AlignOutput(view, {iw, ih}, OutputAlignment(a));
-			auto blit = DisplayBlit::Plan(view, image, {dx, dy}, tw, th);
-			Require(blit.has_value(), "display layout");
-			constexpr FLOAT sentinel[]{1, 0, 1, 1};
-			context->ClearRenderTargetView(viewTarget.get(), sentinel);
-			Require(brush->Clear(context, target.get(), viewTarget.get(), *blit) == S_OK, "fill borders");
-			blit->Copy(context, target.get(), source.get());
-			context->CopyResource(staging.get(), target.get());
-			D3D11_MAPPED_SUBRESOURCE mapped{};
-			Require(SUCCEEDED(context->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mapped)), "map display result");
-			bool valid = true;
-			for (LONG y = 0; y < LONG(th); ++y) {
-				const auto* row = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(mapped.pData) +
-					size_t(y) * mapped.RowPitch);
-				for (LONG x = 0; x < LONG(tw); ++x) {
-					const LONG px = x - dx + view.left, py = y - dy + view.top;
-					uint32_t expected = 0xffff00ffu;
-					if (Inside(view, px, py)) expected = Inside(image, px, py) ?
-						pixels[(py - image.top) * iw + px - image.left] : 0xff000000u;
-					valid &= row[x] == expected;
+		// Try the presenter's cached RTV, an unbound composition texture
+		// and the non-isolated path which needs a view to draw its overlay.
+		for (int mode = 0; mode < 3; ++mode) {
+			for (auto* brush : {&normal, &legacy}) for (int a = 0; a < int(OutputAlignment::COUNT); ++a) {
+				const auto image = AlignOutput(view, {iw, ih}, OutputAlignment(a));
+				Magpie::Graphics::DisplayTarget frame;
+				Require(!frame.Plan(view, image), "a frame without a texture cannot be presented");
+				frame.texture = target;
+				frame.offset = {dx, dy};
+				const bool cached = mode == 0, overlay = mode == 2;
+				if (cached) frame.view = viewTarget;
+				auto blit = frame.Plan(view, image);
+				Require(blit.has_value(), "display layout");
+				constexpr FLOAT sentinel[]{1, 0, 1, 1};
+				context->ClearRenderTargetView(viewTarget.get(), sentinel);
+				context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+				Require(frame.Prepare(context, *brush, *blit, overlay) == S_OK, "prepare display target");
+				Require(bool(frame.view) == (cached || overlay || brush->NeedsView(*blit)), "view lifetime");
+				Require(!cached || frame.view.get() == viewTarget.get(), "lost cached view");
+				D3D11_PRIMITIVE_TOPOLOGY actual{};
+				context->IAGetPrimitiveTopology(&actual);
+				Require(actual == (overlay ? D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP :
+					D3D11_PRIMITIVE_TOPOLOGY_LINELIST), "unexpected pipeline state");
+				blit->Copy(context, target.get(), source.get());
+				context->CopyResource(staging.get(), target.get());
+				D3D11_MAPPED_SUBRESOURCE mapped{};
+				Require(SUCCEEDED(context->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mapped)), "map display result");
+				bool valid = true;
+				for (LONG y = 0; y < LONG(th); ++y) {
+					const auto* row = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(mapped.pData) +
+						size_t(y) * mapped.RowPitch);
+					for (LONG x = 0; x < LONG(tw); ++x) {
+						const LONG px = x - dx + view.left, py = y - dy + view.top;
+						uint32_t expected = 0xffff00ffu;
+						if (Inside(view, px, py)) expected = Inside(image, px, py) ?
+							pixels[(py - image.top) * iw + px - image.left] : 0xff000000u;
+						valid &= row[x] == expected;
+					}
 				}
+				context->Unmap(staging.get(), 0);
+				Require(valid, "display crop, bars or adjacent surface corrupted");
+				verified += uint64_t(tw) * th;
 			}
-			context->Unmap(staging.get(), 0);
-			Require(valid, "display crop, bars or adjacent surface corrupted");
-			verified += uint64_t(tw) * th;
 		}
 	}
 	std::printf("display verified_pixels=%llu\n", static_cast<unsigned long long>(verified));
