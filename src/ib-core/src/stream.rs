@@ -170,8 +170,15 @@ impl Motion {
 
     fn confirm_relative(&self, counts: Point, may_wait: bool) -> Option<Point> {
         let last = self.latest.relative(None);
-        if self.first.is_none() && self.latest.isolated_reversal(last, counts) {
-            return Some(counts);
+        if self.first.is_none() {
+            if self.latest.isolated_reversal(last, counts) {
+                return Some(counts);
+            }
+            if self.received == Some(counts)
+                && let Some(step) = self.latest.perpendicular_step(last, counts)
+            {
+                return Some(step);
+            }
         }
         // The leading report may also look like the whole displacement,
         // especially during a reversal across a game placement. Wait only

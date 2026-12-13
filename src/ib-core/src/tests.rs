@@ -644,6 +644,44 @@ fn an_isolated_crossing_can_cancel_one_axis_while_reversing_the_other() {
 }
 
 #[test]
+fn a_fresh_horizontal_placement_must_not_tilt_a_vertical_hardware_report() {
+    // One full-screen turn while a queued press moved the masked
+    // pointer from (580,441) to (591,441). Preserve all 41 pixels
+    // of enhanced movement even though the mouse reported 23 counts.
+    let down = Point { x: 0, y: 23 };
+    let vertical = Point { x: 0, y: 41 };
+    let tilted = Point { x: 11, y: 41 };
+    let mut sample = Sample {
+        before: Point { x: 580, y: 441 },
+        proposed: Point { x: 591, y: 482 },
+        placements: [Point::default(), Point::default(), Point { x: 591, y: 441 }],
+        valid: 1 << 4,
+        ..Sample::default()
+    };
+    let project = |motion, raw| {
+        let mut s = Stream::default();
+        s.on_motion(at(2), motion);
+        s.on_raw(at(3), raw, false, Edge::default()).position
+    };
+    assert_eq!(project(sample, down), vertical);
+    assert_eq!(project(sample, Point { x: 2, y: 23 }), tilted);
+    assert_eq!(project(sample, Point { x: 0, y: -23 }), tilted);
+    sample.valid = 0;
+    assert_eq!(project(sample, down), tilted);
+    sample.valid = 1 << 4;
+    sample.placements[2].x -= 1;
+    assert_eq!(project(sample, down), tilted);
+    sample.placements[2] = Point { x: 591, y: 440 };
+    assert_eq!(project(sample, down), tilted);
+    sample.placements[2] = Point { x: 580, y: 454 };
+    sample.proposed = Point { x: 551, y: 454 };
+    assert_eq!(
+        project(sample, Point { x: -17, y: 0 }),
+        Point { x: -29, y: 0 }
+    );
+}
+
+#[test]
 fn leading_raw_report_cannot_overwrite_a_later_reversal() {
     let burst = |press: bool| {
         let mut s = Stream::default();

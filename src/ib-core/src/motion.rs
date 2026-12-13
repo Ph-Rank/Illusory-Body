@@ -102,6 +102,19 @@ impl Sample {
                 || (delta.y == 0 && delta.x != 0 && delta.x.signum() == -counts.x.signum()))
     }
 
+    // Only the fresh enhanced-precision origin can explain a movement
+    // perpendicular to a single device report. Require the entire stray
+    // component to equal the placement and leave the moving axis intact.
+    pub fn perpendicular_step(&self, delta: Point, counts: Point) -> Option<Point> {
+        if self.valid & (1 << 4) == 0 || delta.x == 0 || delta.y == 0 {
+            return None;
+        }
+        let other = self.proposed - self.placements[2];
+        let axis_match = (counts.x == 0 && counts.y != 0 && other == Point { x: 0, y: delta.y })
+            || (counts.y == 0 && counts.x != 0 && other == Point { x: delta.x, y: 0 });
+        (axis_match && other.agrees(counts)).then_some(other)
+    }
+
     pub fn relative(&self, counts: Option<Point>) -> Point {
         let mut best = self.proposed - self.before;
         if let Some(raw) = counts
