@@ -2966,9 +2966,16 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		// Moving to a pixel with SetPhysicalCursorPos before sending a
 		// move+edge packet can leave the game with its previous WM_MOUSEMOVE.
 		// Keep real movement in the same native stream as its button edge.
-		// Entry, handoff, wheel and recovery still require a guarded placement.
-		const bool moveWithPacket = point.wasNative && pointerSession.IsNative() && report.localMouse &&
-			opened && !SamePoint(at, current) && projection.Contains(at) &&
+		// After a remote hover the same masked game pixel is still
+		// under the real pointer. Deliver the first local move once.
+		// Placing a separate guard in between can race a hardware
+		// report and leave the game with a stale hover. A press,
+		// wheel or recovery never establishes this handoff.
+		const bool continuingHover = point.intent.kind == RelayAction::Motion && nativeHoverParked &&
+			returning && !restoring && !nativeButton && !tracking && !touchInRange &&
+			SamePoint(current, lastNative) && projection.Contains(current);
+		const bool moveWithPacket = (point.wasNative || continuingHover) && pointerSession.IsNative() &&
+			report.localMouse && opened && !SamePoint(at, current) && projection.Contains(at) &&
 			point.intent.CanCarryMotion() && relay->LocalGameCursorMasked();
 		if (pointerSession.IsNative() && !originalRelease && !SamePoint(at, current) && !moveWithPacket) {
 			PlaceNativeCursor(point);
