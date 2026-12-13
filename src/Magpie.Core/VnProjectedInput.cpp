@@ -167,6 +167,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	InputInjector injector{nullptr};
 	std::unique_ptr<VnPointerRelay> relay;
 	InputCore::ReportInbox relayedInput;
+	bool newRelayInput = false;
 	std::optional<VnPointerRelay::DeliveryRequest> relayDelivery;
 	ULONGLONG relayPressReady = 0;
 	std::optional<VnPointerRelay::PointerReturn> relayPointerReturn;
@@ -1456,7 +1457,16 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		POINT actual{};
 		if (!GetPhysicalCursorPos(&actual) || hardware != relay->HardwareSequence()) return;
 		POINT target = *displayed;
-		if (!SamePoint(actual, *mapped)) {
+		// Stopping between a mouse report and its game delivery may leave
+		// the system at the last committed pixel. Require both endpoints
+		// to match this very same projection before restoring the artwork.
+		const auto latest = pointerSession.IsNative() && nativeHoverParked &&
+			!unroutedLocalMotion && relay->LocalGameCursorMasked() ?
+			LocalImagePoint(projection) : std::nullopt;
+		const auto previous = projection.ToGame(lastVisual);
+		const bool ahead = latest && SamePoint(*latest, *displayed) && previous &&
+			SamePoint(*previous, lastNative) && SamePoint(actual, lastNative);
+		if (!ahead && !SamePoint(actual, *mapped)) {
 			if (!unroutedLocalMotion || unroutedLocalMotion->hardwareSequence != hardware ||
 				!SamePoint(unroutedLocalMotion->native, *mapped) || !SamePoint(unroutedLocalMotion->actual, actual)) return;
 			target.x += actual.x - mapped->x;
@@ -2155,6 +2165,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		}
 		while (relay->Read(report)) {
 			if (report.physicalSequence != revision || report.layout != layout) continue;
+			newRelayInput = true;
 			if (!relayedInput.Push(report, touchPosition && touchPosition->outsideEntry)) {
 				Cancel();
 				while (relay->Read(report)) {}
@@ -2486,11 +2497,37 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		return true;
 	}
 
+	// The local picture and game have independent clocks. A slow release
+	// must not replay the entire mouse trail to the viewer. Only the
+	// excluded cursor image can lead. Placement, hit testing, stationary
+	// samples and button acknowledgements still use lastNative/lastVisual.
+	std::optional<POINT> LocalImagePoint(const VnProjection& projection) const noexcept {
+		const auto newest = relayedInput.LatestLocalPoint();
+		if (!newest || !projection.Contains(*newest) ||
+			!relay->MatchesProjection(relayedInput.front(), projection) ||
+			ScalingWindow::Get().PlayerToolbarCanRevealAt(*newest, projection.picture)) return {};
+		return newest;
+	}
+
+	void UpdateLocalImage() {
+		if (!std::exchange(newRelayInput, false) || relayedInput.empty() || !hasDisplayPointer ||
+			!pointerSession.IsNative() || !nativeHoverParked || !relay->LocalGameCursorMasked() ||
+			(!relayDelivery && !pointerSession.Draining()) || !pending.empty() || tracking || restoring || !RelayAllowed()) return;
+		const auto newest = LocalImagePoint(ScalingWindow::Get().InputProjection());
+		if (!newest) return;
+		const auto before = cancellation;
+		const bool shown = displayedPointer.Move(*newest);
+		CheckCancellation(before);
+		hasDisplayPointer = shown;
+	}
+
 	// Retire desktop work before reading a new report. A pending delivery
 	// owns the only slot. A queued report stays immutable through hit testing.
 	bool AdvanceRelay() {
 		if (FinishRelayTakeover() || AwaitCursorReturn() ||
-			SettleRetiredPointer() || RestoreLocalCursorImage() || AwaitInputReceipt() == RelayStep::Stop) return true;
+			SettleRetiredPointer() || RestoreLocalCursorImage()) return true;
+		UpdateLocalImage();
+		if (AwaitInputReceipt() == RelayStep::Stop) return true;
 		const bool canDrainTap = pointerSession.IsNative() && !pointerSession.Pressed() && !nativeButton &&
 			relay->LocalGameCursorMasked();
 		if (DrainRelay(canDrainTap)) return true;
@@ -2758,7 +2795,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		if (!GetPhysicalCursorPos(&current)) { Cancel(); return; }
 		const bool previousLocal = pointerSession.IsLocal();
 		const bool wasNative = pointerSession.IsNative();
-		if (!SelectRelayOwner(report, wasNative, previousLocal)) return;
+		if (!SelectRelayOwner(report, projection, wasNative, previousLocal)) return;
 		if (!relayedInput.Current(front)) AbandonRelayReport();
 		const DWORD held = nativeButton && pointerSession.Pressed() ?
 			DWORD(MAKELONG(ButtonMessage(nativeButton->down), nativeButton->data)) : 0;
@@ -2785,7 +2822,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		}
 	}
 
-	bool SelectRelayOwner(const VnPointerRelay::Report& report, bool wasNative, bool previousLocal) {
+	bool SelectRelayOwner(const VnPointerRelay::Report& report, const VnProjection& projection, bool wasNative, bool previousLocal) {
 		const bool useNative = report.localMouse &&
 			(wasNative || (!pointerSession.Pressed() && relay->LocalGameCursorMasked()));
 		if (!pointerSession.Select(report.localMouse, useNative)) {
@@ -2795,11 +2832,13 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		if (report.localMouse) {
 			touchCursorHidden = false;
 			softwareHover.reset();
+			const auto at = useNative && wasNative && relay->LocalGameCursorMasked() ?
+				LocalImagePoint(projection).value_or(report.position) : report.position;
 			if (!previousLocal || !hasDisplayPointer) {
 				const auto shape = cursorKnown ? pictureCursor.get() : LoadCursorW(nullptr, IDC_ARROW);
-				hasDisplayPointer = shape && displayedPointer.Show(window, shape, report.position);
+				hasDisplayPointer = shape && displayedPointer.Show(window, shape, at);
 			} else {
-				hasDisplayPointer = displayedPointer.Move(report.position);
+				hasDisplayPointer = displayedPointer.Move(at);
 			}
 		} else if (previousLocal) {
 			localPressHits.Clear();
@@ -3699,6 +3738,9 @@ bool VnProjectedInput::BlocksToolbarHover() const noexcept {
 std::optional<POINT> VnProjectedInput::DisplayPosition() const noexcept {
 	const auto& active = _session;
 	if (active && !active->outsideWindow && (active->hasDisplayPointer || (active->returning && active->touchInRange))) {
+		if (active->hasDisplayPointer && active->pointerSession.IsNative() && !active->relayedInput.empty()) {
+			if (const auto point = active->displayedPointer.Position()) return point;
+		}
 		return active->lastVisual;
 	}
 	return std::nullopt;

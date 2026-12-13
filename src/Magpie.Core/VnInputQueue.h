@@ -137,6 +137,20 @@ public:
 		return TimingAt(0, allowTap);
 	}
 
+	// Only cursor artwork may use the newest sample in this run. The
+	// command consumer always reads the front, even when the display is
+	// several clicks ahead. A direct hardware edge or wheel is a barrier.
+	std::optional<POINT> LatestLocalPoint() const noexcept {
+		std::optional<POINT> point;
+		for (size_t i = 0; i < _size; ++i) {
+			const auto& report = At(i);
+			if (!report.localMouse || report.originalButton || !SameRoute(report, front())) break;
+			if (report.message != WM_MOUSEMOVE && !FindButtonTransition(report.message, HIWORD(report.data))) break;
+			point = report.position;
+		}
+		return point;
+	}
+
 	// Pressure comes from complete gestures in the same local run. A single
 	// late press, a drag, or an old hover cannot rush the previous release.
 	uint32_t QueuedTaps() const noexcept {

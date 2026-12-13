@@ -31,6 +31,39 @@ Report Event(UINT message, LONG n) {
 		.enqueuedAt = ULONGLONG(n), .localMouse = true, .unroutedHardwareSequence = 1 };
 }
 
+void TestLocalDisplay() {
+	ReportInbox queue;
+	Check(!queue.LatestLocalPoint(), "empty display");
+	for (int i=0; i<100; ++i) {
+		Check(queue.Push(Event(WM_MOUSEMOVE, i), false), "wrap display");
+		queue.pop_front();
+	}
+	const auto first = Event(WM_LBUTTONDOWN, 20);
+	const auto next = Event(WM_MOUSEMOVE, 40);
+	for (int barrier=0; barrier<7; ++barrier) {
+		queue.clear();
+		auto changed = Event(WM_MOUSEMOVE, 50);
+		switch (barrier) {
+		case 0: changed.localMouse = false; break;
+		case 1: changed.originalButton = true; changed.message = WM_LBUTTONDOWN; break;
+		case 2: ++changed.layout; break;
+		case 3: ++changed.physicalSequence; break;
+		case 4: ++changed.unroutedHardwareSequence; break;
+		case 5: changed.message = WM_MOUSELEAVE; break;
+		case 6: changed.message = WM_MOUSEWHEEL; break;
+		}
+		Check(queue.Push(first,false), "enqueue visible press");
+		const auto head = queue.Peek();
+		Check(queue.Push(Event(WM_LBUTTONUP,20),false) && queue.Push(next,false) &&
+			queue.Push(Event(WM_RBUTTONDOWN,40),false) && queue.Push(changed,false) &&
+			queue.Push(Event(WM_LBUTTONUP,60),false), "queue display barrier");
+		const auto image = queue.LatestLocalPoint();
+		Check(image && image->x == 40 && image->y == -40, "artwork observes only its own local run");
+		Check(head && head->report.position.x == 20 && queue.Consume(*head) &&
+			queue.front().message == WM_LBUTTONUP && queue.front().position.x == 20, "artwork cannot retarget a press");
+	}
+}
+
 void TestPointerHandoff() {
 	using D = HandoffDecision;
 	constexpr uint64_t base = 1ull << 36;
@@ -950,6 +983,7 @@ void TestInputCore() {
 	TestPlayback();
 	TestFeedback();
 	TestPressHits();
+	TestLocalDisplay();
 	TestPointerHandoff();
 	RelaySession pointer;
 	Check(!pointer.IsLocal() && !pointer.Hovering() && !pointer.Pressed(), "idle input adapter");
