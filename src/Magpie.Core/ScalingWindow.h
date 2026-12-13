@@ -73,6 +73,7 @@ public:
 	}
 
 	VnProjection InputProjection() const noexcept;
+	std::optional<LRESULT> HandlePlayerPointer(HWND receiver, UINT message, WPARAM wParam) noexcept;
 
 	class Renderer& Renderer() noexcept {
 		return *_renderer;
@@ -196,7 +197,6 @@ private:
 	void _UsePlayerPicture(const RECT& picture, bool touch = false) noexcept;
 	void _RevealPlayerToolbarForHover(POINT point) noexcept;
 	bool _HandleProjectedMouse(UINT message, WPARAM wParam, LPARAM lParam) noexcept;
-	std::optional<LRESULT> _HandlePlayerPointer(UINT message, WPARAM wParam) noexcept;
 	void _BeginPlayerDrag(int handle, const POINTER_INFO* contact = nullptr) noexcept;
 	void _UpdatePlayerDrag(bool released, const POINT* position = nullptr) noexcept;
 	void _HandleGripPointer(UINT message, UINT32 id, bool onGrip) noexcept;

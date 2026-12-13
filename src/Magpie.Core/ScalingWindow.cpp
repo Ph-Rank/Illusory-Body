@@ -693,7 +693,7 @@ LRESULT ScalingWindow::_MessageHandler(UINT msg, WPARAM wParam, LPARAM lParam) n
 			msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) && _HandleProjectedMouse(msg,wParam,lParam)) return 0;
 		if (_pictureTouch.IsPromotedMouse(msg)) return 0;
 		if (msg >= WM_POINTERUPDATE && msg <= WM_POINTERHWHEEL) {
-			if (const auto reply = _HandlePlayerPointer(msg, wParam)) return *reply;
+			if (const auto reply = HandlePlayerPointer(Handle(), msg, wParam)) return *reply;
 		}
 		if (_playerDrag) {
 			if (msg == WM_CANCELMODE || (msg == WM_CAPTURECHANGED && !_playerDrag->pointer)) _EndPlayerDrag();
@@ -2971,8 +2971,22 @@ bool ScalingWindow::_HandleProjectedMouse(UINT msg, WPARAM wp, LPARAM lp) noexce
 	return _projectedInput.Handle(Handle(),msg,wp,lp);
 }
 
-std::optional<LRESULT> ScalingWindow::_HandlePlayerPointer(UINT message, WPARAM wParam) noexcept {
+std::optional<LRESULT> ScalingWindow::HandlePlayerPointer(HWND receiver, UINT message, WPARAM wParam) noexcept {
 	if (message == WM_POINTERACTIVATE) return PA_NOACTIVATE;
+	if (receiver != Handle()) {
+		// The transparent surface can own a real contact while the mouse
+		// is parked at a game pixel. Leave out-of-contact positioning to
+		// Windows. Only the owner of a down can complete the tap.
+		if (message == WM_CANCELMODE) {
+			_pictureTouch.Clear();
+			return std::nullopt;
+		}
+		const auto id = GET_POINTERID_WPARAM(wParam);
+		if (message == WM_POINTERDOWN) {
+			POINTER_INPUT_TYPE type{};
+			if (!GetPointerType(id, &type) || (type != PT_TOUCH && type != PT_PEN)) return std::nullopt;
+		} else if (!_pictureTouch.Tracks(id)) return std::nullopt;
+	}
 	RECT picture{};
 	VnTapTarget target{};
 	if ((message == WM_POINTERDOWN || _pictureTouch.PressedWindow()) && !_isFirstFrame && _renderer && _CanShowGameOverlay()) {
@@ -2986,16 +3000,16 @@ std::optional<LRESULT> ScalingWindow::_HandlePlayerPointer(UINT message, WPARAM 
 		}
 	}
 	POINT at{};
-	const auto result = _pictureTouch.Update(Handle(), message, wParam, _currentDpi, picture, at, target);
+	const auto result = _pictureTouch.Update(receiver, message, wParam, _currentDpi, picture, at, target);
 	if (result == VnPointerTap::Result::Unhandled) return std::nullopt;
 	if (message == WM_POINTERDOWN) {
-		if (_pictureTouch.PressedWindow()) _projectedInput.TouchStarted(Handle());
+		if (_pictureTouch.PressedWindow()) _projectedInput.TouchStarted(receiver);
 		if (_playerDrag && _playerDrag->pointer && _playerDrag->pointer != GET_POINTERID_WPARAM(wParam)) _EndPlayerDrag();
 		_projectionPress = 0;
 		if (_pendingTouchAction) SendMessageW(Handle(), VnPlayerToolbar::TouchCommandMessage, 0, 0);
 	}
 	if (result == VnPointerTap::Result::Tapped && !_playerToolbar.RevealAt(at, picture, true)) {
-		if (_projectedInput.Available()) _projectedInput.ContactTap(Handle(), GET_POINTERID_WPARAM(wParam));
+		if (_projectedInput.Available()) _projectedInput.ContactTap(receiver, GET_POINTERID_WPARAM(wParam));
 		else _UsePlayerPicture(picture, true);
 	}
 	return 0;

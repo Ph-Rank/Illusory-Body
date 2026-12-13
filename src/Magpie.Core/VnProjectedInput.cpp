@@ -558,7 +558,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	}
 	void TouchStarted(HWND receiver) noexcept {
 		INPUT_MESSAGE_SOURCE origin{};
-		if (canceling || detached || receiver != window || !Current() ||
+		if (canceling || detached || (receiver != window && receiver != guard.get()) || !Current() ||
 			!GetCurrentInputMessageSource(&origin) || origin.deviceType != IMDT_TOUCH) return;
 		HideTouchCursor();
 	}
@@ -1161,8 +1161,11 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			return TRUE;
 		}
 		if (msg == WM_ERASEBKGND) return 1;
-		if (((msg >= WM_POINTERUPDATE && msg <= WM_POINTERHWHEEL) || msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) &&
-			active->Handle(h,msg,wp,lp)) return 0;
+		const bool pointer = msg >= WM_POINTERUPDATE && msg <= WM_POINTERHWHEEL;
+		if ((pointer || msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) && active->Handle(h,msg,wp,lp)) return 0;
+		if (pointer || msg == WM_CANCELMODE) {
+			if (auto result = ScalingWindow::Get().HandlePlayerPointer(h, msg, wp)) return *result;
+		}
 		return DefWindowProcW(h,msg,wp,lp);
 	}
 	static bool MatchesRelativeMotion(POINT delta, const RAWMOUSE& mouse) noexcept {

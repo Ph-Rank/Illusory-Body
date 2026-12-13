@@ -28,6 +28,9 @@ public:
 	enum class Result { Unhandled, Consumed, Tapped };
 
 	void Clear() noexcept { _active.clear(); _tap.reset(); }
+	bool Tracks(UINT32 id) const noexcept {
+		return std::find(_active.begin(), _active.end(), id) != _active.end();
+	}
 	HWND PressedWindow() const noexcept { return _tap ? _tap->window : nullptr; }
 	bool IsPromotedMouse(UINT message) const noexcept {
 		if (message < WM_MOUSEFIRST || message > WM_MOUSELAST || GetTickCount64() - _lastContact > 400) return false;
@@ -61,7 +64,7 @@ public:
 			_tap.reset();
 			if (valid && _active.empty() && (info.pointerFlags & POINTER_FLAG_PRIMARY) &&
 				(info.pointerFlags & POINTER_FLAG_FIRSTBUTTON)) _tap = Contact{window, id, info.ptPixelLocation, hitBounds, target};
-			if (std::find(_active.begin(), _active.end(), id) == _active.end()) _active.push_back(id);
+			if (!Tracks(id)) _active.push_back(id);
 			return Result::Consumed;
 		}
 		if (!valid || _tap->window != window || _tap->target.viewport != target.viewport ||
