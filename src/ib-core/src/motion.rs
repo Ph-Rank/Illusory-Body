@@ -63,6 +63,16 @@ pub struct Sample {
 }
 
 impl Sample {
+    /// Offset between the projected displacement and a second validated
+    /// origin. Only the adapter's linear-device slot can prove a whole batch.
+    pub fn linear_offset(&self, displacement: Point) -> Point {
+        if self.valid & (1 << 3) != 0 {
+            (self.proposed - self.placements[2]) - displacement
+        } else {
+            Point::default()
+        }
+    }
+
     pub fn relative(&self, counts: Option<Point>) -> Point {
         let mut best = self.proposed - self.before;
         // The hook may observe either side of a just committed game warp.

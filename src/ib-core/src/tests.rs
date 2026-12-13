@@ -423,3 +423,58 @@ fn delayed_press_is_bounded_ordered_and_cancelled_with_its_epoch() {
         assert_eq!(next.position.x, if variant == 1 { 3 } else { 0 });
     }
 }
+
+#[test]
+fn merged_motion_accepts_only_the_proved_placement_once() {
+    let raw = Point { x: 8, y: 2 };
+    let warp = Point { x: 5, y: 2 };
+    let plain = Sample {
+        proposed: L.physical + raw,
+        before: L.physical,
+        ..Sample::default()
+    };
+    let crossed = Sample {
+        before: L.physical + warp,
+        placements: [Point::default(), Point::default(), L.physical],
+        valid: 1 << 3,
+        ..plain
+    };
+    let sum = raw + raw + raw;
+    for i in 0..3 {
+        let mut stream = Stream::default();
+        for j in 0..3 {
+            stream.on_motion(at(1 + j), if i == j { crossed } else { plain });
+        }
+        assert_eq!(stream.deadline(), at(1).now + 8);
+        let press = stream.on_button(at(4), L, ButtonOrder::Press);
+        assert_eq!(press.route, Route::Consumed);
+        let result = stream.on_raw(at(4), sum, false, Edge::default());
+        assert_eq!(result.position, sum);
+        assert_eq!(result.prior_edge, L);
+        assert_empty(stream.on_raw(at(5), sum, false, Edge::default()));
+    }
+    for y in [4, 5, 7] {
+        let mut stream = Stream::default();
+        for sample in [plain, crossed, plain] {
+            stream.on_motion(at(1), sample);
+        }
+        let result = stream.on_raw(at(2), Point { x: sum.x, y }, false, Edge::default());
+        assert_eq!(result.position, sum - warp);
+    }
+
+    // A real reversal can cancel a placement-sized move. If raw already
+    // proves the sum, a last-event-only correction would count it twice.
+    let mut stream = Stream::default();
+    stream.on_motion(
+        at(1),
+        Sample {
+            proposed: L.physical + warp,
+            ..plain
+        },
+    );
+    stream.on_motion(at(2), crossed);
+    assert_eq!(
+        stream.on_raw(at(2), raw, false, Edge::default()).position,
+        raw
+    );
+}

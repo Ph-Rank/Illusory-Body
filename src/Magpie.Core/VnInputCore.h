@@ -72,7 +72,7 @@ static_assert(offsetof(Commands, position) == 16 && offsetof(Commands, before) =
 static_assert(offsetof(Commands, time) == 32 && offsetof(Commands, priorEdge) == 36);
 
 namespace Detail {
-struct alignas(8) Storage { std::byte data[128]; };
+struct alignas(8) Storage { std::byte data[136]; };
 extern "C" {
     void ib_mouse_init(Storage&) noexcept;
     Commands ib_mouse_motion(Storage&, Stamp, const Sample&) noexcept;

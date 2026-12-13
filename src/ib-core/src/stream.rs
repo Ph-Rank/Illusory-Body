@@ -16,7 +16,7 @@ pub struct Epoch {
     pub unrouted: u32,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct Edge {
     pub message: u32,
@@ -74,7 +74,25 @@ struct Motion {
     time: u32,
     deadline: u64,
     delta: Point,
+    crossing: Point,
     confirmed_absolute: Option<bool>,
+}
+
+impl Motion {
+    fn confirm_relative(&self, counts: Point) -> Point {
+        // Windows may combine multiple raw moves. A game placement can
+        // race the first, a middle, or the last hook event. Correct at
+        // most one crossing, and only on an exact two-axis match. Never
+        // add a placement to a batch which is already correct.
+        let last = self.latest.relative(None);
+        if counts == self.delta
+            || counts == self.delta + self.crossing
+            || counts == self.delta + self.latest.linear_offset(last)
+        {
+            return counts;
+        }
+        self.delta + (self.latest.relative(Some(counts)) - last)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -161,8 +179,12 @@ impl Stream {
             time: stamp.time,
             deadline: stamp.now.saturating_add(MOTION_WAIT_MS),
             delta: Point::default(),
+            crossing: Point::default(),
             confirmed_absolute: None,
         });
+        if motion.crossing == Point::default() {
+            motion.crossing = sample.linear_offset(delta);
+        }
         motion.latest = sample;
         motion.time = stamp.time;
         motion.delta = motion.delta + delta;
@@ -241,8 +263,9 @@ impl Stream {
             // held behind a raw-first release. Correct that sample only once.
             if m.confirmed_absolute.is_none() {
                 if !absolute {
-                    m.delta = m.delta + (m.latest.relative(Some(value)) - m.latest.relative(None));
+                    m.delta = m.confirm_relative(value);
                 }
+                m.crossing = Point::default();
                 m.confirmed_absolute = Some(absolute);
                 self.last_absolute = absolute;
             }
