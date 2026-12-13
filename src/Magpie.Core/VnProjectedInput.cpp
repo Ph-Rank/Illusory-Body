@@ -4,6 +4,7 @@
 #include "VnPointerImage.h"
 #include "VnPointerRelay.h"
 #include "VnInputCore.h"
+#include "VnContactPath.h"
 #include "VnRelayIntent.h"
 #include "VnRelaySession.h"
 #include "VnReleaseProgress.h"
@@ -24,7 +25,6 @@ using namespace winrt::Windows::UI::Input::Preview::Injection;
 using InputCore::HandoffDecision;
 using Mouse = InjectedInputMouseOptions;
 constexpr wchar_t SurfaceClass[] = L"VN_Upscaler_PointerSurface";
-constexpr size_t MaxPath = 32;
 constexpr size_t MaxPending = 16;
 constexpr ULONGLONG PositionTimeout = 100;
 constexpr ULONGLONG RelayDeliveryTimeout = 35;
@@ -103,7 +103,7 @@ struct Gesture {
 	HWND viewport{};
 	HWND initialControl{};
 	Button button{};
-	std::vector<POINT> points;
+	InputCore::ContactPath points;
 	POINT release{};
 	Mouse wheel = Mouse::None;
 	int wheelDelta = 0;
@@ -114,34 +114,6 @@ struct Gesture {
 	bool hardwareWheel = false, wheelAwaitedDevice = false, wheelCursorRenewed = false;
 	bool nativePositionRetried = false, sdlSampleAttempted = false;
 	std::optional<SdlMouseSample> sdlMouseSample;
-	void Add(POINT at) {
-		if (!points.empty() && SamePoint(points.back(), at)) return;
-		// Preserve intermediate samples on long sliders as well as turns.
-		if (points.size() >= 2) {
-			const POINT a = points[points.size()-2], b = points.back();
-			const int64_t x1 = int64_t(b.x)-a.x, y1 = int64_t(b.y)-a.y;
-			const int64_t x2 = int64_t(at.x)-b.x, y2 = int64_t(at.y)-b.y;
-			if (x1*y2 == y1*x2 && x1*x2+y1*y2 >= 0 &&
-				std::max(std::abs(int64_t(at.x)-a.x),std::abs(int64_t(at.y)-a.y)) < 24) {
-				points.back() = at;
-				return;
-			}
-		}
-		if (points.size() == MaxPath) {
-			// Drop the least significant interior bend, measured in source pixels.
-			size_t least = 1;
-			int64_t area = INT64_MAX;
-			int64_t span = INT64_MAX;
-			for (size_t i = 1; i+1 < points.size(); ++i) {
-				const auto a = points[i-1], b = points[i], c = points[i+1];
-				const auto bend = std::abs((int64_t(b.x)-a.x)*(int64_t(c.y)-a.y) - (int64_t(b.y)-a.y)*(int64_t(c.x)-a.x));
-				const auto length = std::max(std::abs(int64_t(c.x)-a.x),std::abs(int64_t(c.y)-a.y));
-				if (bend < area || (bend == area && length < span)) { area = bend; span = length; least = i; }
-			}
-			points.erase(points.begin()+least);
-		}
-		points.push_back(at);
-	}
 };
 
 // Stay within the first half of the pixel so both truncation and nearest-pixel
@@ -2021,7 +1993,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		}
 		if (message == WM_POINTERUP || (message==WM_POINTERUPDATE && changed && !IsDown(info.ButtonChangeType))) {
 			if (!changed || changed->down != tracking->button.down) return true;
-			tracking->Add(*mapped);
+			tracking->points.Append(*mapped);
 			tracking->release = at;
 			tracking->contactTime = info.dwTime - tracking->pressedAt;
 			const bool atSoftwareHover = softwareHover && softwareHover->continuous && SamePoint(at,softwareHover->point);
@@ -2037,7 +2009,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			Schedule(1);
 		} else if (message == WM_POINTERUPDATE) {
 			if (info.historyCount > 1 && !stationaryOnGuard) {
-				std::array<POINTER_INFO,MaxPath> history;
+				std::array<POINTER_INFO,InputCore::ContactPath::Capacity> history;
 				UINT32 count = UINT32(history.size());
 				if (GetPointerInfoHistory(id,&count,history.data())) {
 					// Windows lists coalesced input newest first; element zero is
@@ -2046,11 +2018,11 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 						const auto& sample = history[i-1];
 						if (sample.pointerId != id || sample.hwndTarget != receiver || sample.sourceDevice != info.sourceDevice ||
 							!(sample.pointerFlags & POINTER_FLAG_INCONTACT) || (sample.pointerFlags & POINTER_FLAG_CANCELED)) continue;
-						if (auto native = StreamingGeometry::MapPoint(sample.ptPixelLocation,picture,client,true)) tracking->Add(*native);
+						if (auto native = StreamingGeometry::MapPoint(sample.ptPixelLocation,picture,client,true)) tracking->points.Append(*native);
 					}
 				}
 			}
-			tracking->Add(*mapped);
+			tracking->points.Append(*mapped);
 		}
 		return true;
 	}
@@ -3181,7 +3153,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		// Deliver the last drag coordinate while the button is still held;
 		// sliders and streamed hosts may commit their selection on that move.
 		const size_t last = action.points.size();
-		const POINT at = action.points[std::min(next,action.points.size()-1)];
+		const POINT at = action.points.AtOrLast(next);
 		bool sdlWheelPrimed = false;
 		if (action.wheel != Mouse::None) {
 			if (sdlMouse && positionSamples && touchInRange && !moonlightReceiver) {

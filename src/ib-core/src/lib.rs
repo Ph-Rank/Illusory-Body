@@ -4,6 +4,7 @@
 //! first use and borrows it exclusively for the duration of each call.
 #![no_std]
 
+mod contact;
 mod handoff;
 mod motion;
 mod playback;
@@ -36,10 +37,16 @@ const _: () = {
             && !needs_drop::<relay::Session>()
     );
     assert!(size_of::<relay::View>() == 4 && align_of::<relay::View>() == 1);
+    assert!(size_of::<contact::Path>() == 260 && align_of::<contact::Path>() == 4);
     assert!(size_of::<Stream>() <= 128 && align_of::<Stream>() <= 8 && !needs_drop::<Stream>());
     assert!(size_of::<Stamp>() == 24 && size_of::<Sample>() == 44);
     assert!(size_of::<Commands>() == 56 && size_of::<Edge>() == 16);
 };
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ib_contact_append(path: &mut contact::Path, point: Point) {
+    path.append(point);
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ib_mouse_init(storage: &mut MaybeUninit<Stream>) {

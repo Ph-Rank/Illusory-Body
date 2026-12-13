@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "VnInputCore.h"
+#include "VnContactPath.h"
 #include "VnRelaySession.h"
 #include "VnReleaseProgress.h"
 #include <chrono>
@@ -62,6 +63,18 @@ void TestLocalDisplay() {
 		Check(head && head->report.position.x == 20 && queue.Consume(*head) &&
 			queue.front().message == WM_LBUTTONUP && queue.front().position.x == 20, "artwork cannot retarget a press");
 	}
+}
+
+void TestContactPath() {
+	ContactPath path({ -91, -17 });
+	path.Append({ -91, -17 });
+	path.Append({ -90, -14 });
+	const auto copy = path;
+	path.Append({ -89, -11 });
+	Check(path.size() == 2 && path.AtOrLast(1).y == -11 && copy.AtOrLast(1).y == -14, "gesture owns its path");
+	for (LONG i = 0; i < 512; ++i) path.Append({ i, 35 * (i & 1) });
+	Check(path.size() == 32 && path.front().x == -91 && path.AtOrLast(31).x == 511 &&
+		path.AtOrLast(32).y == 35, "first down and last drag point survive pressure");
 }
 
 void TestPointerHandoff() {
@@ -984,6 +997,7 @@ void TestInputCore() {
 	TestFeedback();
 	TestPressHits();
 	TestLocalDisplay();
+	TestContactPath();
 	TestPointerHandoff();
 	RelaySession pointer;
 	Check(!pointer.IsLocal() && !pointer.Hovering() && !pointer.Pressed(), "idle input adapter");

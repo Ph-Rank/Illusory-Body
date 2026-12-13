@@ -70,6 +70,7 @@
     <ClInclude Include="VnReleaseProgress.h" />
     <ClInclude Include="VnPointerHandoff.h" />
     <ClInclude Include="VnPressHits.h" />
+    <ClInclude Include="VnContactPath.h" />
     <ClInclude Include="VnInputQueue.h" />
     <ClInclude Include="VnRelayIntent.h" />
     <ClInclude Include="VnRelayViews.h" />
