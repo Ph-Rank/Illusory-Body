@@ -8,9 +8,14 @@ RWTexture2DArray<float> mask : register(u0);
 groupshared float values[16][38];
 groupshared uint colors[16][38];
 groupshared uint2 rowInk[16];
-groupshared float2 rowRange[16];
-groupshared uint2 rowPalette[16];
+// Two lanes visit the even and odd columns of each 32-pixel row.
+// Combine their votes before evaluating whole-stroke connectivity.
+groupshared float2 rowRange[32];
+groupshared uint2 rowPalette[32];
 groupshared float2 cellRange;
+groupshared uint4 partialCounts[32];
+groupshared uint2 partialInk[32];
+groupshared uint partialHigh[32];
 groupshared uint2 cellColors;
 groupshared uint paletteKey;
 groupshared uint highColorRows[16];
@@ -119,14 +124,15 @@ void main(uint3 cell : SV_GroupID, uint lane : SV_GroupIndex) {
 		colors[row][column] = (rgb.r << 16) | (rgb.g << 8) | rgb.b;
 	}
 	GroupMemoryBarrierWithGroupSync();
-	if (lane < 16) {
+	if (lane < 32) {
+		uint row = lane / 2;
 		float2 range = float2(1, 0);
 		uint2 palette = uint2(0xffffff, 0);
-		[unroll] for (uint x = 0; x < 32; ++x) {
-			bool inside = x < uint(valid.x) && lane < uint(valid.y);
-			float center = values[lane][x + 3];
+		[unroll] for (uint x = lane % 2; x < 32; x += 2) {
+			bool inside = x < uint(valid.x) && row < uint(valid.y);
+			float center = values[row][x + 3];
 			range = float2(min(range.x, inside ? center : 1), max(range.y, inside ? center : 0));
-			uint packed = colors[lane][x + 3];
+			uint packed = colors[row][x + 3];
 			palette = uint2(min(palette.x, inside ? packed : 0xffffffu), max(palette.y, inside ? packed : 0u));
 		}
 		rowRange[lane] = range;
@@ -137,7 +143,7 @@ void main(uint3 cell : SV_GroupID, uint lane : SV_GroupIndex) {
 	if (lane == 0) {
 		float2 range = rowRange[0];
 		uint2 palette = rowPalette[0];
-		[unroll] for (uint y = 1; y < 16; ++y) {
+		[unroll] for (uint y = 1; y < 32; ++y) {
 			range = float2(min(range.x, rowRange[y].x), max(range.y, rowRange[y].y));
 			palette = uint2(min(palette.x, rowPalette[y].x), max(palette.y, rowPalette[y].y));
 		}
@@ -159,16 +165,21 @@ void main(uint3 cell : SV_GroupID, uint lane : SV_GroupIndex) {
 		}
 	}
 	GroupMemoryBarrierWithGroupSync();
-	if (lane < 16) {
-		float span = cellRange.y - cellRange.x;
+	// Low contrast can still be valid for horizontal native text.
+	// Palette fragments above already have a unit range. Suppress
+	// arithmetic only, so every thread still reaches the group barrier.
+	float span = cellRange.y - cellRange.x;
+	bool candidate = scheduled && all(valid > 0) && (span > 0.38 || (nativeSize && !vertical));
+	[branch] if (candidate && lane < 32) {
+		uint row = lane / 2;
 		uint4 ends = 0;
 		uint2 bits = 0;
 		uint highColor = 0;
-		[unroll] for (uint x = 0; x < 32; ++x) {
-			bool inside = x < uint(valid.x) && lane < uint(valid.y);
-			float v = values[lane][x + 3];
-			float left = values[lane][x], right = values[lane][x + 6];
-			float narrowLeft = values[lane][x + 1], narrowRight = values[lane][x + 5];
+		[unroll] for (uint x = lane % 2; x < 32; x += 2) {
+			bool inside = x < uint(valid.x) && row < uint(valid.y);
+			float v = values[row][x + 3];
+			float left = values[row][x], right = values[row][x + 6];
+			float narrowLeft = values[row][x + 1], narrowRight = values[row][x + 5];
 			float bright = v - max(min(left, narrowLeft), min(right, narrowRight));
 			float dark = min(max(left, narrowLeft), max(right, narrowRight)) - v;
 			if (inside && bright > 0.14 && v > 0.46) bits.x |= 1u << x;
@@ -181,14 +192,29 @@ void main(uint3 cell : SV_GroupID, uint lane : SV_GroupIndex) {
 				ends.w += inside && v >= cellRange.y - 1.5 / 255.0;
 			}
 		}
-		endpointCounts[lane] = ends;
-		rowInk[lane] = bits;
-		highColorRows[lane] = highColor;
+		partialCounts[lane] = ends;
+		partialInk[lane] = bits;
+		partialHigh[lane] = highColor;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	[branch] if (candidate && lane < 16) {
+		uint4 counts = 0;
+		uint2 ink = 0;
+		uint high = 0;
+		[unroll] for (uint j = 0; j < 2; ++j) {
+			uint index = lane * 2 + j;
+			counts += partialCounts[index];
+			ink |= partialInk[index];
+			high |= partialHigh[index];
+		}
+		endpointCounts[lane] = counts;
+		rowInk[lane] = ink;
+		highColorRows[lane] = high;
 	}
 	GroupMemoryBarrierWithGroupSync();
 	if (lane == 0) {
 		if (!scheduled) return;
-		if (any(valid == 0)) {
+		if (!candidate) {
 			mask[cell] = 0;
 			return;
 		}
