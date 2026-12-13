@@ -1236,11 +1236,18 @@ struct Broker {
 			if (!lastLocal || !state.localGameCursorMasked || request.physicalSequence != state.physical ||
 				(target != view->guard && !OwnsGameWindow(target)) || WindowFromPoint(request.target) != target)
 				return Result::Outside;
-			nativePlacement.reset();
+			// Once the picture takes over, the first placement can race an
+			// already proposed physical move just like a native move packet.
+			// Publish both endpoints before entering the reentrant API. The
+			// linear device sample must confirm the displaced origin exactly.
+			nativePlacement = InputCore::NativePlacement{
+				LocalStamp(request.layout, DWORD(now)), request.observed, request.target};
 			localPlacement = recentLocalPlacement = request.target;
 			localPlacementTime = now;
 			const auto clear = wil::scope_exit([this] { localPlacement.reset(); });
-			return SetPhysicalCursorPos(request.target.x, request.target.y) ? Result::Delivered : Result::Rejected;
+			if (SetPhysicalCursorPos(request.target.x, request.target.y)) return Result::Delivered;
+			nativePlacement.reset();
+			return Result::Rejected;
 		}
 		if (!InPicture(request.target, *view)) return Result::Outside;
 		if (request.hardwareSequence != state.hardwareSequence.load(std::memory_order_acquire))
@@ -2056,7 +2063,7 @@ struct Broker {
 		if (!origin) return std::nullopt;
 		const auto stamp = LocalStamp(view.layout, mouse.time);
 		auto sample = RecordHardwareMotion(mouse.pt, *origin, view.layout);
-		if (nativePlacement && !localPlacement && !pendingReturn && state.localGameCursorMasked) {
+		if (nativePlacement && !pendingReturn && state.localGameCursorMasked) {
 			const auto other = nativePlacement->OtherOrigin(stamp, *origin);
 			if (other && LinearPointer()) sample.SetConcurrentOrigin(*other);
 		}

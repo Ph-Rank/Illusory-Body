@@ -1067,6 +1067,18 @@ void TestNativePlacement() {
 	motion.SetConcurrentOrigin(placement.to);
 	Check(motion.RelativeDelta().x == 14 && motion.RelativeDelta({9,4}).x == 9, "correct only an exact device delta");
 	Check(motion.RelativeDelta({9,5}).x == 14, "keep gain without an exact device delta");
+
+	// A queued report starts from the same remote anchor as its predecessor.
+	// By the time we inspect it, the first move has reached the game pixel.
+	const NativePlacement entry{at, {726,524}, {722,523}};
+	const auto old = entry.OtherOrigin(now, entry.to);
+	Check(old.has_value(), "first placement retains the remote anchor");
+	Sample next{{718,522}, entry.to};
+	next.SetConcurrentOrigin(*old);
+	const auto confirmed = next.RelativeDelta({-8,-2});
+	Check(confirmed.x == -8 && confirmed.y == -2 && next.RelativeDelta().x == -4,
+		"raw device confirms the first placement raced a move");
+	Check(next.RelativeDelta({-8,-3}).x == -4, "no partial axis reconstruction");
 }
 
 void TestNativeDelivery() {
