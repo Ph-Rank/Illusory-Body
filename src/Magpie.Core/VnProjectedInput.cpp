@@ -154,8 +154,10 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	DWORD relayPhysical = 0, relayLayout = 0, relayOverflow = 0;
 	ULONGLONG relayFinishDue = 0, gameCursorReadAt = 0;
 	struct GameCursorHover {
+		enum class Goal { VerifyMotion, ReadShape };
 		DWORD hardwareSequence;
 		ULONGLONG readyAt;
+		Goal goal = Goal::VerifyMotion;
 	};
 	std::optional<GameCursorHover> gameCursorHover;
 	// Meaningful only for the current native move while awaiting its
@@ -2429,6 +2431,13 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		if (!GetPhysicalCursorPos(&point) || !SamePoint(point, lastNative)) return false;
 		const HWND target = WindowFromPoint(point);
 		if (!ScalingWindow::Get().SrcTracker().OwnsInputWindow(target)) return false;
+		if (scheduled.goal == GameCursorHover::Goal::ReadShape) {
+			// The game may have selected its own cursor before a click
+			// cancelled the pending hover sample. Observe the settled shape
+			// without injecting a move or authorizing direct button delivery.
+			ReadGameCursor();
+			return false;
+		}
 		const VnPointerRelay::PointerReturn request{.target=point, .observed=point,
 			.hardwareSequence=scheduled.hardwareSequence, .layout=relay->Layout(), .deadline=now + 55,
 			.stationary=true, .cursorSampleWindow=target};
@@ -2628,12 +2637,14 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			bool captured = false;
 			if (pointerSession.IsLocal() && !ReadGameCapture(captured)) { Cancel(); return RelayStep::Stop; }
 			if (!pointerSession.ConfirmRelease(captured, InputCore::MonotonicMillis())) { Cancel(); return RelayStep::Stop; }
-			// A bare hardware click can inherit a null shape from a remote
-			// contact, with no later motion to trigger the normal sample.
-			// Reuse the stationary, hit-checked cursor read only at idle.
-			if (pointerSession.IsNative() && !hasDisplayPointer && request.unroutedHardwareSequence &&
-				request.hardwareSequence == relay->HardwareSequence() && request.layout == relay->Layout())
-				gameCursorHover = GameCursorHover{request.hardwareSequence, GetTickCount64() + GameCursorQuietTime};
+			// An immediate click may inherit a stale or empty image. Verify
+			// only a missing image with a stationary mouse packet. Otherwise
+			// sample passively after the receiver has had a turn.
+			if (pointerSession.IsNative() && request.unroutedHardwareSequence &&
+				request.hardwareSequence == relay->HardwareSequence() && request.layout == relay->Layout()) {
+				const auto goal = hasDisplayPointer ? GameCursorHover::Goal::ReadShape : GameCursorHover::Goal::VerifyMotion;
+				gameCursorHover = GameCursorHover{request.hardwareSequence, GetTickCount64() + GameCursorQuietTime, goal};
+			}
 			releaseProgress.Arm(nullptr, 0);
 			if (pointerSession.IsNative() && !request.originalRelease &&
 				request.hit && request.unroutedHardwareSequence && request.layout == relay->Layout()) {
