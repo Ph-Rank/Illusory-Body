@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace Vn {
@@ -13,6 +14,7 @@ struct PlaybackRun {
 	PlaybackAction action;
 };
 static_assert(sizeof(PlaybackRun) == 16 && alignof(PlaybackRun) == 8);
+static_assert(offsetof(PlaybackRun, phase) == 8 && offsetof(PlaybackRun, action) == 12);
 extern "C" {
 	PlaybackRun ib_run_init() noexcept;
 	PlaybackRun ib_run_transition(uint64_t generation, uint32_t phase, uint64_t observed,

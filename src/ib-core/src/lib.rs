@@ -13,12 +13,12 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
-use core::mem::{MaybeUninit, align_of, needs_drop, size_of};
+use core::mem::{MaybeUninit, align_of, needs_drop, offset_of, size_of};
 use motion::{Point, Sample};
 use stream::{ButtonOrder, Commands, Edge, Epoch, Stamp, Stream};
 
-// The corresponding C++ ABI checks are in VnInputCore.h. The state is
-// opaque, never shared between processes and never copied by the host.
+// Match the host declarations, including fields that can change places
+// without affecting sizeof. Only one owner borrows each opaque state.
 const _: () = {
     assert!(
         size_of::<handoff::Handoff>() <= 40
@@ -41,6 +41,22 @@ const _: () = {
     assert!(size_of::<Stream>() <= 128 && align_of::<Stream>() <= 8 && !needs_drop::<Stream>());
     assert!(size_of::<Stamp>() == 24 && size_of::<Sample>() == 44);
     assert!(size_of::<Commands>() == 56 && size_of::<Edge>() == 16);
+    assert!(size_of::<Point>() == 8 && size_of::<Epoch>() == 12);
+    assert!(offset_of!(Epoch, physical) == 4 && offset_of!(Epoch, unrouted) == 8);
+    assert!(offset_of!(Stamp, time) == 8 && offset_of!(Stamp, epoch) == 12);
+    assert!(offset_of!(Sample, before) == 8 && offset_of!(Sample, placements) == 16);
+    assert!(offset_of!(Sample, valid) == 40);
+    assert!(offset_of!(Edge, data) == 4 && offset_of!(Edge, physical) == 8);
+    assert!(offset_of!(Commands, route) == 8 && offset_of!(Commands, movement) == 12);
+    assert!(offset_of!(Commands, position) == 16 && offset_of!(Commands, before) == 24);
+    assert!(offset_of!(Commands, time) == 32 && offset_of!(Commands, prior_edge) == 36);
+    assert!(offset_of!(playback::Run, phase) == 8 && offset_of!(playback::Run, action) == 12);
+    assert!(offset_of!(relay::View, stage) == 1 && offset_of!(relay::View, hover) == 2);
+    assert!(offset_of!(relay::View, accepted) == 3);
+    assert!(offset_of!(handoff::Anchor, stamp) == 8);
+    assert!(offset_of!(handoff::Reply, phase) == 20 && offset_of!(handoff::Reply, decision) == 21);
+    assert!(offset_of!(handoff::Reply, delay_ms) == 22);
+    assert!(offset_of!(handoff::Reply, remaining_ms) == 23);
 };
 
 #[unsafe(no_mangle)]

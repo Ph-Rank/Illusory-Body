@@ -62,7 +62,14 @@ struct Commands {
 };
 
 static_assert(sizeof(Stamp) == 24 && sizeof(Sample) == 44 && sizeof(Commands) == 56 && sizeof(Edge) == 16);
-static_assert(offsetof(Commands, priorEdge) == 36 && offsetof(Stamp, epoch) == 12);
+static_assert(sizeof(POINT) == 8 && sizeof(Epoch) == 12);
+static_assert(offsetof(Epoch, physical) == 4 && offsetof(Epoch, unrouted) == 8);
+static_assert(offsetof(Stamp, time) == 8 && offsetof(Stamp, epoch) == 12);
+static_assert(offsetof(Sample, before) == 8 && offsetof(Sample, placements) == 16 && offsetof(Sample, valid) == 40);
+static_assert(offsetof(Edge, data) == 4 && offsetof(Edge, physical) == 8);
+static_assert(offsetof(Commands, route) == 8 && offsetof(Commands, movement) == 12);
+static_assert(offsetof(Commands, position) == 16 && offsetof(Commands, before) == 24);
+static_assert(offsetof(Commands, time) == 32 && offsetof(Commands, priorEdge) == 36);
 
 namespace Detail {
 struct alignas(8) Storage { std::byte data[128]; };

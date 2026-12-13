@@ -19,6 +19,7 @@ struct RelayView {
 	uint8_t accepted;
 };
 static_assert(sizeof(RelayView) == 4 && alignof(RelayView) == 1);
+static_assert(offsetof(RelayView, stage) == 1 && offsetof(RelayView, hover) == 2 && offsetof(RelayView, accepted) == 3);
 extern "C" {
 	RelayView ib_relay_init(RelayStorage&) noexcept;
 	ReleaseWait ib_takeover_progress(uint64_t elapsed, uint32_t captured) noexcept;

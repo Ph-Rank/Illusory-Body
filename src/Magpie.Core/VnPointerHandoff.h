@@ -30,7 +30,8 @@ struct HandoffReply {
 	uint8_t delayMs, remainingMs;
 };
 static_assert(sizeof(CursorAnchor) == 20 && offsetof(CursorAnchor, stamp) == 8);
-static_assert(sizeof(HandoffReply) == 24 && offsetof(HandoffReply, phase) == 20);
+static_assert(sizeof(HandoffReply) == 24 && offsetof(HandoffReply, phase) == 20 && offsetof(HandoffReply, decision) == 21);
+static_assert(offsetof(HandoffReply, delayMs) == 22 && offsetof(HandoffReply, remainingMs) == 23);
 
 extern "C" {
 	HandoffReply ib_handoff_init(HandoffStorage&) noexcept;
