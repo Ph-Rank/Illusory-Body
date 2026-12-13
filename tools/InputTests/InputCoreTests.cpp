@@ -468,6 +468,46 @@ void TestReentrantReports() {
 		"only a complete matching pair can be withdrawn together");
 }
 
+void TestBurstTail() {
+	ReportInbox queue;
+	const auto tap = [&](LONG start, uint32_t id) {
+		auto down = Event(WM_LBUTTONDOWN, start);
+		auto up = down;
+		up.message = WM_LBUTTONUP;
+		down.ordinal = id;
+		up.ordinal = id + 1;
+		++up.enqueuedAt;
+		Check(queue.Push(down, false) && queue.Push(up, false), "append known tap");
+	};
+	for (int i = 0; i < 8; ++i) {
+		Check(queue.Push(Event(WM_MOUSEMOVE, 300 + i * 25), false), "leading move");
+		tap(301 + i * 25, 3 * i + 1);
+	}
+	Check(queue.DrainPressure(500) == 8, "observe complete burst");
+	for (int i = 0; i < 21; ++i) queue.pop_front();
+	Check(queue.QueuedTaps() == 1 && queue.DrainPressure(650) == 1, "young tail keeps normal wait");
+	Check(queue.DrainPressure(700) == 8, "old tail still belongs to the observed burst");
+	tap(501, 90);
+	Check(queue.DrainPressure(710) == 8, "new taps do not move a larger cohort boundary");
+	queue.pop_front();
+	queue.pop_front();
+	Check(queue.DrainPressure(710) == 0, "an up alone cannot shorten a wait");
+	queue.pop_front();
+	Check(queue.DrainPressure(710) == 1, "no pressure beyond the observed release");
+	queue.clear();
+	Check(queue.DrainPressure(710) == 0, "flush pressure on clear");
+
+	// Eviction of the oldest motion under pressure shifts the final up
+	// one slot closer. A late click behind this group must not inherit it.
+	const uint32_t pairs = ReportChannel::Capacity / 2 - 1;
+	Check(queue.Push(Event(WM_MOUSEMOVE, 400), false), "one discardable motion");
+	for (uint32_t i = 0; i < pairs; ++i) tap(410, i * 2);
+	Check(queue.DrainPressure(500) == pairs, "oldest motion precedes a burst");
+	tap(501, 99);
+	for (uint32_t i = 0; i < 2 * pairs; ++i) queue.pop_front();
+	Check(queue.QueuedTaps() == 1 && queue.DrainPressure(710) == 1, "eviction preserves release boundary");
+}
+
 void TestReleaseProgress() {
 	RelaySession pointer;
 	ReportInbox queue;
@@ -1101,6 +1141,7 @@ void TestInputCore() {
 	TestLayout();
 	TestBacklog();
 	TestBacklogTapBoundary();
+	TestBurstTail();
 	TestReleaseProgress();
 	TestReleaseReplies();
 	TestTapDeadlines();

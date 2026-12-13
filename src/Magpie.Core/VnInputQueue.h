@@ -153,17 +153,18 @@ public:
 
 	// Pressure comes from complete gestures in the same local run. A single
 	// late press, a drag, or an old hover cannot rush the previous release.
-	uint32_t QueuedTaps() const noexcept {
-		uint32_t count = 0;
-		for (size_t i = 0; i < _size; ++i) {
-			const auto& report = At(i);
-			if (!report.localMouse || report.originalButton || !SameRoute(report, front())) break;
-			if (report.message == WM_MOUSEMOVE) continue;
-			if (!TimingAt(i, true).pairedRelease) break;
-			++count;
-			++i;
-		}
-		return count;
+	uint32_t QueuedTaps() const noexcept { return ScanTaps().count; }
+
+	// A burst ends at the exact release observed in the queue, never at
+	// "the next idle tick". Do not lose overlap in the last few clicks of
+	// that same burst if their ordinary press window has already elapsed.
+	// A lone late input or any later batch has no inherited pressure.
+	uint32_t DrainPressure(ULONGLONG now) noexcept {
+		const auto run = ScanTaps();
+		if (!run.count) return 0;
+		if (run.count >= _burst.count) _burst = {run.count, run.through};
+		const bool delayed = now > run.first && now - run.first > VnPointerRelay::LocalMaxPressAge;
+		return delayed ? _burst.count : run.count;
 	}
 
 	// Only the prevalidated local pair may lose its release after the
@@ -190,9 +191,10 @@ public:
 		return true;
 	}
 
-	void clear() noexcept { _head = _size = 0; ++_revision; }
+	void clear() noexcept { _head = _size = 0; _burst = {}; ++_revision; }
 	void pop_front() noexcept {
 		if (empty()) return;
+		EraseFromBurst(0);
 		++_revision;
 		_head = (_head + 1) % _data.size();
 		--_size;
@@ -209,6 +211,7 @@ public:
 			size_t i = entering ? 1 : 0;
 			while (i < _size && At(i).message != WM_MOUSEMOVE) ++i;
 			if (i == _size) return false;
+			EraseFromBurst(i);
 			if (!i) ++_revision;
 			for (; i + 1 < _size; ++i) At(i) = At(i + 1);
 			--_size;
@@ -218,6 +221,36 @@ public:
 	}
 
 private:
+	struct Burst {
+		uint32_t count;
+		size_t through;
+	} _burst{};
+	struct TapRun {
+		uint32_t count;
+		size_t through;
+		ULONGLONG first;
+	};
+
+	void EraseFromBurst(size_t i) noexcept {
+		if (i >= _burst.through) return;
+		if (--_burst.through == 0) _burst = {};
+	}
+
+	TapRun ScanTaps() const noexcept {
+		TapRun run{};
+		for (size_t i = 0; i < _size; ++i) {
+			const auto& report = At(i);
+			if (!report.localMouse || report.originalButton || !SameRoute(report, front())) break;
+			if (report.message == WM_MOUSEMOVE) continue;
+			if (!TimingAt(i, true).pairedRelease) break;
+			if (!run.count) run.first = report.enqueuedAt;
+			++run.count;
+			run.through = i + 2;
+			++i;
+		}
+		return run;
+	}
+
 	Timing TimingAt(size_t offset, bool allowTap) const noexcept {
 		const auto& first = At(offset);
 		if (!first.localMouse) return {first.enqueuedAt + VnPointerRelay::MaxPressAge};
