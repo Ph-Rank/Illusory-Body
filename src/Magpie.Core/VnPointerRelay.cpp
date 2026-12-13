@@ -1779,12 +1779,20 @@ struct Broker {
 		return {InputCore::MonotonicMillis(), time, LocalEpoch(layout)};
 	}
 
-	void AdvanceLocalMotion() noexcept {
+	void AdvanceLocalMotion(HWND rawWindow) noexcept {
 		const auto deadline = localStream.Deadline();
-		if (!deadline) return;
+		if (!deadline || InputCore::MonotonicMillis() < deadline) return;
+		// Draining sent hooks or delivering a native packet can make
+		// WM_INPUT available after the pump's final PeekMessage. Give
+		// one queued packet a chance to confirm the burst before using
+		// the fallback. No extra wait or unbounded drain under load.
+		MSG message{};
+		if (rawWindow && PeekMessageW(&message, rawWindow, WM_INPUT, WM_INPUT, PM_REMOVE))
+			DispatchMessageW(&message);
+		if (!localStream.Deadline()) return;
 		const auto stamp = LocalStamp(currentLayout, 0);
-		if (stamp.now < deadline) return;
-		ApplyLocal(localStream.Advance(stamp), stamp.epoch);
+		if (stamp.now >= localStream.Deadline())
+			ApplyLocal(localStream.Advance(stamp), stamp.epoch);
 	}
 
 	// The core has already advanced its state. Only this adapter may touch
@@ -2553,7 +2561,7 @@ static int RunRelay(HWND picture, DWORD pid, HANDLE mapping, HANDLE event, HANDL
 			if (!shared->stop && ((wait >= WAIT_OBJECT_0 + 2 && wait < WAIT_OBJECT_0 + count) ||
 				broker.PendingDelivery())) broker.DispatchCommands();
 			broker.RestoreDesktopCursorAfterInput();
-			broker.AdvanceLocalMotion();
+			broker.AdvanceLocalMotion(rawWindow.get());
 			broker.ConfirmDeferredReturn();
 			broker.AdvanceDeferredMove();
 			broker.AdvanceDesktopExit();
