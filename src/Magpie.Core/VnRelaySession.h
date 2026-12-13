@@ -24,7 +24,7 @@ extern "C" {
 	RelayView ib_relay_init(RelayStorage&) noexcept;
 	ReleaseWait ib_takeover_progress(uint64_t elapsed, uint32_t captured) noexcept;
 	ReleaseWait ib_relay_progress(const RelayStorage&, uint64_t now, uint32_t queuedTaps, uint64_t previousReply) noexcept;
-	RelayView ib_relay_step(RelayStorage&, uint32_t action, uint32_t capture, uint64_t tick) noexcept;
+	RelayView ib_relay_step(RelayStorage&, uint32_t action, uint32_t capture, uint64_t tick, uint32_t queuedTaps) noexcept;
 }
 }
 
@@ -72,14 +72,16 @@ public:
 	ReleaseWait Progress(uint64_t now, uint32_t queuedTaps, uint64_t previousReply = 0) const noexcept {
 		return Detail::ib_relay_progress(_storage, now, queuedTaps, previousReply);
 	}
-	void Observe(bool captured, uint64_t now) noexcept { Step(Action::Observe, captured, now); }
+	void Observe(bool captured, uint64_t now, uint32_t queuedTaps = 0) noexcept {
+		Step(Action::Observe, captured, now, queuedTaps);
+	}
 	void Disarm() noexcept { Step(Action::Disarm); }
 	void Invalidate() noexcept { Step(Action::Invalidate); }
 	void Reset() noexcept { Step(Action::Reset); }
 
 private:
-	bool Step(Action action, bool captured = false, uint64_t tick = 0) noexcept {
-		_view = Detail::ib_relay_step(_storage, uint32_t(action), captured, tick);
+	bool Step(Action action, bool captured = false, uint64_t tick = 0, uint32_t queuedTaps = 0) noexcept {
+		_view = Detail::ib_relay_step(_storage, uint32_t(action), captured, tick, queuedTaps);
 		return _view.accepted != 0;
 	}
 	Detail::RelayStorage _storage;

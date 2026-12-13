@@ -33,6 +33,13 @@ const RELEASE_MS: u64 = 32;
 const BURST_TAPS: u32 = 4;
 const OVERLAP_MS: u64 = 2 * DISPATCH_MS;
 
+// The desktop checks a busy queue every two milliseconds. Use that
+// first turn for a proven backlog, never for a lone edge or a drag.
+// Both the progress query and the transition see the same depth.
+fn dispatch_floor(depth: u32) -> u64 {
+    if depth >= BURST_TAPS { 2 } else { DISPATCH_MS }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Capture {
     Preexisting,
@@ -124,12 +131,23 @@ pub enum Action {
     Select(Owner),
     Arrive,
     Leave,
-    Press { captured: bool },
+    Press {
+        captured: bool,
+    },
     Pressed,
     Withdrawn,
-    Release { captured: bool },
-    Released { captured: bool, now: u64 },
-    Observe { captured: bool, now: u64 },
+    Release {
+        captured: bool,
+    },
+    Released {
+        captured: bool,
+        now: u64,
+    },
+    Observe {
+        captured: bool,
+        now: u64,
+        queued_taps: u32,
+    },
     Disarm,
     Invalidate,
     Reset,
@@ -186,7 +204,9 @@ impl Session {
             return Progress::Skip;
         };
         let age = now.saturating_sub(acknowledged);
-        if self.owner != Owner::LocalNative || !(DISPATCH_MS..RELEASE_MS).contains(&age) {
+        if self.owner != Owner::LocalNative
+            || !(dispatch_floor(queued_taps)..RELEASE_MS).contains(&age)
+        {
             Progress::Skip
         } else if previous_reply > acknowledged && now.saturating_sub(previous_reply) < OVERLAP_MS {
             // The last handler was still executing when this up arrived.
@@ -201,7 +221,14 @@ impl Session {
         }
     }
 
-    fn drain(&self, capture: Capture, captured: bool, acknowledged: u64, now: u64) -> Gesture {
+    fn drain(
+        &self,
+        capture: Capture,
+        captured: bool,
+        acknowledged: u64,
+        now: u64,
+        queued_taps: u32,
+    ) -> Gesture {
         let elapsed = now.saturating_sub(acknowledged);
         // A new capture may first become visible after the up acknowledgement
         // when Windows delivered down and up in a single time slice.
@@ -215,7 +242,7 @@ impl Session {
         };
         let budget = match (self.owner, capture) {
             (Owner::LocalNative | Owner::LocalTouch, Capture::Acquired) => RELEASE_MS,
-            (Owner::LocalNative, _) => DISPATCH_MS,
+            (Owner::LocalNative, _) => dispatch_floor(queued_taps),
             _ => 0,
         };
         if elapsed >= budget {
@@ -284,16 +311,20 @@ impl Session {
                 }
             }
             (Releasing { capture }, Action::Released { captured, now }) => {
-                self.gesture = self.drain(capture, captured, now, now);
+                self.gesture = self.drain(capture, captured, now, now, 0);
             }
             (
                 Draining {
                     capture,
                     acknowledged,
                 },
-                Action::Observe { captured, now },
+                Action::Observe {
+                    captured,
+                    now,
+                    queued_taps,
+                },
             ) => {
-                self.gesture = self.drain(capture, captured, acknowledged, now);
+                self.gesture = self.drain(capture, captured, acknowledged, now, queued_taps);
             }
             (Draining { .. }, Action::Invalidate) | (_, Action::Disarm) => {
                 self.hover.revoke();
@@ -313,7 +344,7 @@ impl Session {
 
 // Only plain integers cross from the adapter. No foreign enum discriminant
 // can construct an invalid session. Keep this list paired with RelaySession.
-pub fn decode(code: u32, captured: bool, tick: u64) -> Option<Action> {
+pub fn decode(code: u32, captured: bool, tick: u64, queued_taps: u32) -> Option<Action> {
     use Action::*;
     Some(match code {
         1 => Select(Owner::Remote),
@@ -329,6 +360,7 @@ pub fn decode(code: u32, captured: bool, tick: u64) -> Option<Action> {
             now: tick,
         },
         10 => Observe {
+            queued_taps,
             captured,
             now: tick,
         },
@@ -379,7 +411,7 @@ mod tests {
                         for tick in 95..=150 {
                             for depth in [0, BURST_TAPS - 1, BURST_TAPS, u32::MAX] {
                                 let should_wait = owner == Owner::LocalNative
-                                    && (100 + DISPATCH_MS..100 + RELEASE_MS).contains(&tick);
+                                    && ((if depth < 4 { 104 } else { 102 })..132).contains(&tick);
                                 let expected = if !should_wait {
                                     Skip
                                 } else if depth < BURST_TAPS
@@ -401,20 +433,48 @@ mod tests {
         }
         let mut p = delivered(Owner::LocalNative, false, false, false);
         p.step(Observe {
+            queued_taps: 0,
             captured: true,
             now: 101,
         });
         p.step(Observe {
+            queued_taps: 0,
             captured: false,
             now: 102,
         });
         assert_eq!(p.progress(105, 0, 0), WaitForCurrent);
         p.step(Observe {
+            queued_taps: 0,
             captured: false,
             now: 105,
         });
         assert_eq!(p.view(true).stage, Stage::Idle);
         assert_eq!(p.progress(105, 0, 0), Skip);
+    }
+
+    #[test]
+    fn a_burst_can_use_the_first_poll_but_cannot_override_capture() {
+        use Progress::*;
+        for depth in [0, 1, 3, 4, 7, 8, u32::MAX] {
+            for age in 0..=32 {
+                for captured in [false, true] {
+                    let mut p = delivered(Owner::LocalNative, false, false, false);
+                    let poll = p.progress(100 + age, depth, 0);
+                    let floor = if depth < 4 { 4 } else { 2 };
+                    let ready = age >= floor && !captured;
+                    if !captured {
+                        assert_eq!(poll != Skip, ready && age < 32);
+                    }
+                    let outcome = p.step(decode(10, captured, 100 + age, depth).unwrap());
+                    assert_eq!(outcome.accepted, 1);
+                    assert_eq!(outcome.stage == Stage::Idle, ready || age >= 32);
+                }
+            }
+        }
+        let p = delivered(Owner::LocalNative, false, false, false);
+        assert_eq!(p.progress(102, 4, 0), WaitForCurrent);
+        assert_eq!(p.progress(102, 8, 0), WaitForPrevious);
+        assert_eq!(p.progress(102, 8, 101), LetQueueRun);
     }
 
     #[test]
@@ -426,7 +486,7 @@ mod tests {
                 for depth in [0, 3, 4, 7, 8] {
                     let normal = p.progress(tick, depth, 0);
                     let delayed = p.progress(tick, depth, previous);
-                    if !(104..132).contains(&tick) {
+                    if !((if depth < 4 { 104 } else { 102 })..132).contains(&tick) {
                         assert_eq!(delayed, Skip);
                     } else if previous > 100 && tick < previous.saturating_add(8) {
                         assert_eq!(delayed, LetQueueRun);
@@ -499,6 +559,7 @@ mod tests {
                             assert_eq!(cancelled.step(Invalidate).stage, Stage::Idle);
                             assert_eq!(
                                 p.step(Observe {
+                                    queued_taps: 0,
                                     captured: after,
                                     now: 99 + wait
                                 })
@@ -507,6 +568,7 @@ mod tests {
                             );
                             assert_eq!(
                                 p.step(Observe {
+                                    queued_taps: 0,
                                     captured: after,
                                     now: 100 + wait
                                 })
@@ -528,6 +590,7 @@ mod tests {
             for (elapsed, captured) in [(1, false), (2, true), (3, false)] {
                 assert_eq!(
                     p.step(Observe {
+                        queued_taps: 0,
                         captured,
                         now: 100 + elapsed,
                     })
@@ -538,6 +601,7 @@ mod tests {
             }
             assert_eq!(
                 p.step(Observe {
+                    queued_taps: 0,
                     captured: true,
                     now: 100 + DISPATCH_MS,
                 })
@@ -552,6 +616,7 @@ mod tests {
         let mut p = delivered(Owner::LocalNative, false, false, false);
         assert_eq!(
             p.step(Observe {
+                queued_taps: 0,
                 captured: true,
                 now: 102
             })
@@ -560,6 +625,7 @@ mod tests {
         );
         assert_eq!(
             p.step(Observe {
+                queued_taps: 0,
                 captured: true,
                 now: 126
             })
@@ -570,6 +636,7 @@ mod tests {
         assert_eq!(
             expired
                 .step(Observe {
+                    queued_taps: 0,
                     captured: true,
                     now: 132
                 })
@@ -578,6 +645,7 @@ mod tests {
         );
         assert_eq!(
             p.step(Observe {
+                queued_taps: 0,
                 captured: false,
                 now: 127
             })
@@ -586,6 +654,7 @@ mod tests {
         );
         assert_eq!(
             p.step(Observe {
+                queued_taps: 0,
                 captured: true,
                 now: 128
             })
@@ -659,6 +728,7 @@ mod tests {
         assert_eq!(p.view(true).stage, Stage::Draining);
         assert_eq!(
             p.step(Observe {
+                queued_taps: 0,
                 captured: false,
                 now: 5 + DISPATCH_MS,
             })
@@ -709,7 +779,7 @@ mod tests {
                 for captured in [false, true] {
                     for tick in TIMES {
                         let mut p = original;
-                        let action = decode(code, captured, tick).unwrap();
+                        let action = decode(code, captured, tick, 0).unwrap();
                         let result = p.step(action);
                         if matches!(action, Withdrawn) {
                             let permitted = original.owner == Owner::LocalNative
@@ -797,7 +867,7 @@ mod tests {
         // Native-only ordered placement, plus the two idle sampling states.
         assert_eq!(n, NON_ORDERED + ACTIVE + 4 * TIMES.len() + 2);
         for code in [0, 17, u32::MAX] {
-            assert!(decode(code, false, 0).is_none());
+            assert!(decode(code, false, 0, 0).is_none());
         }
     }
 }

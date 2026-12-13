@@ -876,6 +876,17 @@ void TestReleaseProgress() {
 			queue.Push(up, false) && queue.Push(tail, false) && queue.Push(end, false) && queue.QueuedTaps() == 0,
 			"do not look past a different operation or owner");
 	}
+	for (const uint32_t depth : { 0u, 3u, 4u, 8u }) {
+		RelaySession burst;
+		Check(burst.Select(true, true) && burst.BeginPress(false) && burst.ConfirmPress() &&
+			burst.BeginRelease(false) && burst.ConfirmRelease(false, 300), "prepare native release");
+		const auto expected = depth < 4 ? ReleaseWait::Skip :
+			depth < 8 ? ReleaseWait::Current : ReleaseWait::Previous;
+		Check(burst.Progress(301, depth) == ReleaseWait::Skip && burst.Progress(302, depth) == expected,
+			"the first poll requires a full burst");
+		burst.Observe(false, 302, depth);
+		Check(burst.Draining() == (depth < 4), "progress and observation use the same queue depth");
+	}
 	Check(pointer.Progress(0, 0) == ReleaseWait::Skip && pointer.Select(true, true) &&
 		pointer.BeginPress(false) && pointer.ConfirmPress() &&
 		pointer.BeginRelease(true) && pointer.ConfirmRelease(false, 300), "capture ended before up");

@@ -2711,9 +2711,10 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			bool captured = false;
 			if (!ReadGameCapture(captured)) { Cancel(); return true; }
 			const auto now = InputCore::MonotonicMillis();
+			const auto depth = captured ? 0u : relayedInput.DrainPressure(GetTickCount64());
 			const auto wait = captured ? InputCore::ReleaseWait::Skip :
-				pointerSession.Progress(now, relayedInput.DrainPressure(GetTickCount64()), releaseProgress.PreviousReply());
-			if (!releaseProgress.Pending(wait)) pointerSession.Observe(captured, now);
+				pointerSession.Progress(now, depth, releaseProgress.PreviousReply());
+			if (!releaseProgress.Pending(wait)) pointerSession.Observe(captured, now, depth);
 			if (pointerSession.Draining()) {
 				// Publish a fresh idle ticket after a stationary release. New
 				// input wakes the relay immediately, independent of this timer.

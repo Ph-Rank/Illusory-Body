@@ -143,8 +143,9 @@ pub extern "C" fn ib_relay_step(
     action: u32,
     captured: u32,
     tick: u64,
+    queued_taps: u32,
 ) -> relay::View {
-    match relay::decode(action, captured != 0, tick) {
+    match relay::decode(action, captured != 0, tick, queued_taps) {
         Some(event) => state.step(event),
         None => state.view(false),
     }
