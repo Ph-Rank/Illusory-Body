@@ -117,6 +117,7 @@
     <ClInclude Include="include\WindowHelper.h" />
     <ClInclude Include="include\Event.h" />
     <ClInclude Include="OverlayDrawer.h" />
+    <ClInclude Include="DisplayFences.h" />
     <ClInclude Include="FrameExchange.h" />
     <ClInclude Include="GraphicsFence.h" />
     <ClInclude Include="PresenterBase.h" />

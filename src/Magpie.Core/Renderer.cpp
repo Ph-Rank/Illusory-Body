@@ -177,6 +177,11 @@ ScalingError Renderer::Initialize(HWND hwndAttach, OverlayOptions& overlayOption
 	}
 
 	LogAdapter(_frontendResources.GetGraphicsAdapter(), "presentation");
+	DXGI_ADAPTER_DESC1 display{};
+	if (!_frontendResources.IsWarp() &&
+		SUCCEEDED(_frontendResources.GetGraphicsAdapter()->GetDesc1(&display))) {
+		_displayFrames.Prepare(_frontendResources.GetD3DDevice(), display.AdapterLuid);
+	}
 
 	// 每次创建 D3D 设备后尝试提高 GPU 优先级，OBS 也是这么做的
 	SetGpuPriority();
@@ -205,8 +210,8 @@ ScalingError Renderer::Initialize(HWND hwndAttach, OverlayOptions& overlayOption
 		return ScalingError::ScalingFailedGeneral;
 	}
 
-	_frontendSharedTextureMutex = _frontendSharedTexture.try_as<IDXGIKeyedMutex>();
-	if (!_frontendSharedTextureMutex) {
+	_frontendSharedTextureMutex = _displayFrames.Fenced() ? nullptr : _frontendSharedTexture.try_as<IDXGIKeyedMutex>();
+	if (!_displayFrames.Fenced() && !_frontendSharedTextureMutex) {
 		Logger::Get().Error("The frontend shared texture has no keyed mutex");
 		return ScalingError::ScalingFailedGeneral;
 	}
@@ -512,7 +517,7 @@ bool Renderer::_FrontendRender(bool waitForGpu) noexcept {
 	}
 
 	uint64_t position = 0;
-	hr = _displayFrames.Read(_frontendSharedTextureMutex.get(), position, [&]() noexcept {
+	hr = _displayFrames.Read(d3dDC, _frontendSharedTextureMutex.get(), position, [&]() noexcept {
 		D3D11_TEXTURE2D_DESC desc;
 		frameTex->GetDesc(&desc);
 		if ((LONG)desc.Width == _destRect.right - _destRect.left
@@ -619,8 +624,8 @@ bool Renderer::OnResize() noexcept {
 		return false;
 	}
 
-	_frontendSharedTextureMutex = _frontendSharedTexture.try_as<IDXGIKeyedMutex>();
-	if (!_frontendSharedTextureMutex) {
+	_frontendSharedTextureMutex = _displayFrames.Fenced() ? nullptr : _frontendSharedTexture.try_as<IDXGIKeyedMutex>();
+	if (!_displayFrames.Fenced() && !_frontendSharedTextureMutex) {
 		_StopOnRenderFailure("Open the resized shared texture keyed mutex", E_NOINTERFACE);
 		return false;
 	}
@@ -1262,40 +1267,37 @@ void Renderer::_UpdateDestRect() noexcept {
 HANDLE Renderer::_CreateSharedTexture(ID3D11Texture2D* effectsOutput) noexcept {
 	D3D11_TEXTURE2D_DESC desc;
 	effectsOutput->GetDesc(&desc);
-	SIZE textureSize = { (LONG)desc.Width, (LONG)desc.Height };
+	auto* device = _backendResources.GetD3DDevice();
+	const auto share = [&](bool fenced) -> HANDLE {
+		auto texture = DirectXHelper::CreateTexture2D(device, DXGI_FORMAT_R8G8B8A8_UNORM,
+			desc.Width, desc.Height, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT,
+			fenced ? D3D11_RESOURCE_MISC_SHARED : D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX);
+		if (!texture) return nullptr;
 
-	// 创建共享纹理
-	_backendSharedTexture = DirectXHelper::CreateTexture2D(
-		_backendResources.GetD3DDevice(),
-		DXGI_FORMAT_R8G8B8A8_UNORM,
-		textureSize.cx,
-		textureSize.cy,
-		D3D11_BIND_SHADER_RESOURCE,
-		D3D11_USAGE_DEFAULT,
-		D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX
-	);
-	if (!_backendSharedTexture) {
-		Logger::Get().Error("创建 Texture2D 失败");
-		return NULL;
+		winrt::com_ptr<IDXGIKeyedMutex> mutex;
+		if (!fenced && !(mutex = texture.try_as<IDXGIKeyedMutex>())) return nullptr;
+		const auto dxgi = texture.try_as<IDXGIResource>();
+		HANDLE handle = nullptr;
+		if (!dxgi || FAILED(dxgi->GetSharedHandle(&handle)) || !handle) return nullptr;
+
+		_backendSharedTexture = std::move(texture);
+		_backendSharedTextureMutex = std::move(mutex);
+		_displayFrames.Restart(fenced);
+		return handle;
+	};
+
+	DXGI_ADAPTER_DESC1 producer{};
+	if (SUCCEEDED(_backendResources.GetGraphicsAdapter()->GetDesc1(&producer)) &&
+		_displayFrames.Connect(device, producer.AdapterLuid)) {
+		if (HANDLE handle = share(true)) {
+			Logger::Get().Info("Display texture uses GPU fences");
+			return handle;
+		}
 	}
-
-	_backendSharedTextureMutex = _backendSharedTexture.try_as<IDXGIKeyedMutex>();
-
-	winrt::com_ptr<IDXGIResource> sharedDxgiRes = _backendSharedTexture.try_as<IDXGIResource>();
-
-	if (!_backendSharedTextureMutex || !sharedDxgiRes) {
-		Logger::Get().Error("Cannot synchronize the display texture");
-		return nullptr;
-	}
-	HANDLE sharedHandle = NULL;
-	HRESULT hr = sharedDxgiRes->GetSharedHandle(&sharedHandle);
-	if (FAILED(hr)) {
-		Logger::Get().ComError("GetSharedHandle 失败", hr);
-		return NULL;
-	}
-
-	_displayFrames.Restart();
-	return sharedHandle;
+	HANDLE fallback = share(false);
+	if (fallback) Logger::Get().Info("Display texture uses DXGI keys");
+	else Logger::Get().Error("Create a synchronized display texture");
+	return fallback;
 }
 
 void Renderer::_BackendThreadProc() noexcept {
