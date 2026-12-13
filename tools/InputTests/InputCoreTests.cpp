@@ -361,13 +361,31 @@ void TestReentrantReports() {
 void TestReleaseProgress() {
 	RelaySession pointer;
 	ReportInbox queue;
-	Check(queue.OldestAge(600) == 0 && queue.Push(Event(WM_MOUSEMOVE, 300), false) &&
-		queue.OldestAge(298) == 0 && queue.OldestAge(332) == 32, "oldest input age saturates");
+	Check(queue.NextPressAge(600) == 0 && queue.Push(Event(WM_MOUSEMOVE, 300), false) &&
+		queue.NextPressAge(650) == 0, "an old move does not put pressure on a release");
+	Check(queue.Push(Event(WM_LBUTTONDOWN, 618), false) && queue.NextPressAge(610) == 0 &&
+		queue.NextPressAge(650) == 32, "pressure belongs to the next press, not the move");
+	for (int scenario = 0; scenario < 6; ++scenario) {
+		queue.clear();
+		auto next = Event(WM_LBUTTONDOWN, 420);
+		switch (scenario) {
+		case 0: next.message = WM_LBUTTONUP; break;
+		case 1: next.message = WM_MOUSEWHEEL; break;
+		case 2: next.originalButton = true; break;
+		case 3: next.localMouse = false; break;
+		case 4: ++next.layout; break;
+		case 5: ++next.unroutedHardwareSequence; break;
+		}
+		Check(queue.Push(Event(WM_MOUSEMOVE, 410), false) && queue.Push(next, false) &&
+			queue.Push(Event(WM_LBUTTONDOWN, 430), false) && queue.NextPressAge(620) == 0,
+			"do not look past a different operation or owner");
+	}
 	Check(pointer.Progress(0, 0) == ReleaseWait::Skip && pointer.Select(true, true) &&
 		pointer.BeginPress(false) && pointer.ConfirmPress() &&
 		pointer.BeginRelease(true) && pointer.ConfirmRelease(false, 300), "capture ended before up");
 	Check(pointer.Progress(299, 0) == ReleaseWait::Skip && pointer.Progress(303, 0) == ReleaseWait::Skip &&
-		pointer.Progress(304, 31) == ReleaseWait::Current && pointer.Progress(331, 32) == ReleaseWait::Previous &&
+		pointer.Progress(304, 300) == ReleaseWait::Current && pointer.Progress(307, 64) == ReleaseWait::Current &&
+		pointer.Progress(308, 64) == ReleaseWait::Previous && pointer.Progress(331, 63) == ReleaseWait::Current &&
 		pointer.Progress(332, 0) == ReleaseWait::Skip, "bound native pump checks and avoid accumulating a backlog");
 	pointer.Invalidate();
 	Check(pointer.Progress(304, 0) == ReleaseWait::Skip, "invalidation clears a native pump request");

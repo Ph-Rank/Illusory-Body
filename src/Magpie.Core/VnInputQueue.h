@@ -98,8 +98,19 @@ public:
 	bool empty() const noexcept { return _size == 0; }
 	const Report& front() const noexcept { return _data[_head]; }
 
-	uint64_t OldestAge(uint64_t now) const noexcept {
-		return empty() || front().enqueuedAt > now ? 0 : now - front().enqueuedAt;
+	// Only a real queued press can justify overlapping one native release.
+	// An old hover, a wheel or an unrelated device must not rush the game.
+	uint64_t NextPressAge(uint64_t now) const noexcept {
+		for (size_t i = 0; i < _size; ++i) {
+			const auto& report = _data[(_head + i) % _data.size()];
+			if (!report.localMouse || report.originalButton || !SameRoute(report, front())) break;
+			if (report.message == WM_MOUSEMOVE) continue;
+			const auto* button = FindButtonTransition(report.message, HIWORD(report.data));
+			if (button && report.message == button->down && report.enqueuedAt < now)
+				return now - report.enqueuedAt;
+			break;
+		}
+		return 0;
 	}
 
 	// Windows may process a sent message while the player is choosing a

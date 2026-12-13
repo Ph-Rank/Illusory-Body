@@ -26,6 +26,11 @@ impl Owner {
 // Both budgets start at the up acknowledgement, never at the next movement.
 const DISPATCH_MS: u64 = 4;
 const RELEASE_MS: u64 = 32;
+// One busy handler may overlap motion only if another press has fallen
+// at least two release windows behind. Even then leave two dispatch
+// intervals for a game still entering its previous button-up handler.
+const BACKLOG_MS: u64 = 2 * RELEASE_MS;
+const OVERLAP_MS: u64 = 2 * DISPATCH_MS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Capture {
@@ -160,21 +165,17 @@ impl Session {
     // A target can take and release capture entirely inside its down
     // handler. Past capture evidence cannot tell us that its up has run.
     // The caller separately observes capture that is still active.
-    pub fn progress(&self, now: u64, queued_ms: u64) -> Progress {
-        if let Gesture::Draining { acknowledged, .. } = self.gesture
-            && self.owner == Owner::LocalNative
-            && (DISPATCH_MS..RELEASE_MS).contains(&now.saturating_sub(acknowledged))
-        {
-            // Once a report has already waited a full release window, allow
-            // the target's work to overlap one movement. Never let successive
-            // gestures run further ahead while the previous probe is pending.
-            if queued_ms >= RELEASE_MS {
-                Progress::WaitForPrevious
-            } else {
-                Progress::WaitForCurrent
-            }
-        } else {
+    pub fn progress(&self, now: u64, press_age: u64) -> Progress {
+        let Gesture::Draining { acknowledged, .. } = self.gesture else {
+            return Progress::Skip;
+        };
+        let age = now.saturating_sub(acknowledged);
+        if self.owner != Owner::LocalNative || !(DISPATCH_MS..RELEASE_MS).contains(&age) {
             Progress::Skip
+        } else if press_age >= BACKLOG_MS && age >= OVERLAP_MS {
+            Progress::WaitForPrevious
+        } else {
+            Progress::WaitForCurrent
         }
     }
 
@@ -332,12 +333,12 @@ mod tests {
                     for after in [false, true] {
                         let mut p = delivered(owner, before, during, after);
                         for tick in 95..=150 {
-                            for lag in [0, RELEASE_MS - 1, RELEASE_MS, u64::MAX] {
+                            for lag in [0, BACKLOG_MS - 1, BACKLOG_MS, u64::MAX] {
                                 let should_wait = owner == Owner::LocalNative
                                     && (100 + DISPATCH_MS..100 + RELEASE_MS).contains(&tick);
                                 let expected = if !should_wait {
                                     Skip
-                                } else if lag < RELEASE_MS {
+                                } else if lag < BACKLOG_MS || tick < 100 + OVERLAP_MS {
                                     WaitForCurrent
                                 } else {
                                     WaitForPrevious
