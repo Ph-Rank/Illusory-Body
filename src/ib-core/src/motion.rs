@@ -85,7 +85,10 @@ impl Sample {
 
     pub fn opening_delta(&self) -> Option<Point> {
         const LINEAR_OPENING: u32 = (1 << 3) | (1 << 5);
-        (self.valid & LINEAR_OPENING == LINEAR_OPENING).then(|| self.proposed - self.opening)
+        // As with linear_offset, a zero-length tail cannot be evidence
+        // that the first packet contains a reversal as well.
+        (self.valid & LINEAR_OPENING == LINEAR_OPENING && self.proposed != self.opening)
+            .then(|| self.proposed - self.opening)
     }
 
     /// A single move can cross a placement which cancels one axis

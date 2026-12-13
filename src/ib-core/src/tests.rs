@@ -642,3 +642,86 @@ fn an_isolated_crossing_can_cancel_one_axis_while_reversing_the_other() {
         );
     }
 }
+
+#[test]
+fn leading_raw_report_cannot_overwrite_a_later_reversal() {
+    let burst = |press: bool| {
+        let mut s = Stream::default();
+        s.on_motion(at(0), movement(4));
+        s.on_motion(at(4), movement(-15));
+        if press {
+            assert_empty(s.on_button(at(4), DOWN, ButtonOrder::Press));
+        }
+        let c = s.on_raw(at(5), Point { x: 4, y: 0 }, false, Edge::default());
+        (s, c)
+    };
+
+    let (mut s, receipt) = burst(false);
+    assert_empty(receipt);
+    assert_eq!(receipt.deadline, at(8).now);
+    s.on_motion(at(5), movement(4));
+    assert_empty(s.on_raw(at(5), Point { x: -15, y: 0 }, false, Edge::default()));
+    let out = s.on_raw(at(6), Point { x: 4, y: 0 }, false, Edge::default());
+    assert_eq!(out.position, Point { x: -7, y: 0 });
+    assert_eq!(out.deadline, 0);
+
+    let (mut s, _) = burst(false);
+    assert_eq!(s.advance(at(8)).position.x, -11);
+    let (mut s, pressed) = burst(true);
+    assert_eq!(pressed.position.x, -11);
+    assert_eq!(pressed.prior_edge, DOWN);
+    assert_eq!(pressed.deadline, 0);
+    assert_empty(s.on_raw(at(6), Point { x: -15, y: 0 }, false, Edge::default()));
+}
+
+#[test]
+fn the_first_device_delta_can_fit_two_different_origins() {
+    // The first hook straddles a (-5,-1) placement. Both the leading
+    // movement and one possible total have the same two coordinates.
+    let receipt = Point { x: -8, y: -3 };
+    let tail = Point { x: 10, y: 2 };
+    let prior = Point { x: -13, y: -4 };
+    let peer = Point { x: 5, y: 1 };
+    assert_eq!(prior + peer, receipt);
+    let pending = || {
+        let mut s = Stream::default();
+        s.on_motion(at(0), linear_step(prior, receipt));
+        s.on_motion(at(4), linear_step(tail, peer));
+        let evidence = s.on_raw(at(7), receipt, false, Edge::default());
+        assert_empty(evidence);
+        assert_eq!(evidence.deadline, at(8).now);
+        s
+    };
+    let mut s = pending();
+    let out = s.on_raw(at(8), tail, false, Edge::default());
+    assert_eq!(out.position, receipt + tail);
+    assert_eq!(out.deadline, 0);
+
+    // A single combined device packet keeps its original interpretation
+    // when no more evidence is available. Neither result is applied twice.
+    let mut s = pending();
+    assert_eq!(s.advance(at(8)).position, receipt);
+    assert_empty(s.on_raw(at(9), tail, false, Edge::default()));
+    let mut s = pending();
+    let out = s.on_button(at(7), DOWN, ButtonOrder::Press);
+    assert_eq!(out.route, Route::Continue);
+    assert_eq!(out.position, receipt);
+    assert_eq!(out.deadline, 0);
+}
+
+#[test]
+fn a_zero_length_opening_does_not_prove_the_burst_ended_early() {
+    let mut s = Stream::default();
+    let lead = Point { x: 6, y: -2 };
+    let tail = Point { x: -3, y: 1 };
+    let mut last = linear_step(tail, tail);
+    last.opening = last.proposed;
+    last.valid |= 1 << 5;
+    assert_eq!(last.opening_delta(), None);
+    s.on_motion(at(0), linear_step(lead, lead));
+    s.on_motion(at(1), last);
+    let c = s.on_raw(at(2), lead, false, Edge::default());
+    assert_empty(c);
+    assert_eq!(c.deadline, at(8).now);
+    assert_eq!(s.advance(at(8)).position, lead + tail);
+}

@@ -38,7 +38,7 @@ const _: () = {
     );
     assert!(size_of::<relay::View>() == 4 && align_of::<relay::View>() == 1);
     assert!(size_of::<contact::Path>() == 260 && align_of::<contact::Path>() == 4);
-    assert!(size_of::<Stream>() <= 168 && align_of::<Stream>() <= 8 && !needs_drop::<Stream>());
+    assert!(size_of::<Stream>() <= 176 && align_of::<Stream>() <= 8 && !needs_drop::<Stream>());
     assert!(size_of::<Stamp>() == 24 && size_of::<Sample>() == 52);
     assert!(size_of::<Commands>() == 56 && size_of::<Edge>() == 16);
     assert!(size_of::<Point>() == 8 && size_of::<Epoch>() == 12);

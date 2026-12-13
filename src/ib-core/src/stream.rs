@@ -79,6 +79,20 @@ enum Observation {
     Absolute,
 }
 
+// Keep the first hook separately until this group is settled. Its
+// alternate displacement can only come from that hook's own origin.
+#[derive(Debug)]
+struct Lead {
+    delta: Point,
+    alternate: Point,
+}
+
+impl Lead {
+    fn matches(&self, value: Point) -> bool {
+        self.delta == value || self.alternate == value
+    }
+}
+
 #[derive(Debug)]
 struct Motion {
     latest: Sample,
@@ -86,7 +100,7 @@ struct Motion {
     deadline: u64,
     delta: Point,
     crossing: Point,
-    first: Option<Point>,
+    first: Option<Lead>,
     received: Option<Point>,
     observation: Observation,
 }
@@ -107,7 +121,10 @@ impl Motion {
     }
 
     fn append(&mut self, sample: Sample, time: u32) {
-        self.first.get_or_insert(self.delta);
+        self.first.get_or_insert(Lead {
+            delta: self.delta,
+            alternate: self.delta + self.crossing,
+        });
         let delta = sample.relative(None);
         if self.crossing == Point::default() {
             self.crossing = sample.linear_offset(delta);
@@ -129,43 +146,54 @@ impl Motion {
         }
     }
 
-    // A hook burst may arrive as a single device packet, multiple
-    // pieces, or one leading piece followed by a combined remainder.
-    // Never carry counts across a press or out of this motion.
+    // Require exact agreement on both axes with at most one validated
+    // change of origin. A whole report may also be split across packets.
+    fn explains_total(&self, value: Point, last: Point) -> bool {
+        value == self.delta
+            || value == self.delta + self.crossing
+            || value == self.delta + self.latest.linear_offset(last)
+            || self
+                .latest
+                .opening_delta()
+                .is_some_and(|d| self.delta + (d - last) == value)
+    }
+
+    fn final_delta(&self) -> Point {
+        if self.observation == Observation::Prefix
+            && let Some(sum) = self.received
+            && self.explains_total(sum, self.latest.relative(None))
+        {
+            return sum;
+        }
+        self.delta
+    }
+
     fn confirm_relative(&self, counts: Point, may_wait: bool) -> Option<Point> {
         let last = self.latest.relative(None);
         if self.first.is_none() && self.latest.isolated_reversal(last, counts) {
             return Some(counts);
         }
-        if counts == self.delta {
+        // The leading report may also look like the whole displacement,
+        // especially during a reversal across a game placement. Wait only
+        // within the original lifetime, never across a button or timeout.
+        let leading = self
+            .first
+            .as_ref()
+            .is_some_and(|first| self.received.is_some_and(|part| first.matches(part)));
+        if leading && may_wait && self.received != Some(self.delta) {
+            return None;
+        }
+        if self.first.is_some()
+            && let Some(sum) = self.received
+            && self.explains_total(sum, last)
+        {
+            return Some(sum);
+        }
+        if self.explains_total(counts, last) {
             return Some(counts);
         }
-        let end = self.latest.linear_offset(last);
-        let crossed = self.crossing != Point::default() || end != Point::default();
-        if crossed {
-            let matches = |v| {
-                v == self.delta
-                    || v == self.delta + self.crossing
-                    || v == self.delta + end
-                    || self
-                        .latest
-                        .opening_delta()
-                        .is_some_and(|d| self.delta + (d - last) == v)
-            };
-            if self.first.is_some() && self.received.is_some_and(matches) {
-                return self.received;
-            }
-            if matches(counts) {
-                return Some(counts);
-            }
-            // Only hold a recognisable prefix. The queue keeps its
-            // original deadline. A button never waits for another piece.
-            if may_wait
-                && (self.observation == Observation::Prefix
-                    || self.first.is_some() && self.first == self.received)
-            {
-                return None;
-            }
+        if leading || self.observation == Observation::Prefix {
+            return if may_wait { None } else { Some(self.delta) };
         }
         Some(self.delta + (self.latest.relative(Some(counts)) - last))
     }
@@ -316,7 +344,11 @@ impl Stream {
         } else {
             Movement::Relative
         };
-        out.position = if absolute { m.latest.proposed } else { m.delta };
+        out.position = if absolute {
+            m.latest.proposed
+        } else {
+            m.final_delta()
+        };
         out.before = m.latest.before;
         out.time = m.time;
         if let Phase::AfterMotion(down) = self.phase {
