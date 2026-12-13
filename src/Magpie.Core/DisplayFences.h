@@ -14,7 +14,7 @@ namespace Magpie::Graphics {
 // available to the other context. No command waits for a future CPU action.
 class DisplayFences {
 public:
-	// Only the display thread touches the single-threaded frontend device.
+	// Export on the window thread before the presentation worker starts.
 	// The producer can use the legacy keyed texture if it finishes startup
 	// first. No cross-thread device calls and no second startup rendezvous.
 	bool Offer(ID3D11Device5* reader, LUID adapter) noexcept {

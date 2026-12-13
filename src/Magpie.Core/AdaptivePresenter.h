@@ -18,6 +18,10 @@ public:
 	HRESULT EndFrame(bool waitForGpu = false) noexcept override;
 	void CancelFrame() noexcept override;
 
+	bool UsesCompositionOnly() const noexcept override {
+		return _isDCompPresenting && !_dxgiSwapChain;
+	}
+
 	bool OnResize() noexcept override;
 
 	void OnEndResize(bool& shouldRedraw) noexcept override;

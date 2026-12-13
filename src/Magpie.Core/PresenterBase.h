@@ -19,6 +19,10 @@ public:
 	virtual HRESULT EndFrame(bool waitForGpu = false) noexcept = 0;
 	virtual void CancelFrame() noexcept {}
 
+	// A DXGI swap chain can synchronously enter the window procedure.
+	// Only a presenter that stays on composition surfaces may opt in.
+	virtual bool UsesCompositionOnly() const noexcept { return false; }
+
 	virtual bool OnResize() noexcept = 0;
 
 	virtual void OnEndResize(bool& shouldRedraw) noexcept {

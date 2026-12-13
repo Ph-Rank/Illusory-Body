@@ -97,6 +97,7 @@ void Renderer::CaptureFenceAge::Log(std::string_view from) const noexcept {
 Renderer::Renderer() noexcept : _runId(ScalingWindow::RunId()) {}
 
 Renderer::~Renderer() noexcept {
+	_composition.Stop();
 	_hKeyboardHook.reset();
 
 	if (_backendThread.joinable()) {
@@ -203,21 +204,10 @@ ScalingError Renderer::Initialize(HWND hwndAttach, OverlayOptions& overlayOption
 	if (const auto result = waitForStartup(sharedTextureHandle); result != ScalingError::NoError) return result;
 	if (!sharedTextureHandle) return ScalingError::ScalingFailedGeneral;
 
-	// 获取共享纹理
-	HRESULT hr = _frontendResources.GetD3DDevice()->OpenSharedResource(
-		sharedTextureHandle, IID_PPV_ARGS(_frontendSharedTexture.put()));
-	if (FAILED(hr)) {
-		Logger::Get().ComError("OpenSharedResource 失败", hr);
+	if (const HRESULT hr = _OpenDisplay(sharedTextureHandle); FAILED(hr)) {
+		Logger::Get().ComError("Open display texture", hr);
 		return ScalingError::ScalingFailedGeneral;
 	}
-
-	_frontendSharedTextureMutex = _displayFrames.Fenced() ? nullptr : _frontendSharedTexture.try_as<IDXGIKeyedMutex>();
-	if (!_displayFrames.Fenced() && !_frontendSharedTextureMutex) {
-		Logger::Get().Error("The frontend shared texture has no keyed mutex");
-		return ScalingError::ScalingFailedGeneral;
-	}
-
-	_UpdateDestRect();
 
 	Logger::Get().Info(fmt::format("目标矩形: {},{},{},{} ({}x{})",
 		_destRect.left, _destRect.top, _destRect.right, _destRect.bottom,
@@ -225,10 +215,20 @@ ScalingError Renderer::Initialize(HWND hwndAttach, OverlayOptions& overlayOption
 
 	// The player has a native auto-hiding toolbar. Windows supplies the local
 	// pointer and WGC supplies the pointer in a companion picture.
-	if (options.isolatedCapture) return ScalingError::NoError;
+	if (options.isolatedCapture) {
+		if (_presenter->UsesCompositionOnly() && !_composition.Start([this](const auto& request) noexcept {
+			// A read can consume a newer frame than the one that triggered it.
+			if (request.publication > _lastPresentation.load(std::memory_order_acquire)) {
+				_PresentFrame(request, false, false);
+			}
+		})) {
+			Logger::Get().Warn("Composition worker unavailable, presenting inline");
+		}
+		return ScalingError::NoError;
+	}
 
 	if (!_cursorDrawer.Initialize(_frontendResources)) {
-		Logger::Get().ComError("初始化 CursorDrawer 失败", hr);
+		Logger::Get().Error("初始化 CursorDrawer 失败");
 		return ScalingError::ScalingFailedGeneral;
 	}
 
@@ -486,7 +486,15 @@ winrt::fire_and_forget Renderer::_ReadSourceSnapshot(CaptureSnapshotCallback cal
 }
 
 bool Renderer::_FrontendRender(bool waitForGpu) noexcept {
-	if (_renderFailed.load() || !_displayFrames.Published()) {
+	_composition.Drain();
+	const auto& window = ScalingWindow::Get();
+	return _PresentFrame({ window.RendererRect(), _destRect, _displayFrames.Published() },
+		!window.Options().isolatedCapture, waitForGpu);
+}
+
+// Never look up window geometry, query input or touch ImGui on the worker.
+bool Renderer::_PresentFrame(const Graphics::CompositionRequest& request, bool overlay, bool waitForGpu) noexcept {
+	if (_renderFailed.load() || !request.publication) {
 		return false;
 	}
 	Graphics::DisplayTarget frame;
@@ -496,10 +504,8 @@ bool Renderer::_FrontendRender(bool waitForGpu) noexcept {
 		return false;
 	}
 
-	const auto& window = ScalingWindow::Get();
 	auto* context = _frontendResources.GetD3DDC();
-	const bool overlay = !window.Options().isolatedCapture;
-	const auto blit = frame.Plan(window.RendererRect(), _destRect);
+	const auto blit = frame.Plan(request.canvas, request.content);
 	hr = blit ? frame.Prepare(context, _letterbox, *blit, overlay) : E_BOUNDS;
 	if (FAILED(hr)) {
 		_presenter->CancelFrame();
@@ -531,7 +537,7 @@ bool Renderer::_FrontendRender(bool waitForGpu) noexcept {
 		// image eligible for redraw even if no additional capture arrives.
 		return false;
 	}
-	_lastPresentation = position;
+	_lastPresentation.store(position, std::memory_order_release);
 	return true;
 }
 
@@ -542,15 +548,22 @@ bool Renderer::Render(bool force, bool waitForGpu) noexcept {
 	}
 	const auto published = _displayFrames.Published();
 	if (!published) return false;
-	if (!force && published <= _lastPresentation && (ScalingWindow::Get().Options().isolatedCapture ||
+	const auto submitted = _lastPresentation.load(std::memory_order_acquire);
+	const auto& window = ScalingWindow::Get();
+	if (!force && published <= submitted && (window.Options().isolatedCapture ||
 		(!_cursorDrawer.NeedRedraw() && !_overlayDrawer.NeedRedraw(_stepTimer.GetFPS())))) {
 		return false;
 	}
 
+	// A successful return can make the window visible. Show it only after
+	// the first actual submission, including the first one after a resize.
+	if (submitted && !force && !waitForGpu &&
+		_composition.Submit({ window.RendererRect(), _destRect, published })) return false;
 	return _FrontendRender(waitForGpu);
 }
 
 bool Renderer::OnResize() noexcept {
+	_composition.Drain();
 	if (_renderFailed.load()) {
 		return false;
 	}
@@ -591,26 +604,15 @@ bool Renderer::OnResize() noexcept {
 		return false;
 	}
 
-	// 获取共享纹理
-	HRESULT hr = _frontendResources.GetD3DDevice()->OpenSharedResource(
-		sharedTextureHandle, IID_PPV_ARGS(_frontendSharedTexture.put()));
-	if (FAILED(hr)) {
-		_StopOnRenderFailure("Open the resized shared texture", hr);
+	if (const HRESULT hr = _OpenDisplay(sharedTextureHandle); FAILED(hr)) {
+		_StopOnRenderFailure("Open the resized display texture", hr);
 		return false;
 	}
-
-	_frontendSharedTextureMutex = _displayFrames.Fenced() ? nullptr : _frontendSharedTexture.try_as<IDXGIKeyedMutex>();
-	if (!_displayFrames.Fenced() && !_frontendSharedTextureMutex) {
-		_StopOnRenderFailure("Open the resized shared texture keyed mutex", E_NOINTERFACE);
-		return false;
-	}
-	_lastPresentation = 0;
-
-	_UpdateDestRect();
 	return true;
 }
 
 void Renderer::OnEndResize() noexcept {
+	_composition.Drain();
 	bool shouldRedraw = false;
 	_presenter->OnEndResize(shouldRedraw);
 
@@ -620,7 +622,8 @@ void Renderer::OnEndResize() noexcept {
 }
 
 void Renderer::OnMove() noexcept {
-	_UpdateDestRect();
+	const auto& window = ScalingWindow::Get();
+	_destRect = AlignOutput(window.RendererRect(), _displaySize, window.Options().outputAlignment);
 }
 
 void Renderer::SwitchToolbarState() noexcept {
@@ -1232,11 +1235,24 @@ bool Renderer::_SetComparisonExtent(ID3D11Texture2D* output) noexcept {
 	return true;
 }
 
-void Renderer::_UpdateDestRect() noexcept {
+// Startup and resize use the same binding transaction. The composition
+// worker is idle here. Mere movement never calls into the graphics driver.
+HRESULT Renderer::_OpenDisplay(HANDLE sharedTexture) noexcept {
+	winrt::com_ptr<ID3D11Texture2D> texture;
+	const HRESULT hr = _frontendResources.GetD3DDevice()->OpenSharedResource(
+		sharedTexture, IID_PPV_ARGS(texture.put()));
+	if (FAILED(hr)) return hr;
+	winrt::com_ptr<IDXGIKeyedMutex> mutex;
+	if (!_displayFrames.Fenced() && !(mutex = texture.try_as<IDXGIKeyedMutex>())) return E_NOINTERFACE;
+
 	D3D11_TEXTURE2D_DESC desc{};
-	_frontendSharedTexture->GetDesc(&desc);
-	const auto& window = ScalingWindow::Get();
-	_destRect = AlignOutput(window.RendererRect(), {LONG(desc.Width), LONG(desc.Height)}, window.Options().outputAlignment);
+	texture->GetDesc(&desc);
+	_displaySize = { LONG(desc.Width), LONG(desc.Height) };
+	_frontendSharedTexture = std::move(texture);
+	_frontendSharedTextureMutex = std::move(mutex);
+	_lastPresentation.store(0, std::memory_order_release);
+	OnMove();
+	return S_OK;
 }
 
 HANDLE Renderer::_CreateSharedTexture(ID3D11Texture2D* effectsOutput) noexcept {

@@ -57,6 +57,7 @@ try {
     }
     Invoke-CoreCheck (Join-Path $out 'bin/InputTests.exe') $inputArguments
     Test-NativeWorker 'RenderThreadTests' @('User32.lib')
+    Test-NativeWorker 'CompositionQueueTests' @('User32.lib','Ole32.lib')
     Test-NativeWorker 'CaptureRetirementTests' @('User32.lib','WindowsApp.lib','RuntimeObject.lib','OleAut32.lib')
     Test-NativeWorker 'DispatcherTests' @('User32.lib','WindowsApp.lib','RuntimeObject.lib','CoreMessaging.lib')
     if ($Graphics) {

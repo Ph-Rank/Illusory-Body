@@ -201,8 +201,10 @@ bool DeviceResources::_TryCreateD3DDevice(const winrt::com_ptr<IDXGIAdapter1>& a
 	if (DirectXHelper::IsDebugLayersAvailable()) {
 		createDeviceFlags |= D3D11_CREATE_DEVICE_DEBUG;
 	}
-	// WGC 和 D3D11_CREATE_DEVICE_SINGLETHREADED 不兼容
-	if (isForeground || ScalingWindow::Get().Options().captureMethod != CaptureMethod::GraphicsCapture) {
+	// WGC can access its D3D device on a callback thread. The player can
+	// transfer exclusive use of its presentation context to a worker.
+	const auto& options = ScalingWindow::Get().Options();
+	if (isForeground ? !options.isolatedCapture : options.captureMethod != CaptureMethod::GraphicsCapture) {
 		createDeviceFlags |= D3D11_CREATE_DEVICE_SINGLETHREADED;
 	}
 #ifdef MP_USE_COMPSWAPCHAIN

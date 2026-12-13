@@ -11,6 +11,7 @@
 #include "StepTimer.h"
 #include "DisplayBlit.h"
 #include "FrameExchange.h"
+#include "CompositionQueue.h"
 #include "RenderThreadLink.h"
 #include "VnSharedViewport.h"
 
@@ -89,6 +90,8 @@ public:
 private:
 	bool _FrontendRender(bool waitForGpu = false) noexcept;
 
+	bool _PresentFrame(const Graphics::CompositionRequest& request, bool overlay, bool waitForGpu) noexcept;
+
 	void _BackendThreadProc() noexcept;
 
 	std::optional<HANDLE> _InitBackend() noexcept;
@@ -111,7 +114,7 @@ private:
 	ID3D11Texture2D* _ResizeEffects(bool useOriginalCapture = false) noexcept;
 	bool _SetComparisonExtent(ID3D11Texture2D* output) noexcept;
 
-	void _UpdateDestRect() noexcept;
+	HRESULT _OpenDisplay(HANDLE sharedTexture) noexcept;
 
 	HANDLE _CreateSharedTexture(ID3D11Texture2D* effectsOutput) noexcept;
 
@@ -158,7 +161,9 @@ private:
 
 	winrt::com_ptr<ID3D11Texture2D> _frontendSharedTexture;
 	winrt::com_ptr<IDXGIKeyedMutex> _frontendSharedTextureMutex;
-	uint64_t _lastPresentation = 0;
+	Graphics::CompositionQueue _composition;
+	std::atomic<uint64_t> _lastPresentation{};
+	SIZE _displaySize{};
 	RECT _destRect{};
 	
 	std::thread _backendThread;
