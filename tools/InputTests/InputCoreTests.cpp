@@ -317,19 +317,31 @@ void TestAbi() {
 	motion.SetOrigin<2>({125, 125});
 	Check(motion.RelativeDelta().x == 3 && motion.RelativeDelta({1, 0}).x == 3, "projection warp");
 	stream.Motion(stamp, motion);
-	Check(stream.Button(stamp, up, true).route == Route::Consumed, "hook before raw");
+	Check(stream.Button(stamp, up, ButtonOrder::HeldUp).route == Route::Consumed, "hook before raw");
 	const auto commands = stream.Raw(stamp, {1, 0}, false, up);
 	Check(commands.movement == Movement::Relative && commands.position.x == 3 &&
 		commands.before.y == 570 && commands.time == 100 && !commands.deadline &&
-		commands.release.message == up.message && commands.release.physical.y == 125, "motion then release");
+		commands.priorEdge.message == up.message && commands.priorEdge.physical.y == 125, "motion then release");
 	stream.Raw(stamp, {}, false, up);
 	stream.Motion(stamp, motion);
-	Check(stream.Button(stamp, up, true).route == Route::ReleaseFirst, "raw before hook");
+	Check(stream.Button(stamp, up, ButtonOrder::HeldUp).route == Route::ReleaseFirst, "raw before hook");
 	Check(stream.Advance({130, 120, stamp.epoch}).position.x == 3, "release then motion");
 	stream.Motion(stamp, motion);
 	Check(stream.Advance({150, 125, {8, 5, 3}}).movement == Movement::None, "invalidate pending motion");
 	stream.Reset();
 	Check(!stream.Deadline(), "no residual deadline");
+	const Edge down{WM_LBUTTONDOWN, 0, {128, 125}};
+	Check(stream.Motion(stamp, motion).deadline == 118, "motion keeps original budget");
+	Check(stream.Button(stamp, down, ButtonOrder::Press).route == Route::Consumed, "press waits for motion");
+	const auto click = stream.Raw(stamp, {128, 125}, true, {});
+	Check(click.movement == Movement::Absolute && click.position.x == 128 &&
+		click.priorEdge.message == down.message && !stream.Deadline(), "tablet packet before pending press");
+	Check(stream.Button(stamp, up, ButtonOrder::HeldUp).route == Route::Continue, "press committed only once");
+	stream.Motion(stamp, motion);
+	stream.Button(stamp, down, ButtonOrder::Press);
+	const auto prior = stream.Motion(stamp, motion);
+	Check(prior.movement == Movement::Relative && prior.position.x == 3 &&
+		prior.priorEdge.message == down.message && stream.Deadline() == 118, "motion cannot overtake press");
 }
 
 void TestLayout() {

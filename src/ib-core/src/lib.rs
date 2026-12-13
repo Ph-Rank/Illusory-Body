@@ -15,7 +15,7 @@ mod tests;
 
 use core::mem::{MaybeUninit, align_of, needs_drop, size_of};
 use motion::{Point, Sample};
-use stream::{Commands, Edge, Epoch, Stamp, Stream};
+use stream::{ButtonOrder, Commands, Edge, Epoch, Stamp, Stream};
 
 // The corresponding C++ ABI checks are in VnInputCore.h. The state is
 // opaque, never shared between processes and never copied by the host.
@@ -54,7 +54,7 @@ pub extern "C" fn ib_mouse_init(storage: &mut MaybeUninit<Stream>) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn ib_mouse_motion(state: &mut Stream, stamp: Stamp, sample: &Sample) -> u64 {
+pub extern "C" fn ib_mouse_motion(state: &mut Stream, stamp: Stamp, sample: &Sample) -> Commands {
     state.on_motion(stamp, *sample)
 }
 
@@ -63,9 +63,14 @@ pub extern "C" fn ib_mouse_button(
     state: &mut Stream,
     stamp: Stamp,
     edge: Edge,
-    held_up: u32,
+    order: u32,
 ) -> Commands {
-    state.on_button(stamp, edge, held_up != 0)
+    let order = match order {
+        1 => ButtonOrder::HeldUp,
+        2 => ButtonOrder::Press,
+        _ => ButtonOrder::Other,
+    };
+    state.on_button(stamp, edge, order)
 }
 
 #[unsafe(no_mangle)]

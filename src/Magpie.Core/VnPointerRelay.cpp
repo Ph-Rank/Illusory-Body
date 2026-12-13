@@ -1803,7 +1803,7 @@ struct Broker {
 	// Windows. Re-check ownership if delivering motion caused a desktop exit.
 	void ApplyLocal(const InputCore::Commands& command, InputCore::Epoch epoch) noexcept {
 		const auto moved = command.movement != InputCore::Movement::None;
-		if ((!moved && !command.release.message) || !lastLocal) return;
+		if ((!moved && !command.priorEdge.message) || !lastLocal) return;
 		const auto now = GetTickCount64();
 		const auto view = ReadViewForInput(now, true);
 		if (!view || !view->active || (!view->IsFresh(now) && !CanBufferLocal(*view, now)) || state.stop ||
@@ -1813,10 +1813,15 @@ struct Broker {
 			return;
 		}
 		if (moved) CommitLocalMotion(command, *view, now);
-		const auto& up = command.release;
-		if (up.message && lastLocal && !state.stop && state.views.Current().layout == epoch.layout &&
+		const auto& edge = command.priorEdge;
+		if (!edge.message) return;
+		// A pending press follows its motion across the picture boundary.
+		// Hand it to the existing desktop replay queue only on that exit.
+		if (moved && localDesktopExit && localDesktopExit->sequence == epoch.physical + 1 &&
+			HoldDesktopButton(edge.message, edge.data)) return;
+		if (lastLocal && !state.stop && state.views.Current().layout == epoch.layout &&
 			LocalEpoch(view->layout) == epoch && GetForegroundWindow() == state.game)
-			QueueLogicalInput(up.message, up.data, *lastLocal, up.physical, *view, now, true);
+			QueueLogicalInput(edge.message, edge.data, *lastLocal, edge.physical, *view, now, true);
 	}
 
 	void CommitLocalMotion(const InputCore::Commands& motion, const View& view, ULONGLONG now) noexcept {
@@ -2019,7 +2024,10 @@ struct Broker {
 			const auto* button = FindButtonTransition(message, HIWORD(mouse.mouseData));
 			const bool heldUp = button && message == button->up && lastLocal && (held & ButtonBit(*button));
 			const auto stamp = LocalStamp(view.layout, mouse.time);
-			const auto commands = localStream.Button(stamp, {message, mouse.mouseData, mouse.pt}, heldUp);
+			using InputCore::ButtonOrder;
+			const auto order = heldUp ? ButtonOrder::HeldUp :
+				(button && message == button->down ? ButtonOrder::Press : ButtonOrder::Other);
+			const auto commands = localStream.Button(stamp, {message, mouse.mouseData, mouse.pt}, order);
 			ApplyLocal(commands, stamp.epoch);
 			if (commands.route == InputCore::Route::ReleaseFirst && lastLocal)
 				return QueueLogicalInput(message, mouse.mouseData, *lastLocal, mouse.pt, view, now, true, true);
@@ -2040,7 +2048,7 @@ struct Broker {
 				QueueLogicalInput(WM_MOUSEMOVE, 0, mouse.pt, mouse.pt, view, now, true);
 			}
 			if (!lastLocal) return std::nullopt;
-			const bool settled = !recovered && commands.movement == InputCore::Movement::None && !commands.release.message;
+			const bool settled = !recovered && commands.movement == InputCore::Movement::None && !commands.priorEdge.message;
 			return QueueLogicalInput(message, mouse.mouseData, *lastLocal, mouse.pt, view, now, true, settled);
 		}
 		if (!lastLocal) {
@@ -2062,7 +2070,7 @@ struct Broker {
 			const auto other = nativePlacement->OtherOrigin(stamp, *origin);
 			if (other && LinearPointer()) sample.SetConcurrentOrigin(*other);
 		}
-		localStream.Motion(stamp, sample);
+		ApplyLocal(localStream.Motion(stamp, sample), stamp.epoch);
 		return Disposition::Consumed;
 	}
 

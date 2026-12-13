@@ -60,6 +60,9 @@ impl PendingEdge {
 enum Phase {
     #[default]
     Tracking,
+    // DOWN arrived after a hook move, but the device packet identifying
+    // that movement (absolute position or relative delta) has not arrived.
+    AfterMotion(Edge),
     // Only a hook edge can cause a release. A raw edge establishes ordering.
     AwaitDevice(PendingEdge),
     AwaitHook(PendingEdge),
@@ -92,7 +95,14 @@ pub enum Movement {
     Absolute,
 }
 
-/// Execute motion, then a buffered hook release, then route the incoming
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonOrder {
+    Other,
+    HeldUp,
+    Press,
+}
+
+/// Execute motion, then a buffered hook edge, then route the incoming
 /// event. ReleaseFirst bypasses all pending *later* movement.
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
@@ -103,7 +113,7 @@ pub struct Commands {
     pub position: Point,
     pub before: Point,
     pub time: u32,
-    pub release: Edge,
+    pub prior_edge: Edge,
 }
 
 #[derive(Debug, Default)]
@@ -132,12 +142,19 @@ impl Stream {
     pub fn deadline(&self) -> u64 {
         match self.phase {
             Phase::AwaitDevice(edge) | Phase::AwaitHook(edge) => edge.deadline,
-            Phase::Tracking => self.motion.map_or(0, |m| m.deadline),
+            Phase::Tracking | Phase::AfterMotion(_) => self.motion.map_or(0, |m| m.deadline),
         }
     }
 
-    pub fn on_motion(&mut self, stamp: Stamp, sample: Sample) -> u64 {
+    pub fn on_motion(&mut self, stamp: Stamp, sample: Sample) -> Commands {
         self.begin(stamp.epoch);
+        let mut out = Commands::default();
+        // Never merge motion on opposite sides of a press. Missing device
+        // data can delay an edge only until the original motion deadline,
+        // another hook event, or invalidation of the input epoch.
+        if matches!(self.phase, Phase::AfterMotion(_)) {
+            self.flush_motion(&mut out);
+        }
         let delta = sample.relative(None);
         let motion = self.motion.get_or_insert(Motion {
             latest: sample,
@@ -151,7 +168,8 @@ impl Stream {
         motion.delta = motion.delta + delta;
         motion.confirmed_absolute = None;
         // Additional reports cannot keep an earlier event alive indefinitely.
-        self.deadline()
+        out.deadline = self.deadline();
+        out
     }
 
     fn flush_motion(&mut self, out: &mut Commands) {
@@ -169,17 +187,22 @@ impl Stream {
         out.position = if absolute { m.latest.proposed } else { m.delta };
         out.before = m.latest.before;
         out.time = m.time;
+        if let Phase::AfterMotion(down) = self.phase {
+            self.phase = Phase::Tracking;
+            out.prior_edge = down;
+        }
     }
 
     fn drain(&mut self, out: &mut Commands) {
         self.flush_motion(out);
         if let Phase::AwaitDevice(prior) = core::mem::take(&mut self.phase) {
-            out.release = prior.edge;
+            out.prior_edge = prior.edge;
         }
     }
 
-    pub fn on_button(&mut self, stamp: Stamp, edge: Edge, held_up: bool) -> Commands {
+    pub fn on_button(&mut self, stamp: Stamp, edge: Edge, order: ButtonOrder) -> Commands {
         self.begin(stamp.epoch);
+        let held_up = order == ButtonOrder::HeldUp;
         let mut out = Commands::default();
         if let Phase::AwaitHook(raw) = self.phase
             && held_up
@@ -189,6 +212,12 @@ impl Stream {
             out.route = Route::ReleaseFirst;
         } else if matches!(self.phase, Phase::Tracking) && held_up && self.motion.is_some() {
             self.phase = Phase::AwaitDevice(PendingEdge::new(edge, stamp));
+            out.route = Route::Consumed;
+        } else if matches!(self.phase, Phase::Tracking)
+            && order == ButtonOrder::Press
+            && self.motion.is_some_and(|m| m.confirmed_absolute.is_none())
+        {
+            self.phase = Phase::AfterMotion(edge);
             out.route = Route::Consumed;
         } else {
             self.drain(&mut out);
@@ -227,7 +256,7 @@ impl Stream {
                 self.flush_motion(&mut out);
             }
             if let Phase::AwaitDevice(hook) = core::mem::take(&mut self.phase) {
-                out.release = hook.edge;
+                out.prior_edge = hook.edge;
             }
         } else if up.message != 0 && matches!(self.phase, Phase::Tracking) {
             self.phase = Phase::AwaitHook(PendingEdge::new(up, stamp));

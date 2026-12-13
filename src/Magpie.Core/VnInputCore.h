@@ -50,6 +50,7 @@ struct Sample {
 };
 
 enum class Route : uint32_t { Continue, Consumed, ReleaseFirst };
+enum class ButtonOrder : uint32_t { Other, HeldUp, Press };
 enum class Movement : uint32_t { None, Relative, Absolute };
 struct Commands {
     ULONGLONG deadline;
@@ -57,18 +58,18 @@ struct Commands {
     Movement movement;
     POINT position, before;
     DWORD time;
-    Edge release;
+    Edge priorEdge;
 };
 
 static_assert(sizeof(Stamp) == 24 && sizeof(Sample) == 44 && sizeof(Commands) == 56 && sizeof(Edge) == 16);
-static_assert(offsetof(Commands, release) == 36 && offsetof(Stamp, epoch) == 12);
+static_assert(offsetof(Commands, priorEdge) == 36 && offsetof(Stamp, epoch) == 12);
 
 namespace Detail {
 struct alignas(8) Storage { std::byte data[128]; };
 extern "C" {
     void ib_mouse_init(Storage&) noexcept;
-    uint64_t ib_mouse_motion(Storage&, Stamp, const Sample&) noexcept;
-    Commands ib_mouse_button(Storage&, Stamp, Edge, uint32_t) noexcept;
+    Commands ib_mouse_motion(Storage&, Stamp, const Sample&) noexcept;
+    Commands ib_mouse_button(Storage&, Stamp, Edge, ButtonOrder) noexcept;
     Commands ib_mouse_raw(Storage&, Stamp, POINT, uint32_t, Edge) noexcept;
     Commands ib_mouse_advance(Storage&, Stamp) noexcept;
     uint64_t ib_mouse_device(Storage&, Epoch, uint32_t) noexcept;
@@ -92,11 +93,11 @@ public:
         _deadline = 0;
     }
     ULONGLONG Deadline() const noexcept { return _deadline; }
-    void Motion(Stamp stamp, const Sample& sample) noexcept {
-        _deadline = Detail::ib_mouse_motion(_storage, stamp, sample);
+    Commands Motion(Stamp stamp, const Sample& sample) noexcept {
+        return Accept(Detail::ib_mouse_motion(_storage, stamp, sample));
     }
-    Commands Button(Stamp stamp, Edge edge, bool heldUp) noexcept {
-        return Accept(Detail::ib_mouse_button(_storage, stamp, edge, heldUp));
+    Commands Button(Stamp stamp, Edge edge, ButtonOrder order) noexcept {
+        return Accept(Detail::ib_mouse_button(_storage, stamp, edge, order));
     }
     Commands Raw(Stamp stamp, POINT value, bool absolute, Edge up) noexcept {
         return Accept(Detail::ib_mouse_raw(_storage, stamp, value, absolute, up));
