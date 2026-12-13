@@ -9,6 +9,7 @@
 #include "PresenterBase.h"
 #include "ScalingRuntime.h"
 #include "StepTimer.h"
+#include "FrameExchange.h"
 #include "RenderThreadLink.h"
 #include "VnSharedViewport.h"
 
@@ -155,7 +156,7 @@ private:
 
 	winrt::com_ptr<ID3D11Texture2D> _frontendSharedTexture;
 	winrt::com_ptr<IDXGIKeyedMutex> _frontendSharedTextureMutex;
-	uint64_t _lastPresentedKey = 0;
+	uint64_t _lastPresentation = 0;
 	RECT _destRect{};
 	
 	std::thread _backendThread;
@@ -255,7 +256,7 @@ private:
 	Graphics::RenderJobs _jobs;
 
 	// 可由所有线程访问
-	std::atomic<uint64_t> _sharedTextureMutexKey = 0;
+	Graphics::FrameExchange _displayFrames;
 	std::atomic<bool> _renderFailed = false;
 	std::atomic<bool> _measurePlayerProcessing = false;
 	std::atomic<uint32_t> _playerProcessingUs = 0;

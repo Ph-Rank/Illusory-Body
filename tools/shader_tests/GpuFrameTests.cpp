@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // No desktop capture or windows. Two D3D11 devices exchange synthetic frames
-// using the renderer's keyed mutex order, including recreation after a resize.
+// using the renderer's frame exchange, including recreation after a resize.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -17,6 +17,7 @@
 #include <set>
 #include <string_view>
 #include <vector>
+#include "../../src/Magpie.Core/FrameExchange.h"
 #include "../../src/Magpie.Core/GraphicsFence.h"
 #include "PlanCoverage.h"
 
@@ -73,7 +74,7 @@ struct Gpu {
 	}
 };
 
-void Exercise(Gpu& writer, Gpu& reader, UINT width, UINT height) {
+void Exercise(Gpu& writer, Gpu& reader, Graphics::FrameExchange& exchange, UINT width, UINT height) {
 	D3D11_TEXTURE2D_DESC desc{};
 	desc.Width = width;
 	desc.Height = height;
@@ -104,8 +105,16 @@ void Exercise(Gpu& writer, Gpu& reader, UINT width, UINT height) {
 	auto staging = reader.Texture(desc);
 	Check(consume->AcquireSync(1, 0) == WAIT_TIMEOUT, "reader cannot acquire an unpublished frame");
 
+	exchange.Restart();
+	uint64_t position = 0;
+	bool copied = false;
+	Check(!exchange.Published(), "old texture publication survived replacement");
+	Check(exchange.Read(consume.Get(), position, [&]() noexcept { copied = true; }) == S_FALSE &&
+		!copied && !position, "forced read before first frame");
+	Check(exchange.Write(writer.context.Get(), nullptr, [&]() noexcept { copied = true; }) == E_NOINTERFACE &&
+		!copied && !exchange.Published(), "unavailable writer cannot publish");
+	const auto draw = [&]() noexcept { reader.context->CopyResource(displayed.Get(), imported.Get()); };
 	std::array<double, 40> timings{};
-	uint64_t key = 0;
 	for (size_t frame = 0; frame < timings.size(); ++frame) {
 		const auto start = Clock::now();
 		const uint32_t color = uint32_t(0xff000000u | ((frame + 1) * 0x010305u));
@@ -113,13 +122,21 @@ void Exercise(Gpu& writer, Gpu& reader, UINT width, UINT height) {
 			float((color >> 16) & 255u) / 255.0f, 1.0f };
 		writer.context->ClearRenderTargetView(view.Get(), values);
 		writer.Finish();
-		Ok(publish->AcquireSync(key++, 1500), "acquire write");
-		writer.context->CopyResource(shared.Get(), image.Get());
-		Ok(publish->ReleaseSync(key), "publish");
-		writer.context->Flush();
-		Ok(consume->AcquireSync(key++, 1500), "acquire read");
-		reader.context->CopyResource(displayed.Get(), imported.Get());
-		Ok(consume->ReleaseSync(key), "consume");
+		const auto prior = exchange.Published();
+		bool reservedOnly = false;
+		Ok(exchange.Write(writer.context.Get(), publish.Get(), [&]() noexcept {
+			reservedOnly = exchange.Published() == prior;
+			writer.context->CopyResource(shared.Get(), image.Get());
+		}), "publish");
+		const auto published = exchange.Published();
+		Check(reservedOnly && published > position && published > prior, "completed writer advances publication");
+		Ok(exchange.Read(consume.Get(), position, draw), "consume");
+		Check(position >= published && published == exchange.Published(), "read cannot publish");
+		if (frame % 7 == 0) {
+			const auto last = position;
+			Ok(exchange.Read(consume.Get(), position, draw), "repeat displayed image");
+			Check(position >= last && published == exchange.Published(), "repaint cannot publish");
+		}
 		reader.Finish();
 		timings[frame] = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
 
@@ -151,10 +168,11 @@ void Run(IDXGIAdapter1* adapter, const wchar_t* name, Plans plans) {
 	Check(Graphics::AwaitSignal(writer.event, 0) == HRESULT_FROM_WIN32(ERROR_TIMEOUT), "timeout cannot signal success");
 	Check(FAILED(Graphics::CheckFence(2, 1, writer.device.Get())), "reject stale completion");
 	Check(FAILED(Graphics::CheckFence(2, UINT64_MAX, writer.device.Get())), "reject device loss");
-	Exercise(writer, reader, 1279, 719);
-	Exercise(writer, reader, 1920, 1080);
-	Exercise(writer, reader, 2560, 1440);
-	Exercise(writer, reader, 853, 479);
+	Graphics::FrameExchange exchange;
+	Exercise(writer, reader, exchange, 1279, 719);
+	Exercise(writer, reader, exchange, 1920, 1080);
+	Exercise(writer, reader, exchange, 2560, 1440);
+	Exercise(writer, reader, exchange, 853, 479);
 	if (plans != Plans::None) {
 		PlanCoverage::Exercise(writer.device.Get(), writer.context.Get(), plans == Plans::All);
 	}

@@ -48,7 +48,6 @@ enum class TakeScreenshotResult {
 	InternalError
 };
 
-static constexpr DWORD SharedTextureWaitMilliseconds = 1500;
 static constexpr DWORD RenderFenceWaitMilliseconds = 5000;
 // Limit only control operations, never the interval between captured frames.
 static constexpr DWORD BackendStartupWaitMilliseconds = 60000;
@@ -481,7 +480,7 @@ winrt::fire_and_forget Renderer::_ReadSourceSnapshot(CaptureSnapshotCallback cal
 }
 
 bool Renderer::_FrontendRender(bool waitForGpu) noexcept {
-	if (_renderFailed.load()) {
+	if (_renderFailed.load() || !_displayFrames.Published()) {
 		return false;
 	}
 	winrt::com_ptr<ID3D11Texture2D> frameTex;
@@ -512,15 +511,8 @@ bool Renderer::_FrontendRender(bool waitForGpu) noexcept {
 		d3dDC->ClearRenderTargetView(frameRtv.get(), BLACK);
 	}
 
-	const uint64_t submissionKey = ++_sharedTextureMutexKey;
-	hr = _frontendSharedTextureMutex->AcquireSync(submissionKey - 1, SharedTextureWaitMilliseconds);
-	if (hr != S_OK) {
-		_presenter->CancelFrame();
-		_StopOnRenderFailure("AcquireSync (frontend)", hr);
-		return false;
-	}
-
-	{
+	uint64_t position = 0;
+	hr = _displayFrames.Read(_frontendSharedTextureMutex.get(), position, [&]() noexcept {
 		D3D11_TEXTURE2D_DESC desc;
 		frameTex->GetDesc(&desc);
 		if ((LONG)desc.Width == _destRect.right - _destRect.left
@@ -538,12 +530,10 @@ bool Renderer::_FrontendRender(bool waitForGpu) noexcept {
 				nullptr
 			);
 		}
-	}
-
-	hr = _frontendSharedTextureMutex->ReleaseSync(submissionKey);
+	});
 	if (hr != S_OK) {
 		_presenter->CancelFrame();
-		_StopOnRenderFailure("ReleaseSync (frontend)", hr);
+		if (hr != S_FALSE) _StopOnRenderFailure("Read display texture", hr);
 		return false;
 	}
 
@@ -561,7 +551,7 @@ bool Renderer::_FrontendRender(bool waitForGpu) noexcept {
 		// image eligible for redraw even if no additional capture arrives.
 		return false;
 	}
-	_lastPresentedKey = submissionKey;
+	_lastPresentation = position;
 	return true;
 }
 
@@ -570,16 +560,11 @@ bool Renderer::Render(bool force, bool waitForGpu) noexcept {
 	if (!_presenter) {
 		return _detachedFrameReady.load(std::memory_order_acquire);
 	}
-	if (!force && _lastPresentedKey == _sharedTextureMutexKey.load(std::memory_order_relaxed)) {
-		if (_lastPresentedKey == 0) {
-			// 第一帧尚未完成
-			return false;
-		}
-
-		if (ScalingWindow::Get().Options().isolatedCapture ||
-			(!_cursorDrawer.NeedRedraw() && !_overlayDrawer.NeedRedraw(_stepTimer.GetFPS()))) {
-			return false;
-		}
+	const auto published = _displayFrames.Published();
+	if (!published) return false;
+	if (!force && published <= _lastPresentation && (ScalingWindow::Get().Options().isolatedCapture ||
+		(!_cursorDrawer.NeedRedraw() && !_overlayDrawer.NeedRedraw(_stepTimer.GetFPS())))) {
+		return false;
 	}
 
 	return _FrontendRender(waitForGpu);
@@ -610,7 +595,6 @@ bool Renderer::OnResize() noexcept {
 			return;
 		}
 
-		_sharedTextureMutexKey.store(0, std::memory_order_relaxed);
 		// Publish the replacement after the first redraw, including when
 		// a static source will not deliver another frame.
 		_BackendRender(outputTexture, true);
@@ -640,8 +624,7 @@ bool Renderer::OnResize() noexcept {
 		_StopOnRenderFailure("Open the resized shared texture keyed mutex", E_NOINTERFACE);
 		return false;
 	}
-	// 必须重置 _lastPresentedKey，确保不会和 _sharedTextureMutexKey 刚巧相同导致接下来的渲染被跳过
-	_lastPresentedKey = 0;
+	_lastPresentation = 0;
 
 	_UpdateDestRect();
 	return true;
@@ -1300,6 +1283,10 @@ HANDLE Renderer::_CreateSharedTexture(ID3D11Texture2D* effectsOutput) noexcept {
 
 	winrt::com_ptr<IDXGIResource> sharedDxgiRes = _backendSharedTexture.try_as<IDXGIResource>();
 
+	if (!_backendSharedTextureMutex || !sharedDxgiRes) {
+		Logger::Get().Error("Cannot synchronize the display texture");
+		return nullptr;
+	}
 	HANDLE sharedHandle = NULL;
 	HRESULT hr = sharedDxgiRes->GetSharedHandle(&sharedHandle);
 	if (FAILED(hr)) {
@@ -1307,6 +1294,7 @@ HANDLE Renderer::_CreateSharedTexture(ID3D11Texture2D* effectsOutput) noexcept {
 		return NULL;
 	}
 
+	_displayFrames.Restart();
 	return sharedHandle;
 }
 
@@ -1846,18 +1834,12 @@ void Renderer::_BackendRender(ID3D11Texture2D* effectsOutput, bool forced) noexc
 		_effectsProfiler.QueryTimings(d3dDC);
 	}
 
-	if (_backendSharedTextureMutex) {
-		// 渲染完成后再更新 _sharedTextureMutexKey，否则前端必须等待，降低光标流畅度
-		const uint64_t key = ++_sharedTextureMutexKey;
-		hr = _backendSharedTextureMutex->AcquireSync(key - 1, SharedTextureWaitMilliseconds);
+	if (_backendSharedTexture) {
+		hr = _displayFrames.Write(d3dDC, _backendSharedTextureMutex.get(), [&]() noexcept {
+			d3dDC->CopyResource(_backendSharedTexture.get(), effectsOutput);
+		});
 		if (hr != S_OK) {
-			_StopOnRenderFailure("AcquireSync (backend)", hr);
-			return;
-		}
-		d3dDC->CopyResource(_backendSharedTexture.get(), effectsOutput);
-		hr = _backendSharedTextureMutex->ReleaseSync(key);
-		if (hr != S_OK) {
-			_StopOnRenderFailure("ReleaseSync (backend)", hr);
+			_StopOnRenderFailure("Write display texture", hr);
 			return;
 		}
 	}
@@ -1873,10 +1855,6 @@ void Renderer::_BackendRender(ID3D11Texture2D* effectsOutput, bool forced) noexc
 		++_vnTimings->published;
 	}
 
-	if (_backendSharedTextureMutex) {
-		// https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11device-opensharedresource
-		d3dDC->Flush();
-	}
 	_PublishExternalTexture(effectsOutput);
 }
 
