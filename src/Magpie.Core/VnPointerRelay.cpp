@@ -1459,16 +1459,22 @@ struct Broker {
 			}
 			return Result::Delivered;
 		}
-		if ((request.originalRelease || (delivery && delivery->Release() && delivery->Accepted())) &&
-			request.physicalSequence == state.physical.load(std::memory_order_acquire) && MatchesDeliveryInput(state, request)) {
-			// The release reached the game while it owned capture. A successful
-			// release can remove capture before this acknowledgement.
+		if (request.originalRelease || (delivery && delivery->Release() && delivery->Accepted())) {
+			// A release already passed through the hook. The game may drop
+			// capture, change the hit window, or close a popup before the
+			// asynchronous key state changes. Acknowledge this exact edge,
+			// never revalidate it as a new dispatch or send a second up.
 			auto activity = state.buttonToRelease.load(std::memory_order_acquire);
 			const auto* button = TrackedButton(activity);
-			if (button && request.message == button->up && request.buttonData == button->data &&
-				GetAsyncKeyState(button->virtualKey) >= 0 &&
-				state.buttonToRelease.compare_exchange_strong(activity, 0, std::memory_order_acq_rel))
-				return Result::Delivered;
+			if (!button || request.message != button->up || request.buttonData != button->data ||
+				request.physicalSequence != state.physical.load(std::memory_order_acquire) ||
+				!MatchesDeliveryInput(state, request) || state.stop || !state.views.Current().Allows(request.layout) ||
+				GetForegroundWindow() != state.game)
+				return Result::Outside;
+			if (GetAsyncKeyState(button->virtualKey) < 0)
+				return GetTickCount64() <= request.AcknowledgeBy() ? Result::Pending : Result::Outside;
+			return state.buttonToRelease.compare_exchange_strong(activity, 0, std::memory_order_acq_rel) ?
+				Result::Delivered : Result::Outside;
 		}
 		const auto view = ReadView();
 		const auto now = GetTickCount64();
