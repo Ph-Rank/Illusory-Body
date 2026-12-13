@@ -2,6 +2,7 @@
 #include "pch.h"
 #include "VnProjectedInput.h"
 #include "VnPointerImage.h"
+#include "VnGameCursor.h"
 #include "VnPointerRelay.h"
 #include "VnInputCore.h"
 #include "VnContactPath.h"
@@ -229,10 +230,8 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	HWND outsideWindow{};
 	DWORD outsideThread{};
 	std::chrono::steady_clock::time_point outsideMoved;
-	HCURSOR originalCursor{};
-	wil::unique_any<HCURSOR, decltype(&DestroyCursor), DestroyCursor> pictureCursor;
+	InputCore::GameCursor gameCursor;
 	wil::unique_any<HCURSOR, decltype(&DestroyCursor), DestroyCursor> transparentCursor;
-	bool cursorKnown = false;
 	VnPointerImage displayedPointer;
 	struct LocalCursorRecovery {
 		VnPointerRelay::PointerReturn request;
@@ -567,7 +566,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	void ResumeMouseCursor(HWND receiver, POINT at) noexcept {
 		if (!std::exchange(touchCursorHidden, false)) return;
 		if (!returning && !touchInRange && WindowFromPoint(at) == receiver)
-			SetCursor(cursorKnown ? pictureCursor.get() : LoadCursorW(nullptr,IDC_ARROW));
+			SetCursor(gameCursor.OrArrow());
 	}
 	bool PrepareDisplayPointer(POINT expected, bool drawPointer) {
 		CURSORINFO state{sizeof(state)};
@@ -576,7 +575,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		// hidden the cursor, or when a software tap owns its own cursor display.
 		const bool visible = drawPointer && !touchCursorHidden && (state.flags & CURSOR_SHOWING) &&
 			!(state.flags & CURSOR_SUPPRESSED) && state.hCursor && state.hCursor != transparentCursor.get();
-		const HCURSOR shape = visible ? (cursorKnown ? pictureCursor.get() : state.hCursor) : nullptr;
+		const HCURSOR shape = visible ? gameCursor.Or(state.hCursor) : nullptr;
 		const bool visibleLocally = displayedPointer.Show(window,shape,expected) && shape;
 		POINT live{};
 		if (!GetCursorPos(&live) || !SamePoint(live,expected) || WindowFromPoint(live)!=window) {
@@ -908,7 +907,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			return;
 		}
 		displayedPointer.Move(at);
-		SetCursor(cursorKnown ? pictureCursor.get() : LoadCursorW(nullptr,IDC_ARROW));
+		SetCursor(gameCursor.OrArrow());
 		if (GetTickCount64()-returnStarted < PositionTimeout) Schedule(16);
 	}
 
@@ -1087,27 +1086,15 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 	}
 	void ReadGameCursor(bool sampled = false) noexcept {
 		CURSORINFO cursor{sizeof(cursor)};
-		if (!GetCursorInfo(&cursor) || ((cursor.flags & CURSOR_SUPPRESSED) && !touchInRange) ||
-			!SamePoint(cursor.ptScreenPos,lastNative) || !GameAt(lastNative)) return;
-		// Magnification can suppress the Windows cursor without changing
-		// the game's selection. Wait for a definite shape or a null handle.
-		if (pointerSession.IsNative() && relay->LocalGameCursorMasked() && !(cursor.flags & CURSOR_SHOWING) && cursor.hCursor) return;
-		const bool hasGameShape = (cursor.flags & CURSOR_SHOWING) ||
-			(touchInRange && (!sampled || (cursor.flags & CURSOR_SUPPRESSED)));
-		const HCURSOR game = hasGameShape ? cursor.hCursor : nullptr;
-		if (game==transparentCursor.get() && transparentCursor) return;
-		if (!game && touchInRange && (!sampled || (cursor.flags & CURSOR_SUPPRESSED))) return;
-		if (!touchInRange && game != LoadCursorW(nullptr,IDC_ARROW)) nativeCursorFeedback = true;
-		if (cursorKnown && game == originalCursor) return;
-		// CopyImage also handles animated cursors. Keep the native hotspot and
-		// size so a receiver showing a host cursor uses the same click point.
-		const auto copy = game ? static_cast<HCURSOR>(CopyImage(game,IMAGE_CURSOR,0,0,0)) : nullptr;
-		if (game && !copy) return;
-		pictureCursor.reset(copy);
-		originalCursor = game;
-		cursorKnown = true;
+		if (!GetCursorInfo(&cursor) || !SamePoint(cursor.ptScreenPos, lastNative) || !GameAt(lastNative)) return;
+		const InputCore::GameCursorReading reading{touchInRange, sampled,
+			pointerSession.IsNative() && relay->LocalGameCursorMasked(), transparentCursor.get()};
+		const auto game = reading.Resolve(cursor);
+		if (!game) return;
+		if (!touchInRange && *game != LoadCursorW(nullptr, IDC_ARROW)) nativeCursorFeedback = true;
+		if (!gameCursor.Update(*game)) return;
 		if ((hasDisplayPointer && !touchInRange) || (pointerSession.IsLocal() && pointerSession.Hovering() && !restoring)) {
-			hasDisplayPointer = displayedPointer.Show(window,pictureCursor.get(),lastVisual) && bool(pictureCursor);
+			hasDisplayPointer = displayedPointer.Show(window, gameCursor.Image(), lastVisual) && !gameCursor.Hidden();
 		}
 	}
 	bool ApplyGameCursor(HWND receiver) noexcept {
@@ -1119,11 +1106,11 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			SetCursor(transparentCursor.get());
 			return true;
 		}
-		if ((!cursorKnown && !touchCursorHidden) || !Current() || !GetCursorPos(&at) || WindowFromPoint(at) != receiver ||
+		if ((!gameCursor.Known() && !touchCursorHidden) || !Current() || !GetCursorPos(&at) || WindowFromPoint(at) != receiver ||
 			!ScalingWindow::Get().InputProjection().Contains(at)) return false;
 		if (receiver == window && localCursorAnchor && !SamePoint(at, *localCursorAnchor))
 			HideDisplayPointer();
-		SetCursor(touchCursorHidden ? nullptr : pictureCursor.get());
+		SetCursor(touchCursorHidden ? nullptr : gameCursor.Image());
 		return true;
 	}
 	void ObservePositionArrival(HWND receiver, WPARAM parameter) noexcept {
@@ -1488,7 +1475,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			}
 		}
 		if (current && SamePoint(actual, request.target) && WindowFromPoint(actual) == window)
-			SetCursor(pictureCursor ? pictureCursor.get() : LoadCursorW(nullptr, IDC_ARROW));
+			SetCursor(gameCursor.Image() ? gameCursor.Image() : LoadCursorW(nullptr, IDC_ARROW));
 		HideDisplayPointer();
 		return false;
 	}
@@ -1521,7 +1508,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		CURSORINFO visible{sizeof(visible)};
 		if (GetCursorInfo(&visible) && (touchCursorHidden || (transparentCursor && visible.hCursor == transparentCursor.get())) &&
 			WindowFromPoint(visible.ptScreenPos)==window && GetForegroundWindow()==source)
-			SetCursor(touchCursorHidden ? nullptr : (cursorKnown ? pictureCursor.get() : LoadCursorW(nullptr,IDC_ARROW)));
+			SetCursor(touchCursorHidden ? nullptr : gameCursor.OrArrow());
 		return true;
 	}
 	void Finish() {
@@ -1581,7 +1568,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 				!state.hCursor || state.hCursor==transparentCursor.get())) {
 				// Ending tablet hover and restoring the desktop cursor are separate
 				// Windows notifications. Keep the displayed copy until both arrive.
-				SetCursor(cursorKnown ? pictureCursor.get() : LoadCursorW(nullptr,IDC_ARROW));
+				SetCursor(gameCursor.OrArrow());
 				Schedule(6);
 				return;
 			}
@@ -1681,7 +1668,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		// its shape there without waiting for a later physical mouse message.
 		if (restoreNativeCursor && Current() && GetPhysicalCursorPos(&now) && SamePoint(now,lastVisual) &&
 			WindowFromPoint(now)==window)
-			SetCursor(cursorKnown ? pictureCursor.get() : LoadCursorW(nullptr,IDC_ARROW));
+			SetCursor(gameCursor.OrArrow());
 		StopTimer();
 		exiting = exitAcknowledged = restoring = false;
 		nativeHoverParked = restoringSoftwareMouse = false;
@@ -1776,7 +1763,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		sawClickCapture = false;
 		positionSamples = 0;
 		hoverTransfer = false;
-		cursorKnown = false;
+		gameCursor.Forget();
 		usedMouseFallback = false;
 		hasDisplayPointer = false;
 		previousMouseSample.reset();
@@ -2231,7 +2218,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 		Finish();
 		if (action != HandoffDecision::Settled || opened || returning || relayPointerReturn ||
 			!RelayAllowed() || CurrentStamp() != previous.stamp || !relayedInput.empty() ||
-			(cursorKnown && !pictureCursor)) return true;
+			gameCursor.Hidden()) return true;
 
 		CURSORINFO cursor{sizeof(cursor)};
 		if (GetCursorInfo(&cursor) && SamePoint(cursor.ptScreenPos, actual) && WindowFromPoint(actual) == window &&
@@ -2399,7 +2386,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			return timerArmed || wakePosted;
 		}
 		pendingLocalCursor.reset();
-		const auto shape = cursorKnown ? pictureCursor.get() : LoadCursorW(nullptr, IDC_ARROW);
+		const auto shape = gameCursor.OrArrow();
 		if (shape && displayedPointer.Show(window, shape, actual)) {
 			localCursorAnchor = actual;
 			awaitingSystemPointer = true;
@@ -2572,7 +2559,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			if (stillOwnsPoint && request.physicalSequence == relay->PhysicalSequence() &&
 				!opened && !returning && !touchCursorHidden && relayedInput.empty() &&
 				WindowFromPoint(actual) == window) {
-				if (const auto shape = cursorKnown ? pictureCursor.get() : LoadCursorW(nullptr, IDC_ARROW)) {
+				if (const auto shape = gameCursor.OrArrow()) {
 					SetCursor(shape);
 					CURSORINFO cursor{sizeof(cursor)};
 					if (!GetCursorInfo(&cursor) || (cursor.flags & CURSOR_SUPPRESSED) ||
@@ -2837,7 +2824,7 @@ struct VnProjectedInput::Session : std::enable_shared_from_this<Session> {
 			const auto at = useNative && wasNative && relay->LocalGameCursorMasked() ?
 				LocalImagePoint(projection).value_or(report.position) : report.position;
 			if (!previousLocal || !hasDisplayPointer) {
-				const auto shape = cursorKnown ? pictureCursor.get() : LoadCursorW(nullptr, IDC_ARROW);
+				const auto shape = gameCursor.OrArrow();
 				hasDisplayPointer = shape && displayedPointer.Show(window, shape, at);
 			} else {
 				hasDisplayPointer = displayedPointer.Move(at);

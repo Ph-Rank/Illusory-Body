@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "VnInputCore.h"
 #include "VnCursorMask.h"
+#include "VnGameCursor.h"
 #include "VnContactPath.h"
 #include "VnGestureQueue.h"
 #include "VnRelaySession.h"
@@ -329,6 +330,44 @@ struct CursorAdapter {
 	void CancelRefresh() noexcept { permit = false; }
 	void Trace(uint32_t) noexcept {}
 };
+
+void TestGameCursor() {
+	const auto arrow = LoadCursorW(nullptr, IDC_ARROW);
+	const auto cross = LoadCursorW(nullptr, IDC_CROSS);
+	const auto blank = LoadCursorW(nullptr, IDC_WAIT);
+	Check(arrow && cross && blank, "available system shapes");
+	GameCursor icon;
+	Check(!icon.Known() && !icon.Hidden() && icon.OrArrow() == arrow && icon.Or(cross) == cross,
+		"unknown cursor inherits the requested default");
+	Check(icon.Update(cross) && icon.Matches(cross) && icon.Image() && icon.Image() != cross,
+		"owns an independent cursor copy");
+	const auto original = icon.Image();
+	Check(!icon.Update(cross) && icon.Image() == original, "stationary shape needs no copy");
+	icon.Forget();
+	Check(!icon.Matches(cross) && icon.Image() == original && icon.OrArrow() == arrow,
+		"ending a gesture retains the last image until replacement");
+	Check(icon.Update(nullptr) && icon.Hidden() && !icon.OrArrow() && !icon.Or(arrow),
+		"null selection overrides the arrow fallback");
+	Check(icon.Update(cross) && !icon.Hidden(), "can switch back from the hidden cursor");
+
+	const GameCursorReading local{false, false, true, blank};
+	const GameCursorReading touch{true, false, false, blank};
+	const GameCursorReading sample{true, true, false, blank};
+	CURSORINFO c{sizeof(c), CURSOR_SHOWING, cross};
+	Check(local.Resolve(c) == cross && touch.Resolve(c) == cross, "use visible game image");
+	c.hCursor = blank;
+	Check(!local.Resolve(c) && !touch.Resolve(c), "never adopt our transparent guard");
+	c.flags = CURSOR_SUPPRESSED;
+	c.hCursor = cross;
+	Check(!local.Resolve(c) && touch.Resolve(c) == cross && sample.Resolve(c) == cross,
+		"touch contact can carry a suppressed image");
+	c.flags = 0;
+	Check(!local.Resolve(c) && touch.Resolve(c) == cross && sample.Resolve(c) == nullptr,
+		"desktop masking withholds evidence");
+	c.hCursor = nullptr;
+	Check(local.Resolve(c) == nullptr && !touch.Resolve(c) && sample.Resolve(c) == nullptr,
+		"explicit null differs from a missing contact image");
+}
 
 void TestCursorMask() {
 	CursorAdapter os;
@@ -1222,6 +1261,7 @@ void TestConcurrentChannel() {
 }
 
 void TestInputCore() {
+	TestGameCursor();
 	TestCursorMask();
 	TestAbi();
 	TestPlayback();
