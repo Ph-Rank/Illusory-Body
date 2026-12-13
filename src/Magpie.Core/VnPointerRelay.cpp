@@ -1041,9 +1041,13 @@ struct Broker {
 		GUITHREADINFO game{sizeof(game)};
 		if (!GetGUIThreadInfo(0, &game) || GetForegroundWindow() != state.game || !AtPoint(move.before))
 			return false;
-		const HWND target = game.hwndCapture ? game.hwndCapture : WindowFromPoint(move.before);
-		if (!OwnsGameWindow(target)) return false;
+		if (game.hwndCapture && !OwnsGameWindow(game.hwndCapture)) return false;
 		if (button) {
+			// Only send an up to the original game. Once it is released,
+			// the guard can cover that pixel again. Requiring the old hit
+			// then would strand the verified motion until lease expiry.
+			if (GetAsyncKeyState(button->virtualKey) < 0 && !game.hwndCapture &&
+				!OwnsGameWindow(WindowFromPoint(move.before))) return false;
 			ReleaseOwnedButton(move.sequence);
 			if (state.buttonToRelease.load(std::memory_order_acquire)) return false;
 		}
@@ -1055,6 +1059,7 @@ struct Broker {
 		if (!move.releasedAt) {
 			if (!deferredMove || deferredMove->sequence != move.sequence) return false;
 			deferredMove->releasedAt = now;
+			const HWND target = game.hwndCapture ? game.hwndCapture : state.game;
 			takeoverProgress.Arm(target, GetWindowThreadProcessId(target, nullptr));
 			return false;
 		}
