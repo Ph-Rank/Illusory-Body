@@ -774,12 +774,13 @@ struct Broker {
 		const auto inputTime = DWORD(GetMessageTime());
 		const auto* released = RawLocalRelease(mouse.usButtonFlags);
 		const POINT absolutePoint = absolute ? Win32Helper::AbsoluteRawMousePoint(mouse) : POINT{};
+		const POINT device = absolute ? absolutePoint : moved ?
+			InputCore::RelativeHint({mouse.lLastX, mouse.lLastY}, GetDpiForSystem(), LinearPointer) : POINT{};
 		if (localStream.Deadline() || released) {
 			const auto stamp = LocalStamp(currentLayout, inputTime);
 			InputCore::Edge edge{};
 			if (released) edge = {released->up, DWORD(MAKELONG(0, released->data)), {}};
-			const auto commands = localStream.Raw(stamp,
-				absolute ? absolutePoint : POINT{mouse.lLastX, mouse.lLastY}, absolute, edge);
+			const auto commands = localStream.Raw(stamp, device, absolute, edge);
 			ApplyLocal(commands, stamp.epoch);
 			if (commands.route == InputCore::Route::Consumed) return;
 		}
@@ -804,7 +805,7 @@ struct Broker {
 			localStream.RememberDevice(LocalEpoch(move.layout), absolute);
 		POINT delta = move.displacement;
 		if (!absolute && move.latestHardwareMotion)
-			ConfirmRelativeDelta(delta, *move.latestHardwareMotion, {mouse.lLastX, mouse.lLastY});
+			ConfirmRelativeDelta(delta, *move.latestHardwareMotion, device);
 		POINT target = absolute ? move.latest : POINT{move.visual.x + delta.x, move.visual.y + delta.y};
 		if (!MonitorFromPoint(target, MONITOR_DEFAULTTONULL)) {
 			MONITORINFO monitor{sizeof(monitor)};

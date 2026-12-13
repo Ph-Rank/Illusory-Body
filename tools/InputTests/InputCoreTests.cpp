@@ -499,6 +499,37 @@ void TestCursorMask() {
 	}
 }
 
+void TestRelativeHint() {
+	const auto linear = []() noexcept { return true; };
+	const auto enhanced = []() noexcept { return false; };
+	const POINT counts{-4,2};
+	const auto identity = RelativeHint(counts, 96, linear);
+	const auto unknown = RelativeHint(counts, 0, linear);
+	const auto custom = RelativeHint(counts, 192, enhanced);
+	Check(identity.x == -4 && identity.y == 2 && unknown.x == -4 && custom.x == -4 && custom.y == 2,
+		"leave baseline, unknown and accelerated devices unchanged");
+	const auto fractional = RelativeHint({-2,2}, 120, linear);
+	const auto limit = RelativeHint({LONG_MIN,LONG_MAX}, 192, linear);
+	Check(fractional.x == -3 && fractional.y == 3 && limit.x == LONG_MIN && limit.y == LONG_MAX,
+		"symmetric pixel hints without signed overflow");
+
+	// A delayed raw packet from the previous leg of a fast turn should
+	// not override the newer 16,-6 hook displacement at 200 percent.
+	const Sample third{{459,357},{443,363}};
+	const auto hint = RelativeHint(counts, 192, linear);
+	Check(hint.x == -8 && hint.y == 4, "compare linear reports in physical pixels");
+	PointerStream stream;
+	const Stamp stamp{110,100,{7,5,3}};
+	stream.Motion(stamp, third);
+	const auto turn = stream.Raw(stamp, hint, false, {});
+	Check(turn.movement == Movement::Relative && turn.position.x == 16 && turn.position.y == -6,
+		"preserve a scaled reversal on an adjacent raw packet");
+	Sample crossing{{435,367},{441,357}};
+	crossing.SetConcurrentOrigin({443,363}, true);
+	const auto corrected = crossing.RelativeDelta(hint);
+	Check(corrected.x == -8 && corrected.y == 4, "validate a scaled alternate origin on both axes");
+}
+
 void TestAbi() {
 	Check(Detail::ib_takeover_progress(0, false) == ReleaseWait::LetQueueRun &&
 		Detail::ib_takeover_progress(4, false) == ReleaseWait::Current &&
@@ -1377,6 +1408,7 @@ void TestInputCore() {
 	TestCursorWatch();
 	TestGameCursor();
 	TestCursorMask();
+	TestRelativeHint();
 	TestAbi();
 	TestPlayback();
 	TestFeedback();

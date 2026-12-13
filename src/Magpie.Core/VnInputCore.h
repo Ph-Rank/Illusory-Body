@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstddef>
@@ -29,6 +30,21 @@ struct Edge {
     DWORD data{};
     POINT physical{};
 };
+// A relative report gives device counts, whereas our hook and every
+// candidate origin use physical desktop pixels. Estimate the comparable
+// displacement only at default linear speed. A hint can confirm an
+// origin, never generate another move. Absolute reports bypass this.
+inline POINT RelativeHint(POINT counts, UINT dpi, bool (*isLinear)() noexcept) noexcept {
+    constexpr int64_t base = USER_DEFAULT_SCREEN_DPI;
+    if (dpi <= base || dpi > 8 * base || !isLinear()) return counts;
+    const auto axis = [dpi](LONG value) noexcept {
+        const int64_t product = int64_t(value) * dpi;
+        const int64_t rounded = (product + (value < 0 ? -base / 2 : base / 2)) / base;
+        return LONG(std::clamp<int64_t>(rounded, LONG_MIN, LONG_MAX));
+    };
+    return {axis(counts.x), axis(counts.y)};
+}
+
 struct Sample {
     POINT proposed{}, before{}, placements[3]{};
     uint32_t valid = 0;
