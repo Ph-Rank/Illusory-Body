@@ -120,10 +120,14 @@ For performance regressions, keep the input file and selected model fixed.
 
 Run this test from an x64 Developer PowerShell at the repository root.
 It needs only MSVC and the Windows SDK. It opens no windows and captures no desktop pixels.
+The synchronous run verifies each copy. The concurrent run uses the player’s composition queue
+and a second D3D11 device. It can skip superseded requests. Every accepted image must match its
+publication, including after rebinds. A checkpoint every 16 submissions verifies the latest frame.
+This exercises texture transfer independently of the Windows compositor.
 
 ```powershell
 New-Item -ItemType Directory -Force work/shader_tests | Out-Null
-cl.exe /nologo /utf-8 /std:c++20 /O2 /EHsc /W4 /WX /permissive- /Fowork/shader_tests/GpuFrameTests.obj /Fework/shader_tests/GpuFrameTests.exe tools/shader_tests/GpuFrameTests.cpp /link D3D11.lib DXGI.lib D3DCompiler.lib
+cl.exe /nologo /utf-8 /std:c++20 /O2 /EHsc /W4 /WX /permissive- /Fowork/shader_tests/GpuFrameTests.obj /Fework/shader_tests/GpuFrameTests.exe tools/shader_tests/GpuFrameTests.cpp /link D3D11.lib DXGI.lib D3DCompiler.lib Ole32.lib
 if ($LASTEXITCODE) { throw "Compilation failed" }
 & .\work\shader_tests\GpuFrameTests.exe
 if ($LASTEXITCODE) { throw "Hardware transfer failed" }

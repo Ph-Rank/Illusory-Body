@@ -13,10 +13,12 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <stdexcept>
+#include <exception>
 #include <set>
+#include <stdexcept>
 #include <string_view>
 #include <vector>
+#include "../../src/Magpie.Core/CompositionQueue.h"
 #include "../../src/Magpie.Core/FrameExchange.h"
 #include "../../src/Magpie.Core/GraphicsFence.h"
 #include "BlitCoverage.h"
@@ -45,12 +47,12 @@ struct Gpu {
 	uint64_t sequence = 0;
 	HANDLE event{};
 
-	explicit Gpu(IDXGIAdapter* adapter, bool display = false) {
+	explicit Gpu(IDXGIAdapter* adapter, bool singleThreaded = false) {
 		ComPtr<ID3D11Device> base;
 		ComPtr<ID3D11DeviceContext> dc;
 		const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
 		Ok(D3D11CreateDevice(adapter, adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_WARP,
-			nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT | (display ? D3D11_CREATE_DEVICE_SINGLETHREADED : 0), levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
+			nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT | (singleThreaded ? D3D11_CREATE_DEVICE_SINGLETHREADED : 0), levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
 			&base, nullptr, &dc), "create device");
 		Ok(base.As(&device), "device5");
 		Ok(dc.As(&context), "context4");
@@ -75,7 +77,45 @@ struct Gpu {
 	}
 };
 
-void Exercise(Gpu& writer, Gpu& reader, Graphics::FrameExchange& exchange, UINT width, UINT height, bool fenced) {
+// In the player, the writer and display context execute concurrently.
+// Pause only at checkpoints so that the reader can see a newer frame than
+// the original request. A forced readback verifies every pixel it consumed.
+template<class Write, class Read, class Verify>
+void ExerciseQueue(bool fenced, Write write, Read read, Verify verify) {
+	uint64_t base = 0, consumed = 0, reads = 0;
+	std::exception_ptr fault;
+	Graphics::CompositionQueue queue;
+	Check(queue.Start([&](const Graphics::CompositionRequest& request) noexcept {
+		if (fault || request.publication <= consumed) return;
+		try {
+			const auto publication = read();
+			++reads;
+			Check(publication >= request.publication && publication > consumed, "out-of-order presentation");
+			// A DXGI key counts both parties, a fence counts only the writer.
+			const auto index = fenced ? publication - base : publication - reads;
+			Check(index > 0 && index <= 128, "invalid frame number");
+			verify(uint32_t(index));
+			consumed = publication;
+		} catch (...) {
+			fault = std::current_exception();
+		}
+	}), "start display thread");
+
+	for (unsigned frame = 1; frame <= 128; ++frame) {
+		const auto publication = write(frame);
+		if (frame == 1) base = publication - 1;
+		Check(queue.Submit({ {}, {}, publication }), "send display request");
+		if (frame % 16 == 0) {
+			queue.Drain();
+			if (fault) std::rethrow_exception(fault);
+			Check(consumed >= publication, "last frame lost");
+		}
+	}
+	std::printf("  queued %s submitted=128 read=%llu pixel_errors=0\n",
+		fenced ? "fences" : "keys", static_cast<unsigned long long>(reads));
+}
+
+void Exercise(Gpu& writer, Gpu& reader, Graphics::FrameExchange& exchange, UINT width, UINT height, bool fenced, bool queued = false) {
 	D3D11_TEXTURE2D_DESC desc{};
 	desc.Width = width;
 	desc.Height = height;
@@ -121,13 +161,48 @@ void Exercise(Gpu& writer, Gpu& reader, Graphics::FrameExchange& exchange, UINT 
 			!copied && !exchange.Published(), "unavailable writer cannot publish");
 	}
 	const auto draw = [&]() noexcept { reader.context->CopyResource(displayed.Get(), imported.Get()); };
+	const auto verify = [&](uint32_t color) {
+		reader.context->CopyResource(staging.Get(), displayed.Get());
+		reader.Finish();
+		D3D11_MAPPED_SUBRESOURCE mapped{};
+		Ok(reader.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped), "readback");
+		bool valid = true;
+		for (UINT y = 0; y < height; ++y) {
+			auto row = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch);
+			if (!std::all_of(row, row + width, [color](uint32_t pixel) { return pixel == color; })) {
+				valid = false;
+				break;
+			}
+		}
+		reader.context->Unmap(staging.Get(), 0);
+		Check(valid, "stale or incomplete pixels");
+	};
+	const auto paint = [&](uint32_t color) {
+		const float values[] = { float(color & 255u) / 255.0f, float((color >> 8) & 255u) / 255.0f,
+			float((color >> 16) & 255u) / 255.0f, 1.0f };
+		writer.context->ClearRenderTargetView(view.Get(), values);
+	};
+	if (queued) {
+		const auto colorOf = [](uint32_t n) { return 0xff000000u | (n * 0x010305u); };
+		const auto push = [&](uint32_t n) {
+			paint(colorOf(n));
+			Ok(exchange.Write(writer.context.Get(), publish.Get(), [&]() noexcept {
+				writer.context->CopyResource(shared.Get(), image.Get());
+			}), "publish concurrent texture");
+			return exchange.Published();
+		};
+		const auto fetch = [&] {
+			Ok(exchange.Read(reader.context.Get(), consume.Get(), position, draw), "read on composition thread");
+			return position;
+		};
+		ExerciseQueue(fenced, push, fetch, [&](uint32_t index) { verify(colorOf(index)); });
+		return;
+	}
 	std::array<double, 40> timings{};
 	for (size_t frame = 0; frame < timings.size(); ++frame) {
 		const auto start = Clock::now();
 		const uint32_t color = uint32_t(0xff000000u | ((frame + 1) * 0x010305u));
-		const float values[] = { float(color & 255u) / 255.0f, float((color >> 8) & 255u) / 255.0f,
-			float((color >> 16) & 255u) / 255.0f, 1.0f };
-		writer.context->ClearRenderTargetView(view.Get(), values);
+		paint(color);
 		writer.Finish();
 		const auto prior = exchange.Published();
 		bool reservedOnly = false;
@@ -147,20 +222,7 @@ void Exercise(Gpu& writer, Gpu& reader, Graphics::FrameExchange& exchange, UINT 
 		reader.Finish();
 		timings[frame] = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
 
-		reader.context->CopyResource(staging.Get(), displayed.Get());
-		reader.Finish();
-		D3D11_MAPPED_SUBRESOURCE mapped{};
-		Ok(reader.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped), "readback");
-		bool valid = true;
-		for (UINT y = 0; y < height; ++y) {
-			auto row = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch);
-			if (!std::all_of(row, row + width, [color](uint32_t pixel) { return pixel == color; })) {
-				valid = false;
-				break;
-			}
-		}
-		reader.context->Unmap(staging.Get(), 0);
-		Check(valid, "stale or incomplete pixels");
+		verify(color);
 	}
 	std::sort(timings.begin(), timings.end());
 	std::printf("  %s %ux%u frames=%zu p50_us=%.1f p95_us=%.1f max_us=%.1f pixel_errors=0\n",
@@ -198,6 +260,16 @@ void Run(IDXGIAdapter1* adapter, const wchar_t* name, Plans plans) {
 			Exercise(writer, reader, exchange, 111, 63, true);
 		} else std::puts("  peer fence import unavailable");
 	} else std::puts("  shared fence creation unavailable");
+	// The legacy reader remains single-threaded. The dedicated composition
+	// path requires a multithread-capable device even with exclusive ownership.
+	Gpu player(adapter);
+	Graphics::FrameExchange concurrent;
+	Exercise(writer, player, concurrent, 641, 317, false, true);
+	if (concurrent.Prepare(player.device.Get(), luid) && concurrent.Connect(writer.device.Get(), luid)) {
+		Exercise(writer, player, concurrent, 853, 479, true, true);
+		Exercise(writer, player, concurrent, 127, 69, false, true);
+		Exercise(writer, player, concurrent, 253, 251, true, true);
+	}
 	BlitCoverage::CheckPixels(reader.device.Get(), reader.context.Get());
 	if (plans != Plans::None) {
 		PlanCoverage::Exercise(writer.device.Get(), writer.context.Get(), plans == Plans::All);

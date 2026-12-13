@@ -61,7 +61,7 @@ try {
     Test-NativeWorker 'CaptureRetirementTests' @('User32.lib','WindowsApp.lib','RuntimeObject.lib','OleAut32.lib')
     Test-NativeWorker 'DispatcherTests' @('User32.lib','WindowsApp.lib','RuntimeObject.lib','CoreMessaging.lib')
     if ($Graphics) {
-        Test-NativeWorker 'GpuFrameTests' @('D3D11.lib','DXGI.lib','D3DCompiler.lib') -Gpu
+        Test-NativeWorker 'GpuFrameTests' @('D3D11.lib','DXGI.lib','D3DCompiler.lib','Ole32.lib') -Gpu
     }
 } finally {
     Pop-Location
